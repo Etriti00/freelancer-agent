@@ -311,9 +311,11 @@ class TestGrants:
         assert actual == EXPECTED_COLUMNS
 
     def test_functions_pin_search_path_and_limit_execute(self, db: Conn) -> None:
+        # A NULL ACL means the defaults, which include EXECUTE for PUBLIC.
         rows = db.execute(
             "SELECT p.proname, p.proconfig,"
-            " array(SELECT x.grantee::regrole::text FROM aclexplode(p.proacl) AS x"
+            " array(SELECT x.grantee::regrole::text"
+            "       FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) AS x"
             "       WHERE x.privilege_type = 'EXECUTE' AND x.grantee <> p.proowner"
             "       ORDER BY 1)"
             " FROM pg_proc AS p WHERE p.pronamespace = 'public'::regnamespace"
