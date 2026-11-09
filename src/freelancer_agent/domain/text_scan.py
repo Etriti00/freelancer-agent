@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from functools import cache
 
 # Untrusted text longer than this is scanned only up to the cap and flagged; the
 # pipeline sends the LLM the same capped text, so nothing hides beyond the scan.
@@ -309,22 +310,38 @@ def visible_nfkc(text: str) -> str:
 _NFKC_CHUNK = 2_000
 
 
+@cache
+def _composition_followers() -> frozenset[str]:
+    """Characters that can be the second half of a canonical composition.
+
+    Built from the Unicode data: the second code point of every two part canonical
+    decomposition (an over approximation, which only makes splits rarer), plus the
+    Hangul vowel and trailing jamo that compose algorithmically.
+    """
+    followers: set[str] = set()
+    for code in range(0x30000):  # every canonical decomposition lies below this
+        mapping = unicodedata.decomposition(chr(code))
+        parts = mapping.split()
+        if len(parts) == 2 and not mapping.startswith("<"):
+            followers.add(chr(int(parts[1], 16)))
+    followers.update(chr(c) for c in range(0x1161, 0x1176))
+    followers.update(chr(c) for c in range(0x11A8, 0x11C3))
+    return frozenset(followers)
+
+
 def _safe_split(text: str, index: int) -> bool:
     """Whether NFKC of ``text`` equals NFKC of the parts split before ``index``.
 
-    Both neighbours must be starters, the right one must not decompose into a
-    leading mark (Tibetan U+0F73), and the pair must normalize the same together
-    as apart, which rules out compositions between starters (Hangul jamo, Tamil
-    vowel signs, halfwidth katakana voicing marks).
+    Decided from the right side only, so no amount of left context can matter: the
+    character must decompose to a starter (combining class 0, so nothing reorders
+    across the split) that can never be the second half of a composition (so
+    nothing on the left can compose with it, however long the composing run).
     """
-    left, right = text[index - 1], text[index]
-    if unicodedata.combining(left) or unicodedata.combining(right):
+    decomposed = unicodedata.normalize("NFKD", text[index])
+    if not decomposed:
         return False
-    decomposed = unicodedata.normalize("NFKD", right)
-    if decomposed and unicodedata.combining(decomposed[0]):
-        return False
-    together = unicodedata.normalize("NFKC", left + right)
-    return together == unicodedata.normalize("NFKC", left) + unicodedata.normalize("NFKC", right)
+    first = decomposed[0]
+    return unicodedata.combining(first) == 0 and first not in _composition_followers()
 
 
 def _nfkc_capped(text: str) -> str:
