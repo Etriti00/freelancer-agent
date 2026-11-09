@@ -49,6 +49,10 @@ StrictCount = Annotated[int, Strict()]
 StrictNumber = Annotated[float, Strict()]
 LanguageCode = Annotated[str, Field(pattern=r"^[a-z]{2}$")]
 CountryCode = Annotated[str, Field(pattern=r"^[A-Z]{2}$")]
+CurrencyCode = Annotated[str, Field(pattern=r"^[A-Z]{3}$")]
+# Seen on live projects on 2026-11-09; all use two minor digits, which the price
+# policy assumes. Add a currency only if it also has two minor digits.
+DEFAULT_CURRENCIES = ("USD", "EUR", "GBP", "AUD", "CAD", "NZD", "INR")
 
 
 class ConfigError(Exception):
@@ -91,6 +95,7 @@ class DiscoveryConfig(_Strict):
     min_budget_usd: UsdAmount = Decimal(20)
     max_budget_usd: PositiveUsd = Decimal(600)
     excluded_countries: tuple[CountryCode, ...] = ()
+    supported_currencies: tuple[CurrencyCode, ...] = Field(default=DEFAULT_CURRENCIES, min_length=1)
 
     @field_validator("skill_ids")
     @classmethod

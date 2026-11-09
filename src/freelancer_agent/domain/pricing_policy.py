@@ -1,9 +1,11 @@
 """Deterministic price policy around an LLM suggestion (ADR 0006).
 
 Pure functions only. Amounts are ``Decimal`` in the project's currency, in major
-units with cent precision. Floors are configured in USD and converted with the
-project's Freelancer ``currency.exchange_rate``, which is USD per one unit of the
-project currency (checked against live data on 2026-11-09: INR 0.0107, GBP 1.34).
+units with cent precision (only currencies with two minor digits are supported,
+see ``discovery.supported_currencies``). Floors are configured in USD and
+converted with the project's Freelancer ``currency.exchange_rate``, which is USD
+per one unit of the project currency (checked live on 2026-11-09: INR 0.0107,
+GBP 1.34).
 """
 
 from __future__ import annotations
@@ -17,6 +19,9 @@ from freelancer_agent.config import PricingConfig
 CENT = Decimal("0.01")
 MIN_PERIOD_DAYS = 1
 MAX_PERIOD_DAYS = 365
+# Sanity bounds that keep Decimal arithmetic far from its precision limit.
+MAX_AMOUNT = Decimal(10_000_000)
+MAX_HOURS = Decimal(10_000)
 
 
 class ProjectType(StrEnum):
@@ -25,7 +30,7 @@ class ProjectType(StrEnum):
 
 
 class FloorAboveCeilingError(ValueError):
-    """No price can satisfy both the owner's floor and the over budget ceiling."""
+    """No price can satisfy both the owner's minimum and the over budget ceiling."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,8 +46,12 @@ class PricingContext:
     def __post_init__(self) -> None:
         if not self.usd_per_unit.is_finite() or self.usd_per_unit <= 0:
             raise ValueError("usd_per_unit must be a positive finite number")
-        if not (Decimal(0) <= self.budget_min <= self.budget_max) or self.budget_max <= 0:
-            raise ValueError("budget must satisfy 0 <= budget_min <= budget_max and max > 0")
+        if not (self.budget_min.is_finite() and self.budget_max.is_finite()):
+            raise ValueError("budget must be finite")
+        if not (Decimal(0) <= self.budget_min <= self.budget_max <= MAX_AMOUNT):
+            raise ValueError("budget must satisfy 0 <= budget_min <= budget_max <= MAX_AMOUNT")
+        if self.budget_max <= 0:
+            raise ValueError("budget_max must be positive")
 
     def to_usd(self, amount: Decimal) -> Decimal:
         return amount * self.usd_per_unit
@@ -53,13 +62,20 @@ class PricingContext:
 
 @dataclass(frozen=True, slots=True)
 class PriceBounds:
+    """Inclusive bounds in the project currency; ``floor <= ceiling`` always holds."""
+
     floor: Decimal
     ceiling: Decimal
+    hours_used: Decimal
 
 
 @dataclass(frozen=True, slots=True)
 class PolicyResult:
+    """Everything needed to audit and later re-check the price (ADR 0006)."""
+
     amount: Decimal
+    currency: str
+    usd_per_unit: Decimal
     bounds: PriceBounds
     adjustments: tuple[str, ...]
 
@@ -80,33 +96,44 @@ def _round_down(amount: Decimal) -> Decimal:
     return amount.quantize(CENT, rounding=ROUND_FLOOR)
 
 
-def clamp_hours(est_hours_low: Decimal, ctx: PricingContext, pricing: PricingConfig) -> Decimal:
-    """Bound the LLM hours estimate so injected text cannot move the floor freely.
+def _ratio(pricing: PricingConfig) -> Decimal:
+    # str() keeps the decimal as written in config (1.1 stays 1.1, no float tail).
+    return Decimal(str(pricing.max_over_budget_ratio))
 
-    Below: never negative. Above: no more hours than the ceiling can pay for at the
-    minimum rate, so a huge estimate cannot push the floor past the ceiling.
-    """
-    ceiling_usd = ctx.to_usd(ctx.budget_max) * Decimal(str(pricing.max_over_budget_ratio))
-    max_hours = ceiling_usd / pricing.min_hourly_rate_usd
-    return min(max(est_hours_low, Decimal(0)), max_hours)
+
+def _validate_amount(amount: Decimal, what: str) -> None:
+    if not amount.is_finite() or amount <= 0 or amount > MAX_AMOUNT:
+        raise ValueError(f"{what} must be a positive finite number up to {MAX_AMOUNT}")
 
 
 def price_bounds(
     ctx: PricingContext, pricing: PricingConfig, est_hours_low: Decimal
 ) -> PriceBounds:
-    """Floor and ceiling in the project currency. The floor wins: a conflict is an error."""
-    ceiling = _round_down(ctx.budget_max * Decimal(str(pricing.max_over_budget_ratio)))
+    """Floor and ceiling in the project currency.
+
+    Both are computed in the project currency and rounded once, so the only way the
+    floor can exceed the ceiling is the owner's fixed minimum (or hourly minimum)
+    itself being above the ceiling. That raises; the LLM hours estimate can raise
+    the floor up to the ceiling but never past it, and never lower it below the
+    configured minimum.
+    """
+    if not est_hours_low.is_finite():
+        raise ValueError("est_hours_low must be finite")
+    ceiling = _round_down(ctx.budget_max * _ratio(pricing))
     if ctx.project_type is ProjectType.HOURLY:
-        floor_usd = pricing.min_hourly_rate_usd
+        base = _round_up(ctx.from_usd(pricing.min_hourly_rate_usd))
+        hours = Decimal(0)
+        floor = base
     else:
-        hours = clamp_hours(est_hours_low, ctx, pricing)
-        floor_usd = max(pricing.min_fixed_price_usd, hours * pricing.min_hourly_rate_usd)
-    floor = _round_up(ctx.from_usd(floor_usd))
+        base = _round_up(ctx.from_usd(pricing.min_fixed_price_usd))
+        hours = min(max(est_hours_low, Decimal(0)), MAX_HOURS)
+        by_hours = _round_up(ctx.from_usd(hours * pricing.min_hourly_rate_usd))
+        floor = max(base, min(by_hours, ceiling))
     if floor > ceiling:
         raise FloorAboveCeilingError(
             f"floor {floor} {ctx.currency} is above ceiling {ceiling} {ctx.currency}"
         )
-    return PriceBounds(floor=floor, ceiling=ceiling)
+    return PriceBounds(floor=floor, ceiling=ceiling, hours_used=hours)
 
 
 def apply_policy(
@@ -116,26 +143,34 @@ def apply_policy(
     est_hours_low: Decimal,
 ) -> PolicyResult:
     """Clamp an LLM suggested amount into ``[floor, ceiling]`` and record why."""
-    if not suggested_amount.is_finite() or suggested_amount <= 0:
-        raise ValueError("suggested amount must be a positive finite number")
+    _validate_amount(suggested_amount, "suggested amount")
     bounds = price_bounds(ctx, pricing, est_hours_low)
-    amount = suggested_amount.quantize(CENT, rounding=ROUND_HALF_UP)
     adjustments: list[str] = []
-    if amount < bounds.floor:
-        adjustments.append(f"raised_to_floor:{amount}->{bounds.floor}")
+    if suggested_amount < bounds.floor:
         amount = bounds.floor
-    elif amount > bounds.ceiling:
-        adjustments.append(f"lowered_to_ceiling:{amount}->{bounds.ceiling}")
+        adjustments.append(f"raised_to_floor:{suggested_amount}->{bounds.floor}")
+    elif suggested_amount > bounds.ceiling:
         amount = bounds.ceiling
-    return PolicyResult(amount=amount, bounds=bounds, adjustments=tuple(adjustments))
+        adjustments.append(f"lowered_to_ceiling:{suggested_amount}->{bounds.ceiling}")
+    else:
+        # Bounds are whole cents, so rounding a value inside them stays inside them.
+        amount = suggested_amount.quantize(CENT, rounding=ROUND_HALF_UP)
+    return PolicyResult(
+        amount=amount,
+        currency=ctx.currency,
+        usd_per_unit=ctx.usd_per_unit,
+        bounds=bounds,
+        adjustments=tuple(adjustments),
+    )
 
 
 def check_owner_price(
     amount: Decimal, ctx: PricingContext, pricing: PricingConfig, est_hours_low: Decimal
 ) -> OwnerPriceVerdict:
     """Judge a price the owner typed. Never silently changes it."""
-    if not amount.is_finite() or amount <= 0 or amount != amount.quantize(CENT):
-        raise ValueError("owner price must be positive with at most two decimals")
+    _validate_amount(amount, "owner price")
+    if amount != amount.quantize(CENT):
+        raise ValueError("owner price must have at most two decimals")
     bounds = price_bounds(ctx, pricing, est_hours_low)
     if amount < bounds.floor:
         if pricing.owner_below_floor == "confirm":

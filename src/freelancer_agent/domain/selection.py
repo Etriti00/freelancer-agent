@@ -32,6 +32,7 @@ FRESHNESS_HORIZON_HOURS = Decimal(24)
 class SkipReason(StrEnum):
     ALREADY_BID = "already_bid"
     LANGUAGE = "language"
+    UNSUPPORTED_CURRENCY = "unsupported_currency"
     EXCLUDED_COUNTRY = "excluded_country"
     NO_SKILL_OVERLAP = "no_skill_overlap"
     TOO_MANY_BIDS = "too_many_bids"
@@ -59,6 +60,10 @@ class BidBudget:
     drafts_pending: int
     drafted_today: int
 
+    def __post_init__(self) -> None:
+        if min(self.remaining_bids, self.drafts_pending, self.drafted_today) < 0:
+            raise ValueError("bid budget counts must not be negative")
+
 
 @dataclass(frozen=True, slots=True)
 class Candidate:
@@ -69,7 +74,7 @@ class Candidate:
     age_hours: Decimal
 
     def __post_init__(self) -> None:
-        if not 0 <= self.llm_fit <= 100:
+        if isinstance(self.llm_fit, bool) or not 0 <= self.llm_fit <= 100:
             raise ValueError("llm_fit must be 0 to 100")
         if not Decimal(0) <= self.skill_overlap <= Decimal(1):
             raise ValueError("skill_overlap must be 0 to 1")
@@ -108,6 +113,7 @@ def _prefilter_checks(facts: ProjectFacts, config: AppConfig) -> Iterator[tuple[
     pricing = facts.pricing
     yield SkipReason.ALREADY_BID, facts.already_bid
     yield SkipReason.LANGUAGE, facts.language not in discovery.languages
+    yield SkipReason.UNSUPPORTED_CURRENCY, pricing.currency not in discovery.supported_currencies
     yield (
         SkipReason.EXCLUDED_COUNTRY,
         facts.client_country is not None and facts.client_country in discovery.excluded_countries,

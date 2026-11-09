@@ -114,6 +114,17 @@ class TestPrefilter:
         hourly = PricingContext(ProjectType.HOURLY, "USD", D(1), D(15), D(19))
         assert prefilter(facts(pricing=hourly), CONFIG) is None  # ceiling 28.50 >= 25
 
+    def test_unsupported_currency_is_skipped(self) -> None:
+        jpy = PricingContext(ProjectType.FIXED, "JPY", D("0.0066"), D(10000), D(20000))
+        assert prefilter(facts(pricing=jpy), CONFIG) is SkipReason.UNSUPPORTED_CURRENCY
+
+    def test_exactly_max_competing_bids_is_kept(self) -> None:
+        assert prefilter(facts(bid_count=40), CONFIG) is None
+
+    def test_budget_min_exactly_at_max_window_is_kept(self) -> None:
+        edge = PricingContext(ProjectType.FIXED, "USD", D(1), D(600), D(700))
+        assert prefilter(facts(pricing=edge), CONFIG) is None
+
     def test_already_bid_wins_over_other_reasons(self) -> None:
         assert prefilter(facts(already_bid=True, language="de"), CONFIG) is SkipReason.ALREADY_BID
 
@@ -137,6 +148,18 @@ class TestSelection:
         chosen = select_for_drafting([crowded, quiet, middle], 2, CONFIG)
         assert [c.project_id for c in chosen] == [2, 3]
 
+    def test_fit_exactly_at_threshold_is_selected(self) -> None:
+        at_threshold = cand(1, 60, overlap="1")  # 0.75 * 60 + 25 = 70
+        assert select_for_drafting([at_threshold], 2, CONFIG) == [at_threshold]
+
+    def test_fresher_post_ranks_first_when_all_else_is_equal(self) -> None:
+        old, new = cand(1, 90, age=20), cand(2, 90, age=1)
+        assert [c.project_id for c in select_for_drafting([old, new], 1, CONFIG)] == [2]
+
+    def test_more_slots_than_eligible_returns_all_eligible(self) -> None:
+        chosen = select_for_drafting([cand(1, 90), cand(2, 30, overlap="0")], 5, CONFIG)
+        assert [c.project_id for c in chosen] == [1]
+
     def test_ties_break_by_project_id_for_determinism(self) -> None:
         chosen = select_for_drafting([cand(9, 90), cand(4, 90)], 2, CONFIG)
         assert [c.project_id for c in chosen] == [4, 9]
@@ -150,3 +173,11 @@ class TestSelection:
     ) -> None:
         with pytest.raises(ValueError, match="must"):
             Candidate(1, fit, D(overlap), bids, D(age))
+
+    def test_boolean_fit_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="llm_fit"):
+            Candidate(1, True, D(1), 0, D(0))
+
+    def test_negative_bid_budget_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="must not be negative"):
+            BidBudget(remaining_bids=1, drafts_pending=-5, drafted_today=0)
