@@ -49,7 +49,7 @@ EXPECTED: dict[str, dict[str, set[str]]] = {
         "clients": {SEL, INS, UPD},
         "projects": {SEL, INS, UPD},
         "project_analyses": {SEL, INS},
-        "drafts": {SEL, INS, UPD},
+        "drafts": {SEL, INS},
         "draft_revisions": {SEL, INS},
         "approval_tokens": {SEL, INS},
         "approvals": {SEL},
@@ -57,13 +57,13 @@ EXPECTED: dict[str, dict[str, set[str]]] = {
         "audit_log": {SEL},
         "llm_calls": {SEL, INS},
         "runs": {SEL, INS, UPD},
-        "runtime_state": {SEL, UPD},
+        "runtime_state": {SEL},
     },
     "fa_approver": {
         "clients": {SEL},
         "projects": {SEL},
         "project_analyses": {SEL},
-        "drafts": {SEL, UPD},
+        "drafts": {SEL},
         "draft_revisions": {SEL, INS},
         "approval_tokens": {SEL, INS},
         "approvals": {SEL, INS},
@@ -71,7 +71,7 @@ EXPECTED: dict[str, dict[str, set[str]]] = {
         "pending_prompts": {SEL, INS},
         "audit_log": {SEL},
         "runs": {SEL},
-        "runtime_state": {SEL, UPD},
+        "runtime_state": {SEL},
     },
     "fa_mcp": {
         "clients": {SEL},
@@ -99,6 +99,66 @@ EXPECTED: dict[str, dict[str, set[str]]] = {
         "runtime_state": {SEL},
     },
 }
+AUDIT_COLUMNS = {"actor", "event", "draft_id", "project_id", "trace_id", "details"}
+# Column level grants exactly as ADR 0002 grants them, keyed (grantee, table, privilege).
+EXPECTED_COLUMNS: dict[tuple[str, str, str], set[str]] = {
+    **{(role, "audit_log", INS): AUDIT_COLUMNS for role in ROLES},
+    ("fa_mcp", "drafts", INS): {
+        "kind",
+        "project_id",
+        "thread_id",
+        "source",
+        "injection_flag",
+        "expires_at",
+    },
+    ("fa_mcp", "drafts", UPD): {"status"},
+    ("fa_mcp", "draft_revisions", INS): {
+        "draft_id",
+        "rev",
+        "amount_minor",
+        "currency",
+        "period_days",
+        "text",
+        "content_hash",
+        "author",
+        "floor_minor",
+        "ceiling_minor",
+        "exchange_rate",
+        "hours_low_clamped",
+        "policy_adjustments",
+    },
+    ("fa_mcp", "project_analyses", INS): {
+        "project_id",
+        "fit_score",
+        "skill_overlap",
+        "est_hours_low",
+        "est_hours_high",
+        "complexity",
+        "worth_low_minor",
+        "worth_high_minor",
+        "budget_realism",
+        "competition_summary",
+        "red_flags",
+        "prompt_versions",
+        "trace_id",
+    },
+    ("fa_drafter", "drafts", UPD): {
+        "status",
+        "claimed_at",
+        "submit_attempts",
+        "unknown_recoveries",
+        "submitted_remote_id",
+        "telegram_chat_id",
+        "telegram_message_id",
+    },
+    ("fa_drafter", "runtime_state", UPD): {"last_discovery_watermark"},
+    ("fa_drafter", "approval_tokens", UPD): {"used_at"},
+    ("fa_drafter", "pending_prompts", UPD): {"consumed_at"},
+    ("fa_approver", "drafts", UPD): {"status", "current_rev", "telegram_message_id"},
+    ("fa_approver", "runtime_state", UPD): {"paused", "pause_reason"},
+    ("fa_approver", "approval_tokens", UPD): {"used_at"},
+    ("fa_approver", "pending_prompts", UPD): {"prompt_message_id", "consumed_at"},
+}
 
 
 def privileges(db: Conn, role: str, table: str) -> set[str]:
@@ -108,13 +168,6 @@ def privileges(db: Conn, role: str, table: str) -> set[str]:
         if db.execute("SELECT has_table_privilege(%s, %s, %s)", (role, table, p)).fetchone()
         == (True,)
     }
-
-
-def column_privilege(db: Conn, role: str, table: str, column: str, privilege: str) -> bool:
-    row = db.execute(
-        "SELECT has_column_privilege(%s, %s, %s, %s)", (role, table, column, privilege)
-    ).fetchone()
-    return row == (True,)
 
 
 def fails(db: Conn, query: LiteralString, params: tuple[Any, ...], error: type[Exception]) -> None:
@@ -191,8 +244,12 @@ class TestMigrations:
                 roles = conn.execute(
                     "SELECT count(*) FROM pg_roles WHERE rolname LIKE 'fa\\_%'"
                 ).fetchone()
+                temporary = conn.execute(
+                    "SELECT has_database_privilege('public', current_database(), 'TEMPORARY')"
+                ).fetchone()
             assert left == (0,)
             assert roles == (0,)
+            assert temporary == (True,), "downgrade must give TEMPORARY back to PUBLIC"
             upgrade(database.owner_url)  # and back again
         finally:
             container.stop()
@@ -240,37 +297,32 @@ class TestGrants:
         for table in TABLES:
             assert privileges(db, "public", table) == set(), table
 
-    @pytest.mark.parametrize(
-        ("role", "table", "column", "privilege", "allowed"),
-        [
-            ("fa_mcp", "drafts", "kind", INS, True),
-            ("fa_mcp", "drafts", "source", INS, True),
-            ("fa_mcp", "drafts", "status", INS, False),
-            ("fa_mcp", "drafts", "current_rev", INS, False),
-            ("fa_mcp", "drafts", "claimed_at", INS, False),
-            ("fa_mcp", "drafts", "status", UPD, True),
-            ("fa_mcp", "drafts", "source", UPD, False),
-            ("fa_mcp", "drafts", "unknown_recoveries", UPD, False),
-            ("fa_mcp", "drafts", "injection_flag", UPD, False),
-            ("fa_mcp", "draft_revisions", "text", INS, True),
-            ("fa_mcp", "draft_revisions", "created_at", INS, False),
-            ("fa_mcp", "project_analyses", "id", INS, False),
-            ("fa_drafter", "approval_tokens", "used_at", UPD, True),
-            ("fa_drafter", "approval_tokens", "draft_id", UPD, False),
-            ("fa_drafter", "pending_prompts", "consumed_at", UPD, True),
-            ("fa_drafter", "pending_prompts", "rev", UPD, False),
-            ("fa_approver", "pending_prompts", "prompt_message_id", UPD, True),
-            ("fa_approver", "pending_prompts", "draft_id", UPD, False),
-            ("fa_mcp", "audit_log", "actor", INS, True),
-            ("fa_mcp", "audit_log", "id", INS, False),
-            ("fa_mcp", "audit_log", "at", INS, False),
-            ("fa_drafter", "audit_log", "id", INS, False),
-        ],
-    )
-    def test_column_level_grants(  # noqa: PLR0913 (one parametrized case per column)
-        self, db: Conn, *, role: str, table: str, column: str, privilege: str, allowed: bool
-    ) -> None:
-        assert column_privilege(db, role, table, column, privilege) is allowed
+    def test_column_grants_match_adr_0002_exactly(self, db: Conn) -> None:
+        rows = db.execute(
+            "SELECT x.grantee::regrole::text, c.relname, x.privilege_type, a.attname"
+            " FROM pg_attribute AS a"
+            " JOIN pg_class AS c ON c.oid = a.attrelid"
+            " CROSS JOIN LATERAL aclexplode(a.attacl) AS x"
+            " WHERE c.relnamespace = 'public'::regnamespace AND a.attacl IS NOT NULL"
+        ).fetchall()
+        actual: dict[tuple[str, str, str], set[str]] = {}
+        for grantee, table, privilege, column in rows:
+            actual.setdefault((grantee, table, privilege), set()).add(column)
+        assert actual == EXPECTED_COLUMNS
+
+    def test_functions_pin_search_path_and_limit_execute(self, db: Conn) -> None:
+        rows = db.execute(
+            "SELECT p.proname, p.proconfig,"
+            " array(SELECT x.grantee::regrole::text FROM aclexplode(p.proacl) AS x"
+            "       WHERE x.privilege_type = 'EXECUTE' AND x.grantee <> p.proowner"
+            "       ORDER BY 1)"
+            " FROM pg_proc AS p WHERE p.pronamespace = 'public'::regnamespace"
+        ).fetchall()
+        functions = {name: (config, executors) for name, config, executors in rows}
+        assert functions == {
+            "set_updated_at": (["search_path=pg_catalog, pg_temp"], []),
+            "utf16_length": (["search_path=pg_catalog, pg_temp"], sorted(ROLES)),
+        }
 
 
 class TestRoleBehaviour:
@@ -334,6 +386,41 @@ class TestRoleBehaviour:
         with pytest.raises(errors.ForeignKeyViolation), db.transaction():
             insert_approval(db, draft, content_hash=OTHER_HASH)
         insert_approval(db, draft)
+
+    def test_the_laptop_role_can_write_a_revision_for_its_own_draft(self, db: Conn) -> None:
+        draft = insert_draft(db, insert_project(db), source="mcp")
+        as_role(db, "fa_mcp")
+        insert_revision(db, draft, text=EMOJI * 1600)  # needs EXECUTE on utf16_length
+
+    def test_the_approver_can_use_a_token_and_pause_the_agent(self, db: Conn) -> None:
+        draft = insert_draft(db, insert_project(db))
+        insert_revision(db, draft)
+        db.execute(
+            "INSERT INTO approval_tokens (token_hash, draft_id, rev, content_hash, action,"
+            " expires_at) VALUES (%s, %s, 1, %s, 'approve', now() + interval '1 hour')",
+            ("d" * 64, draft, HASH),
+        )
+        as_role(db, "fa_approver")
+        db.execute("UPDATE approval_tokens SET used_at = now() WHERE token_hash = %s", ("d" * 64,))
+        db.execute("UPDATE runtime_state SET paused = true, pause_reason = 'owner'")
+
+    def test_the_runner_cannot_unpause_or_reattribute(self, db: Conn) -> None:
+        draft = insert_draft(db, insert_project(db))
+        as_role(db, "fa_drafter")
+        db.execute("UPDATE runtime_state SET last_discovery_watermark = now()")
+        fails(db, "UPDATE runtime_state SET paused = false", (), errors.InsufficientPrivilege)
+        fails(
+            db,
+            "UPDATE drafts SET source = 'mcp' WHERE id = %s",
+            (draft,),
+            errors.InsufficientPrivilege,
+        )
+        fails(
+            db,
+            "UPDATE drafts SET current_rev = 2 WHERE id = %s",
+            (draft,),
+            errors.InsufficientPrivilege,
+        )
 
     def test_maintenance_can_delete_a_draft_graph(self, db: Conn) -> None:
         draft = insert_draft(db, insert_project(db))

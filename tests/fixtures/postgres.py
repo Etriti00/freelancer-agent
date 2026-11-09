@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import psycopg
 import pytest
@@ -34,26 +34,33 @@ class DatabaseUrls:
 
 def _with_credentials(url: str, user: str, password: str, database: str) -> str:
     parts = urlsplit(url)
-    netloc = f"{user}:{password}@{parts.hostname}:{parts.port}"
-    return urlunsplit((parts.scheme, netloc, f"/{database}", "", ""))
+    host = parts.hostname or "localhost"
+    if ":" in host:
+        host = f"[{host}]"  # IPv6 literal
+    netloc = f"{quote(user, safe='')}:{quote(password, safe='')}@{host}:{parts.port}"
+    return urlunsplit((parts.scheme, netloc, f"/{quote(database, safe='')}", "", ""))
 
 
 def start_neon_like() -> tuple[PostgresContainer, DatabaseUrls]:
     """A server with a non superuser CREATEROLE owner that owns the app database."""
     container = PostgresContainer(POSTGRES_IMAGE, driver=None)
     container.start()
-    admin_url = container.get_connection_url()
-    with psycopg.connect(admin_url, autocommit=True) as admin:
-        admin.execute(
-            sql.SQL("CREATE ROLE {} LOGIN CREATEROLE PASSWORD {}").format(
-                sql.Identifier(OWNER), sql.Literal(OWNER_PASSWORD)
+    try:
+        admin_url = container.get_connection_url()
+        with psycopg.connect(admin_url, autocommit=True) as admin:
+            admin.execute(
+                sql.SQL("CREATE ROLE {} LOGIN CREATEROLE PASSWORD {}").format(
+                    sql.Identifier(OWNER), sql.Literal(OWNER_PASSWORD)
+                )
             )
-        )
-        admin.execute(
-            sql.SQL("CREATE DATABASE {} OWNER {}").format(
-                sql.Identifier(APP_DB), sql.Identifier(OWNER)
+            admin.execute(
+                sql.SQL("CREATE DATABASE {} OWNER {}").format(
+                    sql.Identifier(APP_DB), sql.Identifier(OWNER)
+                )
             )
-        )
+    except BaseException:
+        container.stop()  # do not leak a running container when setup fails
+        raise
     parts = urlsplit(admin_url)
     return container, DatabaseUrls(
         owner_url=_with_credentials(admin_url, OWNER, OWNER_PASSWORD, APP_DB),

@@ -4,10 +4,18 @@ Revision ID: 0001
 Revises:
 Create Date: 2026-11-09
 
-Spec section 5 and ADR 0002. Behavioural guards that need triggers (the status
-machine, immutable revisions, approval checks, the fa_mcp cancel rule, deriving
-the audit actor) arrive in revision 0002. Apply 0001 and 0002 together and create
-no login users before 0002 is in place.
+Spec section 5 and ADR 0002. Behavioural guards that need triggers arrive in
+revision 0002, which must cover (from the PR 7 reviews):
+* the status machine on UPDATE and on INSERT (new drafts only awaiting_approval);
+* immutable revisions, rev numbering and snapshot pinning on INSERT, and no
+  revisions once a draft left awaiting_approval;
+* the approval check, as SECURITY DEFINER with a pinned search_path, schema
+  qualified names and EXECUTE revoked from PUBLIC (fa_mcp cannot read approvals);
+* for fa_mcp: force source = 'mcp' and author = 'mcp', clamp expires_at, refuse
+  revisions on drafts it did not create, allow only cancelling its own drafts;
+* derive audit_log.actor from current_user; make approval_tokens.used_at write once;
+* identify callers by current_user (the owner is a member of every fa_ role).
+Apply 0001 and 0002 together and create no login users before 0002 is in place.
 
 The roles are NOLOGIN groups. Login users with passwords are provisioned outside
 migrations, so no secret lives in the repository. Grants are column level where a
@@ -370,17 +378,27 @@ GRANT INSERT (actor, event, draft_id, project_id, trace_id, details) ON audit_lo
     TO fa_drafter, fa_approver, fa_mcp, fa_maintenance;
 GRANT SELECT ON audit_log TO fa_drafter, fa_approver, fa_mcp, fa_maintenance;
 
-GRANT SELECT, INSERT, UPDATE ON clients, projects, drafts, runs TO fa_drafter;
+GRANT SELECT, INSERT, UPDATE ON clients, projects, runs TO fa_drafter;
+GRANT SELECT, INSERT ON drafts TO fa_drafter;
+-- The runner claims, submits, reconciles and records card messages; it never
+-- re-attributes a draft or changes which revision is current.
+GRANT UPDATE (status, claimed_at, submit_attempts, unknown_recoveries, submitted_remote_id,
+    telegram_chat_id, telegram_message_id) ON drafts TO fa_drafter;
 GRANT SELECT, INSERT ON project_analyses, draft_revisions, llm_calls TO fa_drafter;
 GRANT SELECT, INSERT ON approval_tokens TO fa_drafter;
 GRANT UPDATE (used_at) ON approval_tokens TO fa_drafter;
 GRANT SELECT ON approvals TO fa_drafter;
 GRANT SELECT ON pending_prompts TO fa_drafter;
 GRANT UPDATE (consumed_at) ON pending_prompts TO fa_drafter;
-GRANT SELECT, UPDATE ON runtime_state TO fa_drafter;
+GRANT SELECT ON runtime_state TO fa_drafter;
+-- The runner only advances the discovery watermark; only decide may pause or resume.
+GRANT UPDATE (last_discovery_watermark) ON runtime_state TO fa_drafter;
 
 GRANT SELECT ON clients, projects, project_analyses, runs TO fa_approver;
-GRANT SELECT, UPDATE ON drafts, runtime_state TO fa_approver;
+GRANT SELECT ON drafts, runtime_state TO fa_approver;
+-- Decide applies the owner's decisions and edits (a new current revision and card).
+GRANT UPDATE (status, current_rev, telegram_message_id) ON drafts TO fa_approver;
+GRANT UPDATE (paused, pause_reason) ON runtime_state TO fa_approver;
 GRANT SELECT, INSERT ON draft_revisions, approvals, telegram_updates TO fa_approver;
 GRANT SELECT, INSERT ON approval_tokens, pending_prompts TO fa_approver;
 GRANT UPDATE (used_at) ON approval_tokens TO fa_approver;
@@ -419,7 +437,24 @@ $$;
 """
 
 
+PRECONDITIONS_SQL = """
+DO $$
+BEGIN
+    -- utf16_length relies on ascii() returning code points, true for UTF8 only;
+    -- uuidv7() exists from PostgreSQL 18.
+    IF current_setting('server_encoding') <> 'UTF8' THEN
+        RAISE EXCEPTION 'the database must use UTF8 encoding';
+    END IF;
+    IF current_setting('server_version_num')::integer < 180000 THEN
+        RAISE EXCEPTION 'PostgreSQL 18 or later is required';
+    END IF;
+END
+$$;
+"""
+
+
 def upgrade() -> None:
+    op.execute(PRECONDITIONS_SQL)
     op.execute(ROLES_SQL)
     op.execute(DATABASE_HARDENING_SQL)
     op.execute(TABLES_SQL)
