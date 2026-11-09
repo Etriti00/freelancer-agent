@@ -1,0 +1,52 @@
+# Behaviour configuration. Secrets never go here (see .env.example).
+# Values are validated at startup; unknown keys are rejected.
+
+environment: production
+timezone: Europe/Belgrade
+# Times must be quoted "HH:MM" strings; unquoted YAML times are rejected.
+active_hours:
+  - { start: "07:00", end: "23:00" }
+
+discovery:
+  # Freelancer job ids, matching the profile skills set on 2026-11-09:
+  # Python, AI Automation, Automation, AI Development, AI Chatbot Development,
+  # AI Chatbot, Web Scraping, Workflow Automation, AI Integration,
+  # AI App Development, API Integration, API Development, Software Architecture,
+  # Web Development, Node.js, JavaScript, Full Stack Development, Next.js,
+  # Testing / QA, Machine Learning (ML)
+  skill_ids: [13, 3380, 1977, 2986, 2916, 2917, 95, 3381, 3375, 3384,
+              2165, 2164, 116, 1031, 500, 9, 1088, 2376, 67, 292]
+  languages: [en]
+  max_projects_fetched: 200
+  max_competing_bids: 40
+  # Small jobs first: a new profile with no reviews wins these most often.
+  min_budget_usd: 20
+  max_budget_usd: 600
+  excluded_countries: []
+
+fit:
+  triage_threshold: 55
+  final_threshold: 70
+
+caps:
+  # Free plan: 6 bids that refill slowly. Spend them only on the best fits.
+  # Validation keeps max_drafts_per_day + bids_kept_in_reserve <= bid_allowance.
+  bid_allowance: 6
+  max_drafts_per_run: 2
+  max_drafts_per_day: 4
+  bids_kept_in_reserve: 1
+  draft_ttl_hours: 12
+  daily_llm_budget_usd: 2.0
+
+pricing:
+  min_hourly_rate_usd: 25
+  min_fixed_price_usd: 30
+  max_over_budget_ratio: 1.5
+  owner_below_floor: refuse
+
+llm:
+  triage:    { provider: anthropic, model: claude-haiku-5-5,  temperature: 0.0, timeout_s: 30 }
+  analyst:   { provider: anthropic, model: claude-sonnet-5-5, temperature: 0.2, timeout_s: 60 }
+  generator: { provider: anthropic, model: claude-sonnet-5-5, temperature: 0.6, timeout_s: 60 }
+  critic:    { provider: gemini,    model: gemini-3.8-flash,  temperature: 0.0, timeout_s: 30 }
+  fallback:  { provider: openai,    model: gpt-6.1-sol,       temperature: 0.4, timeout_s: 60 }

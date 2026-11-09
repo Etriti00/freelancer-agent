@@ -1,0 +1,51 @@
+[project]
+name = "freelancer-agent"
+version = "0.1.0"
+description = "AI assisted Freelancer.com project discovery and bidding with Telegram approval"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "pydantic>=2.9,<3",
+    "pyyaml>=6.0.2,<7",
+    "keyring>=25.5,<26",
+    "tzdata>=2024.2",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.3,<10",
+    "ruff>=0.8,<1",
+    "pyright>=1.1.390,<2",
+    "types-pyyaml>=6.0.12",
+]
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/freelancer_agent"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "N", "S", "SIM", "RUF", "PL", "PT", "TRY"]
+ignore = ["TRY003", "PLR2004"]
+
+[tool.ruff.lint.per-file-ignores]
+# S311: tests use seeded random.Random for reproducible fuzzing, never for secrets.
+"tests/**" = ["S101", "PLR2004", "S311"]
+
+[tool.pyright]
+include = ["src", "tests"]
+pythonVersion = "3.12"
+typeCheckingMode = "strict"
+venvPath = "."
+venv = ".venv"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"

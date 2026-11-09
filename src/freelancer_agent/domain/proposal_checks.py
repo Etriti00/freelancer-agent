@@ -1,0 +1,178 @@
+"""Deterministic checks on a proposal before it can reach the owner or Freelancer.
+
+Two tiers. ``issues`` block the proposal: they are high precision (invisible
+characters, real addresses and numbers, explicit links outside the portfolio,
+placeholders, length), so ordinary developer writing does not lose a bid.
+``warnings`` are ambiguous findings shown on the owner's card; the owner sees
+every character and the critic model judges them too (ADR 0005).
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from enum import StrEnum
+from urllib.parse import unquote, urlsplit
+
+from freelancer_agent.domain.text_scan import (
+    OFF_PLATFORM,
+    bare_hosts,
+    deobfuscate,
+    explicit_links,
+    fold_for_wording,
+    has_email,
+    has_handle,
+    has_invisible,
+    has_phone,
+    has_split_phone,
+    utf16_length,
+    visible_nfkc,
+)
+
+# Card budget (spec 4.6): the proposal gets at most 3200 UTF-16 units of the 4096.
+MAX_PROPOSAL_UNITS = 3200
+# Very short bids read as spam. Counted in visible characters, unlike the maximum,
+# which is about Telegram's limit. Freelancer's own minimum is unverified.
+MIN_PROPOSAL_CHARS = 100
+
+PLACEHOLDER = re.compile(
+    r"(?i)\[[ \t]{0,3}(?:your|client|company|insert|recipient|name)\b[^\]\n]{0,40}\]"
+    r"|(?i:\{\{?[ \t]{0,3}(?:your|client|company|insert|name)\w{0,30}[ \t]{0,3}\}\}?)"
+    r"|(?i:<[ \t]{0,3}insert\b[^>\n]{0,40}>)"
+    r"|(?i:\blorem\s{1,3}ipsum\b)"
+    r"|\b(?:TODO|TBD|FIXME)[ \t]{0,3}:"
+)
+_TRAILING_PUNCTUATION = ".,;:!?)]}'\""
+
+
+class ProposalIssue(StrEnum):
+    EMPTY = "empty"
+    TOO_SHORT = "too_short"
+    TOO_LONG = "too_long"
+    HIDDEN_CHARACTERS = "hidden_characters"
+    PLACEHOLDER = "placeholder"
+    DISALLOWED_LINK = "disallowed_link"
+    CONTACT_DETAILS = "contact_details"
+
+
+class ProposalWarning(StrEnum):
+    POSSIBLE_LINK = "possible_link"
+    POSSIBLE_HANDLE = "possible_handle"
+    POSSIBLE_PHONE = "possible_phone"
+    OFF_PLATFORM_WORDING = "off_platform_wording"
+    OBFUSCATED_CONTACT = "obfuscated_contact"
+
+
+@dataclass(frozen=True, slots=True)
+class ProposalReport:
+    issues: tuple[ProposalIssue, ...]
+    warnings: tuple[ProposalWarning, ...]
+
+    @property
+    def blocked(self) -> bool:
+        return bool(self.issues)
+
+
+@dataclass(frozen=True, slots=True)
+class AllowedLink:
+    """An exact ASCII host plus a path prefix matched on a ``/`` boundary.
+
+    Paths compare case insensitively (GitHub user names are case insensitive).
+    """
+
+    host: str
+    path_prefix: str
+
+    @classmethod
+    def parse(cls, spec: str) -> AllowedLink:
+        host, _, path = spec.strip().partition("/")
+        if not host or not host.isascii():
+            raise ValueError(f"allowed link {spec!r} needs an ASCII host")
+        return cls(host=_canonical_host(host), path_prefix=("/" + path).rstrip("/").lower())
+
+    def permits(self, link: str) -> bool:
+        candidate = link.rstrip(_TRAILING_PUNCTUATION)
+        if not candidate.isascii():
+            return False  # homographs: the raw text is what gets sent
+        if "://" not in candidate:
+            candidate = "https://" + candidate
+        try:
+            parts = urlsplit(candidate)
+            port = parts.port
+        except ValueError:
+            return False
+        if parts.scheme.lower() != "https" or parts.username or parts.password or port:
+            return False
+        if _canonical_host(parts.hostname or "") != self.host:
+            return False
+        segments = unquote(parts.path).split("/")
+        if any(segment in (".", "..") for segment in segments):
+            return False
+        path = parts.path.rstrip("/").lower()
+        return (
+            not self.path_prefix
+            or path == self.path_prefix
+            or path.startswith(self.path_prefix + "/")
+        )
+
+    def allows_host(self, host: str) -> bool:
+        """A bare host mention (no path) is fine when it is the allowed host itself."""
+        return host.isascii() and _canonical_host(host) == self.host
+
+
+def _canonical_host(host: str) -> str:
+    return host.lower().rstrip(".").removeprefix("www.")
+
+
+def check_proposal(text: str, allowed_links: tuple[AllowedLink, ...] = ()) -> ProposalReport:
+    """Blocking issues and card warnings, each in a stable order."""
+    if not text.strip():
+        return ProposalReport((ProposalIssue.EMPTY,), ())
+    if utf16_length(text) > MAX_PROPOSAL_UNITS:
+        # Stop here: oversized text is rejected anyway and scanning it costs time.
+        return ProposalReport((ProposalIssue.TOO_LONG,), ())
+    visible = visible_nfkc(text)
+    wording = fold_for_wording(visible)
+    issues: list[ProposalIssue] = []
+    if len(visible.strip()) < MIN_PROPOSAL_CHARS:
+        issues.append(ProposalIssue.TOO_SHORT)
+    if has_invisible(text):
+        issues.append(ProposalIssue.HIDDEN_CHARACTERS)
+    if PLACEHOLDER.search(wording):
+        issues.append(ProposalIssue.PLACEHOLDER)
+    if any(not any(a.permits(link) for a in allowed_links) for link in explicit_links(visible)):
+        issues.append(ProposalIssue.DISALLOWED_LINK)
+    if has_email(visible) or has_phone(visible):
+        issues.append(ProposalIssue.CONTACT_DETAILS)
+
+    warnings: list[ProposalWarning] = []
+    if any(not _mention_allowed(h, allowed_links) for h in bare_hosts(visible)):
+        warnings.append(ProposalWarning.POSSIBLE_LINK)
+    if has_handle(visible):
+        warnings.append(ProposalWarning.POSSIBLE_HANDLE)
+    if ProposalIssue.CONTACT_DETAILS not in issues and has_split_phone(visible):
+        warnings.append(ProposalWarning.POSSIBLE_PHONE)
+    if OFF_PLATFORM.search(wording):
+        warnings.append(ProposalWarning.OFF_PLATFORM_WORDING)
+    if _reveals_contact(wording):
+        warnings.append(ProposalWarning.OBFUSCATED_CONTACT)
+    return ProposalReport(tuple(issues), tuple(warnings))
+
+
+def _mention_allowed(mention: str, allowed_links: tuple[AllowedLink, ...]) -> bool:
+    if "/" in mention:
+        return any(a.permits(mention) for a in allowed_links)
+    return any(a.allows_host(mention) for a in allowed_links)
+
+
+def _reveals_contact(wording: str) -> bool:
+    """True when undoing obfuscation exposes an address, number or link."""
+    revealed = deobfuscate(wording)
+    if revealed == wording:
+        return False
+    return (
+        has_email(revealed)
+        or has_phone(revealed)
+        or len(explicit_links(revealed)) > len(explicit_links(wording))
+        or len(bare_hosts(revealed)) > len(bare_hosts(wording))
+    )
