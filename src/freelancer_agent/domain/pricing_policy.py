@@ -22,6 +22,9 @@ MAX_PERIOD_DAYS = 365
 # Sanity bounds that keep Decimal arithmetic far from its precision limit.
 MAX_AMOUNT = Decimal(10_000_000)
 MAX_HOURS = Decimal(10_000)
+# Real rates span roughly 0.0001 (weakest currencies) to 5 USD per unit.
+MIN_USD_PER_UNIT = Decimal("0.000001")
+MAX_USD_PER_UNIT = Decimal(1000)
 
 
 class ProjectType(StrEnum):
@@ -44,8 +47,10 @@ class PricingContext:
     budget_max: Decimal
 
     def __post_init__(self) -> None:
-        if not self.usd_per_unit.is_finite() or self.usd_per_unit <= 0:
-            raise ValueError("usd_per_unit must be a positive finite number")
+        if not self.usd_per_unit.is_finite() or not (
+            MIN_USD_PER_UNIT <= self.usd_per_unit <= MAX_USD_PER_UNIT
+        ):
+            raise ValueError("usd_per_unit must be a plausible positive finite number")
         if not (self.budget_min.is_finite() and self.budget_max.is_finite()):
             raise ValueError("budget must be finite")
         if not (Decimal(0) <= self.budget_min <= self.budget_max <= MAX_AMOUNT):

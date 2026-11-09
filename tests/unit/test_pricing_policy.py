@@ -170,7 +170,14 @@ class TestBoundsInvariant:
 class TestContextAndPeriod:
     @pytest.mark.parametrize(
         ("rate", "low", "high"),
-        [(D(0), D(1), D(2)), (D("NaN"), D(1), D(2)), (D(1), D(5), D(2)), (D(1), D(0), D(0))],
+        [
+            (D(0), D(1), D(2)),
+            (D("NaN"), D(1), D(2)),
+            (D("1e-27"), D(1), D(2)),
+            (D(5000), D(1), D(2)),
+            (D(1), D(5), D(2)),
+            (D(1), D(0), D(0)),
+        ],
     )
     def test_invalid_context_is_rejected(self, rate: Decimal, low: Decimal, high: Decimal) -> None:
         with pytest.raises(ValueError, match="must"):

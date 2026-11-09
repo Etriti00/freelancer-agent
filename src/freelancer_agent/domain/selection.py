@@ -76,6 +76,8 @@ class Candidate:
     def __post_init__(self) -> None:
         if isinstance(self.llm_fit, bool) or not 0 <= self.llm_fit <= 100:
             raise ValueError("llm_fit must be 0 to 100")
+        if not (self.skill_overlap.is_finite() and self.age_hours.is_finite()):
+            raise ValueError("skill_overlap and age_hours must be finite")
         if not Decimal(0) <= self.skill_overlap <= Decimal(1):
             raise ValueError("skill_overlap must be 0 to 1")
         if self.bid_count < 0 or self.age_hours < 0:

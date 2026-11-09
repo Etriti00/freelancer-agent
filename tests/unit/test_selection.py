@@ -174,6 +174,12 @@ class TestSelection:
         with pytest.raises(ValueError, match="must"):
             Candidate(1, fit, D(overlap), bids, D(age))
 
+    def test_non_finite_inputs_are_rejected(self) -> None:
+        with pytest.raises(ValueError, match="finite"):
+            Candidate(1, 50, D("NaN"), 0, D(0))
+        with pytest.raises(ValueError, match="finite"):
+            Candidate(1, 50, D(1), 0, D("Infinity"))
+
     def test_boolean_fit_is_rejected(self) -> None:
         with pytest.raises(ValueError, match="llm_fit"):
             Candidate(1, True, D(1), 0, D(0))
