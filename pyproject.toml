@@ -9,6 +9,7 @@ dependencies = [
     "pyyaml>=6.0.2,<7",
     "keyring>=25.5,<26",
     "tzdata>=2024.2",
+    "requests>=2.34,<3",
 ]
 
 [dependency-groups]
@@ -17,6 +18,7 @@ dev = [
     "ruff>=0.8,<1",
     "pyright>=1.1.390,<2",
     "types-pyyaml>=6.0.12",
+    "types-requests>=2.32",
 ]
 
 [build-system]
