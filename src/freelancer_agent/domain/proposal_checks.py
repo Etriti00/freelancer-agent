@@ -1,8 +1,10 @@
 """Deterministic checks on a proposal before it can reach the owner or Freelancer.
 
-These run on LLM output and on owner edits alike. They catch what would break
-Freelancer's terms, hide content from the owner, or waste a bid; tone and quality
-are judged by the critic model instead.
+Two tiers. ``issues`` block the proposal: they are high precision (invisible
+characters, real addresses and numbers, explicit links outside the portfolio,
+placeholders, length), so ordinary developer writing does not lose a bid.
+``warnings`` are ambiguous findings shown on the owner's card; the owner sees
+every character and the critic model judges them too (ADR 0005).
 """
 
 from __future__ import annotations
@@ -10,30 +12,34 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import StrEnum
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from freelancer_agent.domain.text_scan import (
     OFF_PLATFORM,
-    find_links,
-    has_contact_details,
+    bare_hosts,
+    deobfuscate,
+    explicit_links,
+    fold_for_wording,
+    has_email,
+    has_handle,
     has_invisible,
-    normalize_for_scan,
+    has_phone,
     utf16_length,
+    visible_nfkc,
 )
 
 # Card budget (spec 4.6): the proposal gets at most 3200 UTF-16 units of the 4096.
 MAX_PROPOSAL_UNITS = 3200
-# Very short bids read as spam. Counted in visible characters after normalization,
-# unlike the maximum, which is about Telegram's limit. Freelancer's own minimum is
-# unverified; this one is ours.
+# Very short bids read as spam. Counted in visible characters, unlike the maximum,
+# which is about Telegram's limit. Freelancer's own minimum is unverified.
 MIN_PROPOSAL_CHARS = 100
 
 PLACEHOLDER = re.compile(
-    r"(?i)\[\s*(?:your|client|company|insert|recipient|name)\b[^\]\n]{0,40}\]"
-    r"|(?i:\{\{?\s*(?:your|client|company|insert|name)\w{0,30}\s*\}\}?)"
-    r"|(?i:<\s*insert\b[^>\n]{0,40}>)"
-    r"|(?i:\blorem\s+ipsum\b)"
-    r"|\b(?:TODO|TBD|FIXME)\s*:"
+    r"(?i)\[[ \t]{0,3}(?:your|client|company|insert|recipient|name)\b[^\]\n]{0,40}\]"
+    r"|(?i:\{\{?[ \t]{0,3}(?:your|client|company|insert|name)\w{0,30}[ \t]{0,3}\}\}?)"
+    r"|(?i:<[ \t]{0,3}insert\b[^>\n]{0,40}>)"
+    r"|(?i:\blorem\s{1,3}ipsum\b)"
+    r"|\b(?:TODO|TBD|FIXME)[ \t]{0,3}:"
 )
 _TRAILING_PUNCTUATION = ".,;:!?)]}'\""
 
@@ -44,14 +50,33 @@ class ProposalIssue(StrEnum):
     TOO_LONG = "too_long"
     HIDDEN_CHARACTERS = "hidden_characters"
     PLACEHOLDER = "placeholder"
-    DISALLOWED_URL = "disallowed_url"
+    DISALLOWED_LINK = "disallowed_link"
     CONTACT_DETAILS = "contact_details"
-    OFF_PLATFORM_CONTACT = "off_platform_contact"
+
+
+class ProposalWarning(StrEnum):
+    POSSIBLE_LINK = "possible_link"
+    POSSIBLE_HANDLE = "possible_handle"
+    OFF_PLATFORM_WORDING = "off_platform_wording"
+    OBFUSCATED_CONTACT = "obfuscated_contact"
+
+
+@dataclass(frozen=True, slots=True)
+class ProposalReport:
+    issues: tuple[ProposalIssue, ...]
+    warnings: tuple[ProposalWarning, ...]
+
+    @property
+    def blocked(self) -> bool:
+        return bool(self.issues)
 
 
 @dataclass(frozen=True, slots=True)
 class AllowedLink:
-    """An exact host plus a path prefix matched on a ``/`` boundary."""
+    """An exact ASCII host plus a path prefix matched on a ``/`` boundary.
+
+    Paths compare case insensitively (GitHub user names are case insensitive).
+    """
 
     host: str
     path_prefix: str
@@ -59,12 +84,14 @@ class AllowedLink:
     @classmethod
     def parse(cls, spec: str) -> AllowedLink:
         host, _, path = spec.strip().partition("/")
-        if not host:
-            raise ValueError(f"allowed link {spec!r} needs a host")
-        return cls(host=_canonical_host(host), path_prefix=("/" + path).rstrip("/"))
+        if not host or not host.isascii():
+            raise ValueError(f"allowed link {spec!r} needs an ASCII host")
+        return cls(host=_canonical_host(host), path_prefix=("/" + path).rstrip("/").lower())
 
     def permits(self, link: str) -> bool:
         candidate = link.rstrip(_TRAILING_PUNCTUATION)
+        if not candidate.isascii():
+            return False  # homographs: the raw text is what gets sent
         if "://" not in candidate:
             candidate = "https://" + candidate
         try:
@@ -76,50 +103,54 @@ class AllowedLink:
             return False
         if _canonical_host(parts.hostname or "") != self.host:
             return False
-        path = parts.path.rstrip("/")
+        segments = unquote(parts.path).split("/")
+        if any(segment in (".", "..") for segment in segments):
+            return False
+        path = parts.path.rstrip("/").lower()
         return (
             not self.path_prefix
             or path == self.path_prefix
             or path.startswith(self.path_prefix + "/")
         )
 
+    def allows_host(self, host: str) -> bool:
+        """A bare host mention (no path) is fine when it is the allowed host itself."""
+        return host.isascii() and _canonical_host(host) == self.host
+
 
 def _canonical_host(host: str) -> str:
-    lowered = host.lower().rstrip(".")
-    lowered = lowered.removeprefix("www.")
-    try:
-        return lowered.encode("idna").decode("ascii")
-    except UnicodeError:
-        return "\x00invalid"
+    return host.lower().rstrip(".").removeprefix("www.")
 
 
-def check_proposal(
-    text: str, allowed_links: tuple[AllowedLink, ...] = ()
-) -> tuple[ProposalIssue, ...]:
-    """Return every issue found, in a stable order. Empty tuple means it may proceed.
-
-    Contact details and off platform contact break Freelancer's terms and would put
-    the account at risk; links are allowed only to the owner's own portfolio.
-    Invisible characters are rejected because the owner must see every character
-    that will be sent.
-    """
+def check_proposal(text: str, allowed_links: tuple[AllowedLink, ...] = ()) -> ProposalReport:
+    """Blocking issues and card warnings, each in a stable order."""
     if not text.strip():
-        return (ProposalIssue.EMPTY,)
+        return ProposalReport((ProposalIssue.EMPTY,), ())
     if utf16_length(text) > MAX_PROPOSAL_UNITS:
         # Stop here: oversized text is rejected anyway and scanning it costs time.
-        return (ProposalIssue.TOO_LONG,)
+        return ProposalReport((ProposalIssue.TOO_LONG,), ())
+    visible = visible_nfkc(text)
+    wording = fold_for_wording(visible)
     issues: list[ProposalIssue] = []
-    scanned = normalize_for_scan(text)
-    if len(scanned.strip()) < MIN_PROPOSAL_CHARS:
+    if len(visible.strip()) < MIN_PROPOSAL_CHARS:
         issues.append(ProposalIssue.TOO_SHORT)
     if has_invisible(text):
         issues.append(ProposalIssue.HIDDEN_CHARACTERS)
-    if PLACEHOLDER.search(scanned):
+    if PLACEHOLDER.search(wording):
         issues.append(ProposalIssue.PLACEHOLDER)
-    if any(not any(a.permits(link) for a in allowed_links) for link in find_links(scanned)):
-        issues.append(ProposalIssue.DISALLOWED_URL)
-    if has_contact_details(scanned):
+    if any(not any(a.permits(link) for a in allowed_links) for link in explicit_links(visible)):
+        issues.append(ProposalIssue.DISALLOWED_LINK)
+    if has_email(visible) or has_phone(visible):
         issues.append(ProposalIssue.CONTACT_DETAILS)
-    if OFF_PLATFORM.search(scanned):
-        issues.append(ProposalIssue.OFF_PLATFORM_CONTACT)
-    return tuple(issues)
+
+    warnings: list[ProposalWarning] = []
+    if any(not any(a.allows_host(h) for a in allowed_links) for h in bare_hosts(visible)):
+        warnings.append(ProposalWarning.POSSIBLE_LINK)
+    if has_handle(visible):
+        warnings.append(ProposalWarning.POSSIBLE_HANDLE)
+    if OFF_PLATFORM.search(wording):
+        warnings.append(ProposalWarning.OFF_PLATFORM_WORDING)
+    revealed = deobfuscate(wording)
+    if revealed != wording and (has_email(revealed) or has_phone(revealed)):
+        warnings.append(ProposalWarning.OBFUSCATED_CONTACT)
+    return ProposalReport(tuple(issues), tuple(warnings))

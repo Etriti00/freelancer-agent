@@ -22,6 +22,8 @@ from freelancer_agent.domain.pricing_policy import (
     MAX_PERIOD_DAYS,
     MIN_PERIOD_DAYS,
 )
+from freelancer_agent.domain.proposal_checks import MAX_PROPOSAL_UNITS
+from freelancer_agent.domain.text_scan import utf16_length
 
 HASH_VERSION = 2
 _CURRENCY = re.compile(r"^[A-Z]{3}$")
@@ -54,12 +56,13 @@ class ApprovedContent:
         if self.kind not in ("bid", "reply"):
             raise ValueError("kind must be bid or reply")
         for name, value in (("target_id", self.target_id), ("rev", self.rev)):
-            if isinstance(value, bool) or value < 1:
+            if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
         if not self.draft_id.strip():
             raise ValueError("draft_id must not be empty")
         if (
-            not self.amount.is_finite()
+            type(self.amount) is not Decimal
+            or not self.amount.is_finite()
             or not Decimal(0) < self.amount <= MAX_AMOUNT
             or self.amount != self.amount.quantize(CENT)
         ):
@@ -72,6 +75,8 @@ class ApprovedContent:
             raise ValueError(f"period_days must be {MIN_PERIOD_DAYS} to {MAX_PERIOD_DAYS}")
         if self.text != normalize_text(self.text):
             raise ValueError("text must be normalized with normalize_text before hashing")
+        if not self.text.strip() or utf16_length(self.text) > MAX_PROPOSAL_UNITS:
+            raise ValueError(f"text must be 1 to {MAX_PROPOSAL_UNITS} UTF-16 units")
 
     def content_hash(self) -> str:
         """Hex SHA 256 over a canonical JSON encoding of every approved field."""
