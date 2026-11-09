@@ -207,6 +207,7 @@ class TestProposalBlocking:
             f" Thanks {HEAVY_HEART}{VS16} and {MAN}{ZWJ}{LAPTOP} ready to start.",
             f" Steps 1{VS16}{KEYCAP} #{VS16}{KEYCAP} and {LEFT_RIGHT_ARROW}{VS16} sync.",
             " Edit next.config.js/ts, package.json/scripts and app.module.ts/providers.",
+            " Export logo.svg/png, image.png/jpg and report.pdf/docx.",
             " Your order #123456789 is noted.",
         ],
     )
@@ -336,6 +337,16 @@ class TestProposalWarnings:
             (" Skype etrit.n", ProposalWarning.OFF_PLATFORM_WORDING),
             (" Drop me a line on telegram.", ProposalWarning.OFF_PLATFORM_WORDING),
             (" DM me on IG.", ProposalWarning.OFF_PLATFORM_WORDING),
+            (" Telegram - etrit_dev", ProposalWarning.OFF_PLATFORM_WORDING),
+            (" Telegram -etrit_dev", ProposalWarning.OFF_PLATFORM_WORDING),
+            (" signal - etrit_k", ProposalWarning.OFF_PLATFORM_WORDING),
+            (" skype- live:etrit", ProposalWarning.OFF_PLATFORM_WORDING),
+            # File extensions that are also country domains warn instead of passing.
+            (" etrit.sh/contact", ProposalWarning.POSSIBLE_LINK),
+            (" etrit.rs/kontakt", ProposalWarning.POSSIBLE_LINK),
+            (" etrit.md/cv", ProposalWarning.POSSIBLE_LINK),
+            (" etrit.py/x", ProposalWarning.POSSIBLE_LINK),
+            (" see etrit.rs today", ProposalWarning.POSSIBLE_LINK),
         ],
     )
     def test_ambiguous_findings_warn_without_blocking(

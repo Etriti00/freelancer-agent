@@ -116,6 +116,17 @@ _KNOWN_TLDS = frozenset(
         "ee",
         "cc",
         "ws",
+        # Seen in review probes as personal page domains.
+        "rs",
+        "al",
+        "xk",
+        "ca",
+        "pl",
+        "top",
+        "live",
+        "club",
+        "click",
+        "space",
     ]
 )
 # Link shorteners and chat links: always contact routes, whatever their case.
@@ -143,6 +154,8 @@ _CONTACT_HOSTS = frozenset(
         "calendly.com",
     ]
 )
+# Extensions that are also country domains: never ignored, only warned about.
+_AMBIGUOUS_EXTENSIONS = frozenset(["sh", "rs", "md", "py"])
 # A bare "name.ext/..." whose last part is a source file extension is a file path,
 # not a link. Everything else with a path is treated as a link (fails closed).
 _FILE_EXTENSIONS = frozenset(
@@ -151,6 +164,10 @@ _FILE_EXTENSIONS = frozenset(
         *("yml", "yaml", "toml", "lock", "css", "scss", "html", "htm", "vue", "svelte"),
         *("go", "rs", "rb", "php", "java", "kt", "cs", "cpp", "hpp", "sql", "sh", "ps1"),
         *("env", "txt", "xml", "csv", "ini", "cfg"),
+        # Media and documents. zip, mov and ai are real domains and stay out.
+        *("png", "jpg", "jpeg", "gif", "svg", "webp", "avif", "ico", "pdf", "doc", "docx"),
+        *("xls", "xlsx", "ppt", "pptx", "odt", "mp3", "mp4", "wav", "webm", "psd", "fig"),
+        "sketch",
     ]
 )
 
@@ -201,6 +218,10 @@ OFF_PLATFORM = re.compile(
     rf"|\b(?:{_PLATFORMS})\s{{0,3}}(?:id|number|handle|username)?\s{{0,3}}"
     rf"(?::|=|\(|\bis\b|\bas\b)\s{{0,3}}@?[\w+.]"
     rf"|\b(?:{_PLATFORMS})\s{{1,3}}@?[a-z][a-z0-9]{{0,29}}[_.\d][\w.]{{1,30}}"
+    # A dash with a space on one side, then a handle shaped value or a Skype id;
+    # "Telegram - based alerts" has no handle shape and stays quiet.
+    rf"|\b(?:{_PLATFORMS})(?:\s{{1,3}}-|-\s{{1,3}})\s{{0,3}}"
+    rf"(?:live:[\w.]{{1,30}}|@?[a-z][a-z0-9]{{0,29}}[_.\d][\w.]{{0,30}})"
 )
 
 _MAIL_PROVIDERS = (
@@ -303,6 +324,8 @@ def _host_kind(host: str, tld: str) -> str:
     lowered = host.lower()
     if lowered.removeprefix("www.") in _CONTACT_HOSTS or not host.isascii():
         return "block"
+    if tld.lower() in _AMBIGUOUS_EXTENSIONS:
+        return "warn"  # .sh, .rs, .md, .py are file names and country domains
     if tld.lower() in _FILE_EXTENSIONS:
         return "ignore"  # file paths such as next.config.js/ts
     return "block" if host == lowered else "warn"
