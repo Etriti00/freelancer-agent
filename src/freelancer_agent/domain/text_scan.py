@@ -286,7 +286,19 @@ def _joins_emoji(previous: str, following: str, text: str, index: int) -> bool:
     )
 
 
+_ASCII_VISIBLE = frozenset(chr(c) for c in range(0x20, 0x7F))
+
+
 def _is_invisible(char: str) -> bool:
+    # Printable ASCII is the overwhelming majority of real text and never invisible.
+    if char in _ASCII_VISIBLE:
+        return False
+    return _is_invisible_slow(char)
+
+
+@cache
+def _is_invisible_slow(char: str) -> bool:
+    """Category and range lookup, cached per distinct character (inputs are capped)."""
     code = ord(char)
     if unicodedata.category(char) in _INVISIBLE_CATEGORIES:
         return True
