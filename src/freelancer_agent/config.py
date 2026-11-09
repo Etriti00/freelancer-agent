@@ -223,6 +223,8 @@ SecretName = Literal[
     "openai_api_key",
     "gemini_api_key",
     "database_url",
+    # Migrations only; the running application never reads it.
+    "database_owner_url",
 ]
 
 

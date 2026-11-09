@@ -10,6 +10,8 @@ dependencies = [
     "keyring>=25.5,<26",
     "tzdata>=2024.2",
     "requests>=2.34,<3",
+    "psycopg[binary]>=3.3,<4",
+    "alembic>=1.20,<2",
 ]
 
 [dependency-groups]
@@ -19,6 +21,7 @@ dev = [
     "pyright>=1.1.390,<2",
     "types-pyyaml>=6.0.12",
     "types-requests>=2.32",
+    "testcontainers[postgres]>=4.15,<5",
 ]
 
 [build-system]
