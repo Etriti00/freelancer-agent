@@ -301,9 +301,33 @@ def visible_nfkc(text: str) -> str:
 
     Used for links, so no look alike folding happens here.
     """
-    normalized = unicodedata.normalize("NFKC", text[:MAX_SCAN_CHARS])[:MAX_SCAN_CHARS]
+    normalized = _nfkc_capped(text[:MAX_SCAN_CHARS])
     visible = "".join(c for c in normalized if c in _ALLOWED_CONTROLS or not _is_invisible(c))
     return visible.translate(_DOT_LIKE)
+
+
+_NFKC_CHUNK = 2_000
+
+
+def _nfkc_capped(text: str) -> str:
+    """NFKC that stops once the output reaches the scan cap.
+
+    Some characters expand up to 18 fold, so normalizing all input and truncating
+    afterwards does work the scan then throws away. Chunks end before a combining
+    mark so a base character and its marks are always normalized together.
+    """
+    parts: list[str] = []
+    produced = 0
+    start = 0
+    while start < len(text) and produced < MAX_SCAN_CHARS:
+        end = min(start + _NFKC_CHUNK, len(text))
+        while end < len(text) and unicodedata.combining(text[end]):
+            end += 1
+        chunk = unicodedata.normalize("NFKC", text[start:end])
+        parts.append(chunk)
+        produced += len(chunk)
+        start = end
+    return "".join(parts)[:MAX_SCAN_CHARS]
 
 
 def fold_for_wording(visible: str) -> str:
