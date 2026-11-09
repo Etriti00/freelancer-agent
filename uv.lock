@@ -171,6 +171,7 @@ dependencies = [
     { name = "pydantic" },
     { name = "pyyaml" },
     { name = "requests" },
+    { name = "sqlalchemy" },
     { name = "tzdata" },
 ]
 
@@ -192,6 +193,7 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.9,<3" },
     { name = "pyyaml", specifier = ">=6.0.2,<7" },
     { name = "requests", specifier = ">=2.34,<3" },
+    { name = "sqlalchemy", specifier = ">=2.1,<3" },
     { name = "tzdata", specifier = ">=2024.2" },
 ]
 

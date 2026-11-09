@@ -5,12 +5,17 @@ Revises:
 Create Date: 2026-11-09
 
 Spec section 5 and ADR 0002. Behavioural guards that need triggers (the status
-machine, immutable revisions, approval checks, the fa_mcp cancel rule) arrive in
-revision 0002.
+machine, immutable revisions, approval checks, the fa_mcp cancel rule, deriving
+the audit actor) arrive in revision 0002. Apply 0001 and 0002 together and create
+no login users before 0002 is in place.
 
-Reversible: yes. Downgrade drops every table and the four group roles. Roles are
-NOLOGIN groups; login users with passwords are provisioned outside migrations, so
-no secret lives in the repository.
+The roles are NOLOGIN groups. Login users with passwords are provisioned outside
+migrations, so no secret lives in the repository. Grants are column level where a
+role must not choose some columns (ids, statuses, audit attribution).
+
+Reversible only while the database holds no real data: downgrade drops every
+table and the four group roles (it assumes this migration created them). After go
+live, roll back by a Neon point in time restore or a forward fix, never downgrade.
 """
 
 from __future__ import annotations
@@ -22,12 +27,77 @@ down_revision = None
 branch_labels = None
 depends_on = None
 
+ROLES_SQL = """
+DO $$
+DECLARE
+    role_name text;
+BEGIN
+    FOREACH role_name IN ARRAY ARRAY['fa_drafter', 'fa_approver', 'fa_mcp', 'fa_maintenance']
+    LOOP
+        -- Roles are cluster wide: create once, never with LOGIN or a password.
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role_name) THEN
+            EXECUTE format('CREATE ROLE %I NOLOGIN', role_name);
+        END IF;
+        -- An existing role (from a branch or by hand) loses LOGIN; this fails loudly
+        -- if the owner may not administer it. A CREATEROLE owner (Neon) cannot
+        -- change the superuser, replication or bypass attributes, so those are
+        -- checked instead of set.
+        EXECUTE format('ALTER ROLE %I NOLOGIN', role_name);
+        IF EXISTS (
+            SELECT 1 FROM pg_roles
+            WHERE rolname = role_name
+            AND (rolsuper OR rolreplication OR rolbypassrls OR rolcreatedb OR rolcreaterole)
+        ) THEN
+            RAISE EXCEPTION 'role % has privileged attributes', role_name;
+        END IF;
+    END LOOP;
+    -- The group roles must not inherit anything from other roles.
+    IF EXISTS (
+        SELECT 1
+        FROM pg_auth_members AS m
+        JOIN pg_roles AS r ON r.oid = m.member
+        WHERE r.rolname IN ('fa_drafter', 'fa_approver', 'fa_mcp', 'fa_maintenance')
+    ) THEN
+        RAISE EXCEPTION 'an fa_ group role is a member of another role';
+    END IF;
+END
+$$;
+"""
+
+DATABASE_HARDENING_SQL = """
+-- Temporary tables shadow real ones on an unpinned search_path, so no app role
+-- may create them; nor may anyone but the owner create objects in public.
+DO $$
+BEGIN
+    EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC', current_database());
+END
+$$;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+"""
+
 TABLES_SQL = """
-CREATE FUNCTION set_updated_at() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION set_updated_at() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path = pg_catalog, pg_temp
+AS $$
 BEGIN
     NEW.updated_at := now();
     RETURN NEW;
 END;
+$$;
+
+-- Telegram counts message length in UTF-16 code units: characters outside the
+-- basic multilingual plane (most emoji) count twice.
+CREATE FUNCTION utf16_length(value text) RETURNS integer
+    LANGUAGE sql
+    IMMUTABLE
+    STRICT
+    PARALLEL SAFE
+    SET search_path = pg_catalog, pg_temp
+AS $$
+    SELECT char_length(value) + count(*)::integer
+    FROM unnest(string_to_array(value, NULL)) AS c
+    WHERE ascii(c) > 65535
 $$;
 
 CREATE TABLE clients (
@@ -59,8 +129,7 @@ CREATE TABLE projects (
     status text NOT NULL,
     disposition text NOT NULL DEFAULT 'new' CHECK (disposition IN (
         'new', 'drafted', 'skipped_filter', 'skipped_low_fit', 'rejected', 'expired',
-        'bid_submitted', 'bid_exists', 'closed'
-    )),
+        'bid_submitted', 'bid_exists', 'closed')),
     skip_reason text,
     first_seen_at timestamptz NOT NULL DEFAULT now(),
     fetched_at timestamptz NOT NULL DEFAULT now(),
@@ -90,6 +159,10 @@ CREATE TABLE project_analyses (
     created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX project_analyses_project_id_idx ON project_analyses (project_id);
+COMMENT ON COLUMN project_analyses.worth_low_minor IS
+    'Estimated worth in minor units of the project currency (projects.currency).';
+COMMENT ON COLUMN project_analyses.worth_high_minor IS
+    'Estimated worth in minor units of the project currency (projects.currency).';
 
 CREATE TABLE drafts (
     id uuid PRIMARY KEY DEFAULT uuidv7(),
@@ -127,8 +200,7 @@ CREATE TABLE draft_revisions (
     amount_minor bigint CHECK (amount_minor > 0),
     currency char(3) CHECK (currency ~ '^[A-Z]{3}$'),
     period_days integer CHECK (period_days BETWEEN 1 AND 365),
-    -- The application enforces 3200 UTF-16 units; code points are never more.
-    text text NOT NULL CHECK (char_length(text) BETWEEN 1 AND 3200),
+    text text NOT NULL CHECK (utf16_length(text) BETWEEN 1 AND 3200),
     content_hash char(64) NOT NULL CHECK (content_hash ~ '^[0-9a-f]{64}$'),
     author text NOT NULL CHECK (author IN ('llm', 'owner', 'mcp')),
     floor_minor bigint CHECK (floor_minor > 0),
@@ -138,6 +210,8 @@ CREATE TABLE draft_revisions (
     policy_adjustments jsonb NOT NULL DEFAULT '[]',
     created_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (draft_id, rev),
+    -- Approvals and tokens reference the exact hashed content of a revision.
+    UNIQUE (draft_id, rev, content_hash),
     -- A price is all three of amount, currency and period, or none (replies).
     CHECK ((amount_minor IS NULL) = (currency IS NULL)),
     CHECK ((amount_minor IS NULL) = (period_days IS NULL)),
@@ -149,7 +223,7 @@ CREATE TABLE approval_tokens (
     token_hash char(64) PRIMARY KEY CHECK (token_hash ~ '^[0-9a-f]{64}$'),
     draft_id uuid,
     rev integer,
-    content_hash char(64),
+    content_hash char(64) CHECK (content_hash ~ '^[0-9a-f]{64}$'),
     action text NOT NULL CHECK (
         action IN ('approve', 'edit_price', 'edit_text', 'reject', 'pause', 'resume')
     ),
@@ -157,7 +231,8 @@ CREATE TABLE approval_tokens (
     used_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
-    FOREIGN KEY (draft_id, rev) REFERENCES draft_revisions (draft_id, rev),
+    FOREIGN KEY (draft_id, rev, content_hash)
+        REFERENCES draft_revisions (draft_id, rev, content_hash),
     CHECK ((action IN ('pause', 'resume')) = (draft_id IS NULL)),
     CHECK ((draft_id IS NULL) = (rev IS NULL)),
     CHECK ((draft_id IS NULL) = (content_hash IS NULL))
@@ -173,7 +248,8 @@ CREATE TABLE approvals (
     github_run_id bigint NOT NULL,
     approved_at timestamptz NOT NULL DEFAULT now(),
     created_at timestamptz NOT NULL DEFAULT now(),
-    FOREIGN KEY (draft_id, rev) REFERENCES draft_revisions (draft_id, rev)
+    FOREIGN KEY (draft_id, rev, content_hash)
+        REFERENCES draft_revisions (draft_id, rev, content_hash)
 );
 
 CREATE TABLE telegram_updates (
@@ -184,7 +260,7 @@ CREATE TABLE telegram_updates (
 
 CREATE TABLE pending_prompts (
     id uuid PRIMARY KEY DEFAULT uuidv7(),
-    prompt_message_id bigint UNIQUE,
+    prompt_message_id bigint,
     chat_id bigint NOT NULL,
     draft_id uuid NOT NULL,
     rev integer NOT NULL,
@@ -193,6 +269,8 @@ CREATE TABLE pending_prompts (
     consumed_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
+    -- Telegram message ids are unique per chat, not globally.
+    UNIQUE (chat_id, prompt_message_id),
     FOREIGN KEY (draft_id, rev) REFERENCES draft_revisions (draft_id, rev)
 );
 CREATE INDEX pending_prompts_draft_id_idx ON pending_prompts (draft_id);
@@ -256,29 +334,7 @@ CREATE TABLE runtime_state (
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 INSERT INTO runtime_state (id) VALUES (1);
-"""
 
-ROLES_SQL = """
-DO $$
-BEGIN
-    -- Roles are cluster wide: create once, never with LOGIN or a password.
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'fa_drafter') THEN
-        CREATE ROLE fa_drafter NOLOGIN;
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'fa_approver') THEN
-        CREATE ROLE fa_approver NOLOGIN;
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'fa_mcp') THEN
-        CREATE ROLE fa_mcp NOLOGIN;
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'fa_maintenance') THEN
-        CREATE ROLE fa_maintenance NOLOGIN;
-    END IF;
-END
-$$;
-"""
-
-UPDATED_AT_TRIGGERS_SQL = """
 CREATE TRIGGER clients_set_updated_at BEFORE UPDATE ON clients
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 CREATE TRIGGER projects_set_updated_at BEFORE UPDATE ON projects
@@ -295,54 +351,78 @@ CREATE TRIGGER runtime_state_set_updated_at BEFORE UPDATE ON runtime_state
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 """
 
-# ADR 0002. fa_mcp gets nothing on approval_tokens, approvals, telegram_updates or
-# pending_prompts; only fa_approver inserts approvals; only fa_maintenance deletes;
-# no role may change or remove audit_log rows.
+# ADR 0002 grant matrix. Column lists keep roles from choosing columns they must
+# not control: the laptop role creates drafts only with the columns a new draft
+# needs and may only change status (0002 restricts which statuses); nobody sets
+# audit ids, timestamps or (from 0002) the actor; token and prompt updates are
+# limited to consuming them.
 GRANTS_SQL = """
 REVOKE ALL ON clients, projects, project_analyses, drafts, draft_revisions,
     approval_tokens, approvals, telegram_updates, pending_prompts, audit_log,
     llm_calls, runs, runtime_state FROM PUBLIC;
+REVOKE ALL ON FUNCTION set_updated_at(), utf16_length(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION utf16_length(text)
+    TO fa_drafter, fa_approver, fa_mcp, fa_maintenance;
 
 GRANT USAGE ON SCHEMA public TO fa_drafter, fa_approver, fa_mcp, fa_maintenance;
 
-GRANT SELECT, INSERT, UPDATE ON clients, projects, drafts, approval_tokens, runs
-    TO fa_drafter;
-GRANT SELECT, INSERT ON project_analyses, draft_revisions, audit_log, llm_calls
-    TO fa_drafter;
+GRANT INSERT (actor, event, draft_id, project_id, trace_id, details) ON audit_log
+    TO fa_drafter, fa_approver, fa_mcp, fa_maintenance;
+GRANT SELECT ON audit_log TO fa_drafter, fa_approver, fa_mcp, fa_maintenance;
+
+GRANT SELECT, INSERT, UPDATE ON clients, projects, drafts, runs TO fa_drafter;
+GRANT SELECT, INSERT ON project_analyses, draft_revisions, llm_calls TO fa_drafter;
+GRANT SELECT, INSERT ON approval_tokens TO fa_drafter;
+GRANT UPDATE (used_at) ON approval_tokens TO fa_drafter;
 GRANT SELECT ON approvals TO fa_drafter;
-GRANT SELECT, UPDATE ON pending_prompts, runtime_state TO fa_drafter;
+GRANT SELECT ON pending_prompts TO fa_drafter;
+GRANT UPDATE (consumed_at) ON pending_prompts TO fa_drafter;
+GRANT SELECT, UPDATE ON runtime_state TO fa_drafter;
 
 GRANT SELECT ON clients, projects, project_analyses, runs TO fa_approver;
 GRANT SELECT, UPDATE ON drafts, runtime_state TO fa_approver;
-GRANT SELECT, INSERT ON draft_revisions, approvals, telegram_updates, audit_log
-    TO fa_approver;
-GRANT SELECT, INSERT, UPDATE ON approval_tokens, pending_prompts TO fa_approver;
+GRANT SELECT, INSERT ON draft_revisions, approvals, telegram_updates TO fa_approver;
+GRANT SELECT, INSERT ON approval_tokens, pending_prompts TO fa_approver;
+GRANT UPDATE (used_at) ON approval_tokens TO fa_approver;
+GRANT UPDATE (prompt_message_id, consumed_at) ON pending_prompts TO fa_approver;
 
-GRANT SELECT ON clients, projects, runs, runtime_state TO fa_mcp;
-GRANT SELECT, INSERT ON project_analyses, draft_revisions, audit_log TO fa_mcp;
-GRANT SELECT, INSERT, UPDATE ON drafts TO fa_mcp;
+GRANT SELECT ON clients, projects, project_analyses, drafts, draft_revisions, runs,
+    runtime_state TO fa_mcp;
+GRANT INSERT (project_id, fit_score, skill_overlap, est_hours_low, est_hours_high,
+    complexity, worth_low_minor, worth_high_minor, budget_realism, competition_summary,
+    red_flags, prompt_versions, trace_id) ON project_analyses TO fa_mcp;
+GRANT INSERT (kind, project_id, thread_id, source, injection_flag, expires_at) ON drafts
+    TO fa_mcp;
+GRANT UPDATE (status) ON drafts TO fa_mcp;
+GRANT INSERT (draft_id, rev, amount_minor, currency, period_days, text, content_hash,
+    author, floor_minor, ceiling_minor, exchange_rate, hours_low_clamped,
+    policy_adjustments) ON draft_revisions TO fa_mcp;
 
 GRANT SELECT, UPDATE, DELETE ON clients, projects TO fa_maintenance;
 GRANT SELECT, DELETE ON project_analyses, drafts, draft_revisions, approval_tokens,
     approvals, telegram_updates, pending_prompts, llm_calls, runs TO fa_maintenance;
-GRANT SELECT, INSERT ON audit_log TO fa_maintenance;
 GRANT SELECT ON runtime_state TO fa_maintenance;
 """
 
 DOWNGRADE_SQL = """
 DROP TABLE IF EXISTS runtime_state, runs, llm_calls, audit_log, pending_prompts,
     telegram_updates, approvals, approval_tokens, draft_revisions, drafts,
-    project_analyses, projects, clients CASCADE;
-DROP FUNCTION IF EXISTS set_updated_at();
+    project_analyses, projects, clients;
+DROP FUNCTION IF EXISTS set_updated_at(), utf16_length(text);
 REVOKE ALL ON SCHEMA public FROM fa_drafter, fa_approver, fa_mcp, fa_maintenance;
 DROP ROLE IF EXISTS fa_drafter, fa_approver, fa_mcp, fa_maintenance;
+DO $$
+BEGIN
+    EXECUTE format('GRANT TEMPORARY ON DATABASE %I TO PUBLIC', current_database());
+END
+$$;
 """
 
 
 def upgrade() -> None:
     op.execute(ROLES_SQL)
+    op.execute(DATABASE_HARDENING_SQL)
     op.execute(TABLES_SQL)
-    op.execute(UPDATED_AT_TRIGGERS_SQL)
     op.execute(GRANTS_SQL)
 
 

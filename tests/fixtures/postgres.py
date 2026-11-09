@@ -1,9 +1,17 @@
-"""Real PostgreSQL in a throwaway container (same major version as Neon, 18)."""
+"""Real PostgreSQL in a throwaway container, set up the way Neon is.
+
+Neon's owner role is not a superuser: it owns the database and may create roles.
+Migrations here run as such an owner, so anything that would need a superuser
+fails in tests before it fails on Neon. Assertions connect as the container
+superuser, which can act as any application role with SET ROLE.
+"""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import psycopg
 import pytest
@@ -13,39 +21,81 @@ from testcontainers.community.postgres import PostgresContainer
 from freelancer_agent.store.migrate import upgrade
 
 POSTGRES_IMAGE = "postgres:18-alpine"
+OWNER = "app_owner"
+OWNER_PASSWORD = "owner-test-password"  # noqa: S105 (throwaway container)
+APP_DB = "app"
 
 
-def start_postgres() -> PostgresContainer:
+@dataclass(frozen=True)
+class DatabaseUrls:
+    owner_url: str
+    superuser_url: str
+
+
+def _with_credentials(url: str, user: str, password: str, database: str) -> str:
+    parts = urlsplit(url)
+    netloc = f"{user}:{password}@{parts.hostname}:{parts.port}"
+    return urlunsplit((parts.scheme, netloc, f"/{database}", "", ""))
+
+
+def start_neon_like() -> tuple[PostgresContainer, DatabaseUrls]:
+    """A server with a non superuser CREATEROLE owner that owns the app database."""
     container = PostgresContainer(POSTGRES_IMAGE, driver=None)
     container.start()
-    return container
+    admin_url = container.get_connection_url()
+    with psycopg.connect(admin_url, autocommit=True) as admin:
+        admin.execute(
+            sql.SQL("CREATE ROLE {} LOGIN CREATEROLE PASSWORD {}").format(
+                sql.Identifier(OWNER), sql.Literal(OWNER_PASSWORD)
+            )
+        )
+        admin.execute(
+            sql.SQL("CREATE DATABASE {} OWNER {}").format(
+                sql.Identifier(APP_DB), sql.Identifier(OWNER)
+            )
+        )
+    parts = urlsplit(admin_url)
+    return container, DatabaseUrls(
+        owner_url=_with_credentials(admin_url, OWNER, OWNER_PASSWORD, APP_DB),
+        superuser_url=_with_credentials(
+            admin_url, parts.username or "", parts.password or "", APP_DB
+        ),
+    )
 
 
 @pytest.fixture(scope="session")
-def migrated_db_url() -> Iterator[str]:
+def migrated_database() -> Iterator[DatabaseUrls]:
     """One migrated database for the session; tests isolate through rollbacks."""
-    container = start_postgres()
+    container, database = start_neon_like()
     try:
-        url = container.get_connection_url()
-        upgrade(url)
-        yield url
+        upgrade(database.owner_url)
+        yield database
     finally:
         container.stop()
 
 
 @pytest.fixture
-def db(migrated_db_url: str) -> Iterator[psycopg.Connection[Any]]:
-    """A connection whose whole test runs in one transaction that is rolled back."""
-    with psycopg.connect(migrated_db_url) as connection:
-        try:
-            yield connection
-        finally:
-            connection.rollback()
+def db(migrated_database: DatabaseUrls) -> Iterator[psycopg.Connection[Any]]:
+    """A connection whose whole test runs in one transaction that is always rolled back.
+
+    The connection is in autocommit mode and the outer block forces a rollback, so
+    every ``connection.transaction()`` inside a test is a savepoint and nothing a
+    test does can ever be committed, even when an expected failure does not happen.
+    """
+    with (
+        psycopg.connect(migrated_database.superuser_url, autocommit=True) as connection,
+        connection.transaction(force_rollback=True),
+    ):
+        yield connection
 
 
 def as_role(connection: psycopg.Connection[Any], role: str) -> None:
     """Act as an application role for the rest of the test transaction."""
     connection.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(role)))
+
+
+def reset_role(connection: psycopg.Connection[Any]) -> None:
+    connection.execute("RESET ROLE")
 
 
 def insert_project(connection: psycopg.Connection[Any], project_id: int = 4242) -> int:

@@ -10,7 +10,13 @@ import pytest
 from psycopg import errors
 
 from freelancer_agent.store.migrate import downgrade, upgrade
-from tests.fixtures.postgres import as_role, insert_draft, insert_project, start_postgres
+from tests.fixtures.postgres import (
+    as_role,
+    insert_draft,
+    insert_project,
+    reset_role,
+    start_neon_like,
+)
 
 Conn = psycopg.Connection[Any]
 
@@ -30,8 +36,69 @@ TABLES = (
     "runs",
     "runtime_state",
 )
-PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE")
+PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
 HASH = "a" * 64
+OTHER_HASH = "b" * 64
+EMOJI = chr(0x1F600)
+
+SEL, INS, UPD, DEL = "SELECT", "INSERT", "UPDATE", "DELETE"
+# Table level privileges exactly as ADR 0002 grants them. Column level grants
+# (checked separately) do not show up here.
+EXPECTED: dict[str, dict[str, set[str]]] = {
+    "fa_drafter": {
+        "clients": {SEL, INS, UPD},
+        "projects": {SEL, INS, UPD},
+        "project_analyses": {SEL, INS},
+        "drafts": {SEL, INS, UPD},
+        "draft_revisions": {SEL, INS},
+        "approval_tokens": {SEL, INS},
+        "approvals": {SEL},
+        "pending_prompts": {SEL},
+        "audit_log": {SEL},
+        "llm_calls": {SEL, INS},
+        "runs": {SEL, INS, UPD},
+        "runtime_state": {SEL, UPD},
+    },
+    "fa_approver": {
+        "clients": {SEL},
+        "projects": {SEL},
+        "project_analyses": {SEL},
+        "drafts": {SEL, UPD},
+        "draft_revisions": {SEL, INS},
+        "approval_tokens": {SEL, INS},
+        "approvals": {SEL, INS},
+        "telegram_updates": {SEL, INS},
+        "pending_prompts": {SEL, INS},
+        "audit_log": {SEL},
+        "runs": {SEL},
+        "runtime_state": {SEL, UPD},
+    },
+    "fa_mcp": {
+        "clients": {SEL},
+        "projects": {SEL},
+        "project_analyses": {SEL},
+        "drafts": {SEL},
+        "draft_revisions": {SEL},
+        "audit_log": {SEL},
+        "runs": {SEL},
+        "runtime_state": {SEL},
+    },
+    "fa_maintenance": {
+        "clients": {SEL, UPD, DEL},
+        "projects": {SEL, UPD, DEL},
+        "project_analyses": {SEL, DEL},
+        "drafts": {SEL, DEL},
+        "draft_revisions": {SEL, DEL},
+        "approval_tokens": {SEL, DEL},
+        "approvals": {SEL, DEL},
+        "telegram_updates": {SEL, DEL},
+        "pending_prompts": {SEL, DEL},
+        "audit_log": {SEL},
+        "llm_calls": {SEL, DEL},
+        "runs": {SEL, DEL},
+        "runtime_state": {SEL},
+    },
+}
 
 
 def privileges(db: Conn, role: str, table: str) -> set[str]:
@@ -43,9 +110,16 @@ def privileges(db: Conn, role: str, table: str) -> set[str]:
     }
 
 
-def fails(db: Conn, sql: LiteralString, params: tuple[Any, ...], error: type[Exception]) -> None:
+def column_privilege(db: Conn, role: str, table: str, column: str, privilege: str) -> bool:
+    row = db.execute(
+        "SELECT has_column_privilege(%s, %s, %s, %s)", (role, table, column, privilege)
+    ).fetchone()
+    return row == (True,)
+
+
+def fails(db: Conn, query: LiteralString, params: tuple[Any, ...], error: type[Exception]) -> None:
     with pytest.raises(error), db.transaction():
-        db.execute(sql, params)
+        db.execute(query, params)
 
 
 def insert_revision(db: Conn, draft_id: str, *, rev: int = 1, **overrides: Any) -> None:
@@ -54,6 +128,7 @@ def insert_revision(db: Conn, draft_id: str, *, rev: int = 1, **overrides: Any) 
         "currency": "USD",
         "period_days": 3,
         "text": "A proposal.",
+        "content_hash": HASH,
         "floor_minor": 3000,
         "ceiling_minor": 37500,
         "exchange_rate": 1,
@@ -70,7 +145,7 @@ def insert_revision(db: Conn, draft_id: str, *, rev: int = 1, **overrides: Any) 
             values["currency"],
             values["period_days"],
             values["text"],
-            HASH,
+            values["content_hash"],
             values["floor_minor"],
             values["ceiling_minor"],
             values["exchange_rate"],
@@ -78,8 +153,16 @@ def insert_revision(db: Conn, draft_id: str, *, rev: int = 1, **overrides: Any) 
     )
 
 
+def insert_approval(db: Conn, draft_id: str, content_hash: str = HASH) -> None:
+    db.execute(
+        "INSERT INTO approvals (draft_id, rev, content_hash, telegram_user_id,"
+        " telegram_update_id, github_run_id) VALUES (%s, 1, %s, 1, 1, 1)",
+        (draft_id, content_hash),
+    )
+
+
 class TestMigrations:
-    def test_upgrade_creates_every_table_and_role(self, db: Conn) -> None:
+    def test_upgrade_creates_every_table_and_nologin_role(self, db: Conn) -> None:
         tables = {
             row[0]
             for row in db.execute(
@@ -89,17 +172,18 @@ class TestMigrations:
         assert set(TABLES) <= tables
         for role in ROLES:
             row = db.execute(
-                "SELECT rolcanlogin FROM pg_roles WHERE rolname = %s", (role,)
+                "SELECT rolcanlogin, rolsuper, rolcreaterole, rolcreatedb, rolbypassrls"
+                " FROM pg_roles WHERE rolname = %s",
+                (role,),
             ).fetchone()
-            assert row == (False,), f"{role} must exist as a NOLOGIN group role"
+            assert row == (False, False, False, False, False), role
 
-    def test_downgrade_and_upgrade_round_trip_on_a_fresh_server(self) -> None:
-        container = start_postgres()
+    def test_round_trip_as_a_non_superuser_owner_like_neon(self) -> None:
+        container, database = start_neon_like()
         try:
-            url = container.get_connection_url()
-            upgrade(url)
-            downgrade(url, "base")
-            with psycopg.connect(url) as conn:
+            upgrade(database.owner_url)
+            downgrade(database.owner_url, "base")
+            with psycopg.connect(database.superuser_url) as conn:
                 left = conn.execute(
                     "SELECT count(*) FROM information_schema.tables"
                     " WHERE table_schema = 'public' AND table_name <> 'alembic_version'"
@@ -109,52 +193,156 @@ class TestMigrations:
                 ).fetchone()
             assert left == (0,)
             assert roles == (0,)
-            upgrade(url)  # and back again
+            upgrade(database.owner_url)  # and back again
         finally:
             container.stop()
 
+    def test_an_existing_login_role_is_forced_back_to_nologin(self) -> None:
+        container, database = start_neon_like()
+        try:
+            with psycopg.connect(database.owner_url, autocommit=True) as owner:
+                owner.execute("CREATE ROLE fa_drafter LOGIN PASSWORD 'preexisting'")
+            upgrade(database.owner_url)
+            with psycopg.connect(database.superuser_url) as conn:
+                row = conn.execute(
+                    "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'fa_drafter'"
+                ).fetchone()
+            assert row == (False,)
+        finally:
+            container.stop()
+
+    def test_all_updated_at_triggers_exist(self, db: Conn) -> None:
+        tables = {
+            row[0]
+            for row in db.execute(
+                "SELECT c.relname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid"
+                " WHERE t.tgname LIKE '%%set_updated_at'"
+            )
+        }
+        assert tables == {
+            "clients",
+            "projects",
+            "drafts",
+            "approval_tokens",
+            "pending_prompts",
+            "runs",
+            "runtime_state",
+        }
+
 
 class TestGrants:
+    @pytest.mark.parametrize("role", ROLES)
+    def test_table_privileges_match_adr_0002_exactly(self, db: Conn, role: str) -> None:
+        actual = {t: p for t in TABLES if (p := privileges(db, role, t))}
+        assert actual == EXPECTED[role]
+
     def test_public_has_no_table_privileges(self, db: Conn) -> None:
         for table in TABLES:
             assert privileges(db, "public", table) == set(), table
 
-    def test_the_laptop_role_cannot_touch_tokens_or_approvals(self, db: Conn) -> None:
-        for table in ("approval_tokens", "approvals", "telegram_updates", "pending_prompts"):
-            assert privileges(db, "fa_mcp", table) == set(), table
+    @pytest.mark.parametrize(
+        ("role", "table", "column", "privilege", "allowed"),
+        [
+            ("fa_mcp", "drafts", "kind", INS, True),
+            ("fa_mcp", "drafts", "source", INS, True),
+            ("fa_mcp", "drafts", "status", INS, False),
+            ("fa_mcp", "drafts", "current_rev", INS, False),
+            ("fa_mcp", "drafts", "claimed_at", INS, False),
+            ("fa_mcp", "drafts", "status", UPD, True),
+            ("fa_mcp", "drafts", "source", UPD, False),
+            ("fa_mcp", "drafts", "unknown_recoveries", UPD, False),
+            ("fa_mcp", "drafts", "injection_flag", UPD, False),
+            ("fa_mcp", "draft_revisions", "text", INS, True),
+            ("fa_mcp", "draft_revisions", "created_at", INS, False),
+            ("fa_mcp", "project_analyses", "id", INS, False),
+            ("fa_drafter", "approval_tokens", "used_at", UPD, True),
+            ("fa_drafter", "approval_tokens", "draft_id", UPD, False),
+            ("fa_drafter", "pending_prompts", "consumed_at", UPD, True),
+            ("fa_drafter", "pending_prompts", "rev", UPD, False),
+            ("fa_approver", "pending_prompts", "prompt_message_id", UPD, True),
+            ("fa_approver", "pending_prompts", "draft_id", UPD, False),
+            ("fa_mcp", "audit_log", "actor", INS, True),
+            ("fa_mcp", "audit_log", "id", INS, False),
+            ("fa_mcp", "audit_log", "at", INS, False),
+            ("fa_drafter", "audit_log", "id", INS, False),
+        ],
+    )
+    def test_column_level_grants(  # noqa: PLR0913 (one parametrized case per column)
+        self, db: Conn, *, role: str, table: str, column: str, privilege: str, allowed: bool
+    ) -> None:
+        assert column_privilege(db, role, table, column, privilege) is allowed
 
-    def test_only_the_approver_can_insert_approvals(self, db: Conn) -> None:
-        inserters = {r for r in ROLES if "INSERT" in privileges(db, r, "approvals")}
-        assert inserters == {"fa_approver"}
 
-    def test_no_role_can_change_or_remove_audit_rows(self, db: Conn) -> None:
-        for role in ROLES:
-            assert not privileges(db, role, "audit_log") & {"UPDATE", "DELETE"}, role
-
-    def test_only_maintenance_can_delete(self, db: Conn) -> None:
-        for role in ("fa_drafter", "fa_approver", "fa_mcp"):
-            for table in TABLES:
-                assert "DELETE" not in privileges(db, role, table), (role, table)
-
-    def test_the_laptop_role_is_refused_at_runtime(self, db: Conn) -> None:
+class TestRoleBehaviour:
+    def test_the_laptop_role_cannot_create_an_already_approved_draft(self, db: Conn) -> None:
+        project = insert_project(db)
         as_role(db, "fa_mcp")
-        fails(db, "SELECT * FROM approval_tokens", (), errors.InsufficientPrivilege)
         fails(
             db,
-            "INSERT INTO approvals (draft_id, rev, content_hash, telegram_user_id,"
-            " telegram_update_id, github_run_id) VALUES (%s, 1, %s, 1, 1, 1)",
-            (str(uuid.uuid4()), HASH),
+            "INSERT INTO drafts (kind, project_id, status, source, expires_at)"
+            " VALUES ('bid', %s, 'approved', 'mcp', now())",
+            (project,),
+            errors.InsufficientPrivilege,
+        )
+        db.execute(
+            "INSERT INTO drafts (kind, project_id, source, expires_at)"
+            " VALUES ('bid', %s, 'mcp', now())",
+            (project,),
+        )
+
+    def test_the_laptop_role_cannot_reassign_a_draft(self, db: Conn) -> None:
+        draft = insert_draft(db, insert_project(db))
+        as_role(db, "fa_mcp")
+        fails(
+            db,
+            "UPDATE drafts SET source = 'mcp' WHERE id = %s",
+            (draft,),
             errors.InsufficientPrivilege,
         )
 
-    def test_runner_role_can_write_the_audit_log(self, db: Conn) -> None:
-        as_role(db, "fa_drafter")
-        row = db.execute(
-            "INSERT INTO audit_log (actor, event) VALUES ('runner', 'test') RETURNING id"
-        ).fetchone()
-        assert row is not None
+    def test_the_laptop_role_cannot_read_tokens_or_approve(self, db: Conn) -> None:
+        draft = insert_draft(db, insert_project(db))
+        insert_revision(db, draft)
+        as_role(db, "fa_mcp")
+        fails(db, "SELECT * FROM approval_tokens", (), errors.InsufficientPrivilege)
+        with pytest.raises(errors.InsufficientPrivilege), db.transaction():
+            insert_approval(db, draft)
+
+    def test_no_role_can_create_temporary_tables(self, db: Conn) -> None:
+        for role in ROLES:
+            as_role(db, role)
+            fails(db, "CREATE TEMP TABLE approvals (x int)", (), errors.InsufficientPrivilege)
+            reset_role(db)
+
+    def test_audit_rows_cannot_be_forged(self, db: Conn) -> None:
+        as_role(db, "fa_mcp")
+        fails(
+            db,
+            "INSERT INTO audit_log (id, at, actor, event) OVERRIDING SYSTEM VALUE"
+            " VALUES (999999, '2020-01-01', 'owner', 'forged')",
+            (),
+            errors.InsufficientPrivilege,
+        )
+        db.execute("INSERT INTO audit_log (actor, event) VALUES ('mcp', 'drafted')")
         fails(db, "UPDATE audit_log SET event = 'x'", (), errors.InsufficientPrivilege)
         fails(db, "DELETE FROM audit_log", (), errors.InsufficientPrivilege)
+
+    def test_the_approver_can_record_an_approval_for_the_exact_content(self, db: Conn) -> None:
+        draft = insert_draft(db, insert_project(db))
+        insert_revision(db, draft)
+        as_role(db, "fa_approver")
+        with pytest.raises(errors.ForeignKeyViolation), db.transaction():
+            insert_approval(db, draft, content_hash=OTHER_HASH)
+        insert_approval(db, draft)
+
+    def test_maintenance_can_delete_a_draft_graph(self, db: Conn) -> None:
+        draft = insert_draft(db, insert_project(db))
+        insert_revision(db, draft)
+        insert_approval(db, draft)
+        as_role(db, "fa_maintenance")
+        db.execute("DELETE FROM approvals WHERE draft_id = %s", (draft,))
+        db.execute("DELETE FROM draft_revisions WHERE draft_id = %s", (draft,))
+        db.execute("DELETE FROM drafts WHERE id = %s", (draft,))
 
 
 class TestConstraints:
@@ -198,16 +386,23 @@ class TestConstraints:
             {"floor_minor": None},
             {"floor_minor": 40000},
             {"text": "x" * 3201},
+            {"text": EMOJI * 1601},
             {"text": ""},
             {"period_days": 366},
             {"amount_minor": 0},
             {"exchange_rate": 0},
+            {"content_hash": "not-a-hash"},
         ],
     )
     def test_revision_values_are_checked(self, db: Conn, overrides: dict[str, Any]) -> None:
         draft = insert_draft(db, insert_project(db))
         with pytest.raises(errors.CheckViolation), db.transaction():
             insert_revision(db, draft, **overrides)
+
+    def test_proposal_length_is_counted_in_utf16_units(self, db: Conn) -> None:
+        assert db.execute("SELECT utf16_length(%s)", (EMOJI * 3 + "ab",)).fetchone() == (8,)
+        draft = insert_draft(db, insert_project(db))
+        insert_revision(db, draft, text=EMOJI * 1600)
 
     def test_a_reply_revision_has_no_price(self, db: Conn) -> None:
         draft = db.execute(
@@ -226,10 +421,7 @@ class TestConstraints:
             exchange_rate=None,
         )
 
-    @pytest.mark.parametrize(
-        ("action", "bound"),
-        [("approve", False), ("pause", True)],
-    )
+    @pytest.mark.parametrize(("action", "bound"), [("approve", False), ("pause", True)])
     def test_tokens_bind_to_a_draft_exactly_when_the_action_needs_one(
         self, db: Conn, action: str, bound: bool
     ) -> None:
@@ -240,23 +432,53 @@ class TestConstraints:
             db,
             "INSERT INTO approval_tokens (token_hash, draft_id, rev, content_hash, action,"
             " expires_at) VALUES (%s, %s, %s, %s, %s, now())",
-            ("b" * 64, *params, action),
+            ("c" * 64, *params, action),
             errors.CheckViolation,
         )
 
-    def test_project_budget_must_be_ordered(self, db: Conn) -> None:
+    def test_a_token_must_name_the_revisions_exact_hash(self, db: Conn) -> None:
+        draft = insert_draft(db, insert_project(db))
+        insert_revision(db, draft)
         fails(
             db,
+            "INSERT INTO approval_tokens (token_hash, draft_id, rev, content_hash, action,"
+            " expires_at) VALUES (%s, %s, 1, %s, 'approve', now())",
+            ("c" * 64, draft, OTHER_HASH),
+            errors.ForeignKeyViolation,
+        )
+
+    def test_prompt_message_ids_are_unique_per_chat(self, db: Conn) -> None:
+        draft = insert_draft(db, insert_project(db))
+        insert_revision(db, draft)
+        add = (
+            "INSERT INTO pending_prompts (prompt_message_id, chat_id, draft_id, rev, action,"
+            " expires_at) VALUES (5, %s, %s, 1, 'edit_price', now())"
+        )
+        db.execute(add, (100, draft))
+        db.execute(add, (200, draft))  # same message id in another chat is fine
+        fails(db, add, (100, draft), errors.UniqueViolation)
+
+    @pytest.mark.parametrize(
+        "query",
+        [
             "INSERT INTO projects (id, type, budget_min_minor, budget_max_minor, currency,"
             " exchange_rate, bid_count, submitted_at, status)"
             " VALUES (9, 'fixed', 500, 100, 'USD', 1, 0, now(), 'active')",
-            (),
-            errors.CheckViolation,
-        )
-
-    def test_runtime_state_is_a_single_row(self, db: Conn) -> None:
-        assert db.execute("SELECT count(*) FROM runtime_state").fetchone() == (1,)
-        fails(db, "INSERT INTO runtime_state (id) VALUES (2)", (), errors.CheckViolation)
+            "INSERT INTO drafts (kind, project_id, status, source, expires_at)"
+            " VALUES ('bid', 4242, 'pending', 'runner', now())",
+            "INSERT INTO drafts (kind, project_id, source, unknown_recoveries, expires_at)"
+            " VALUES ('bid', 4242, 'runner', 2, now())",
+            "INSERT INTO project_analyses (project_id, fit_score, skill_overlap,"
+            " prompt_versions, trace_id) VALUES (4242, 101, 0.5, 'v1', 't')",
+            "INSERT INTO audit_log (actor, event) VALUES ('intruder', 'x')",
+            "INSERT INTO runs (kind) VALUES ('weekly')",
+            "INSERT INTO clients (id, country, fetched_at) VALUES (1, 'de', now())",
+            "INSERT INTO runtime_state (id) VALUES (2)",
+        ],
+    )
+    def test_enumerations_and_ranges_are_enforced(self, db: Conn, query: LiteralString) -> None:
+        insert_project(db)
+        fails(db, query, (), errors.CheckViolation)
 
 
 class TestDefaults:
@@ -265,10 +487,11 @@ class TestDefaults:
         assert uuid.UUID(draft).version == 7
 
     def test_updates_refresh_updated_at(self, db: Conn) -> None:
-        project = insert_project(db)
-        db.execute("UPDATE projects SET updated_at = '2000-01-01' WHERE id = %s", (project,))
-        db.execute("UPDATE projects SET bid_count = 4 WHERE id = %s", (project,))
-        row = db.execute(
-            "SELECT updated_at > '2000-01-02' FROM projects WHERE id = %s", (project,)
-        ).fetchone()
+        db.execute(
+            "INSERT INTO projects (id, type, budget_min_minor, currency, exchange_rate,"
+            " bid_count, submitted_at, status, updated_at)"
+            " VALUES (7, 'fixed', 1, 'USD', 1, 0, now(), 'active', '2000-01-01')"
+        )
+        db.execute("UPDATE projects SET bid_count = 4 WHERE id = 7")
+        row = db.execute("SELECT updated_at > '2000-01-02' FROM projects WHERE id = 7").fetchone()
         assert row == (True,)
