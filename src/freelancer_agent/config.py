@@ -44,6 +44,9 @@ _HH_MM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 UsdAmount = Annotated[Decimal, Field(ge=0, max_digits=10, decimal_places=2, allow_inf_nan=False)]
 PositiveUsd = Annotated[Decimal, Field(gt=0, max_digits=10, decimal_places=2, allow_inf_nan=False)]
 SkillId = Annotated[int, Strict(), Field(gt=0)]
+# Strict numbers: YAML `true` must not become 1 and "1.2" must not become 1.2.
+StrictCount = Annotated[int, Strict()]
+StrictRatio = Annotated[float, Strict()]
 LanguageCode = Annotated[str, Field(pattern=r"^[a-z]{2}$")]
 CountryCode = Annotated[str, Field(pattern=r"^[A-Z]{2}$")]
 
@@ -69,7 +72,7 @@ class ActiveWindow(_Strict):
     def _quoted_hh_mm(cls, value: object) -> time:
         # Unquoted YAML times such as 10:00 load as base 60 integers (600), which
         # pydantic would silently read as seconds. Only quoted "HH:MM" is accepted.
-        if not isinstance(value, str) or not _HH_MM.match(value):
+        if not isinstance(value, str) or not _HH_MM.fullmatch(value):
             raise ValueError('use a quoted "HH:MM" string, for example "07:00"')
         return time.fromisoformat(value)
 
@@ -83,8 +86,8 @@ class ActiveWindow(_Strict):
 class DiscoveryConfig(_Strict):
     skill_ids: tuple[SkillId, ...] = Field(min_length=1)
     languages: tuple[LanguageCode, ...] = ("en",)
-    max_projects_fetched: int = Field(default=200, ge=1, le=1000)
-    max_competing_bids: int = Field(default=40, ge=1)
+    max_projects_fetched: StrictCount = Field(default=200, ge=1, le=1000)
+    max_competing_bids: StrictCount = Field(default=40, ge=1)
     min_budget_usd: UsdAmount = Decimal(20)
     max_budget_usd: PositiveUsd = Decimal(600)
     excluded_countries: tuple[CountryCode, ...] = ()
@@ -104,8 +107,8 @@ class DiscoveryConfig(_Strict):
 
 
 class FitConfig(_Strict):
-    triage_threshold: int = Field(ge=0, le=100)
-    final_threshold: int = Field(ge=0, le=100)
+    triage_threshold: StrictCount = Field(ge=0, le=100)
+    final_threshold: StrictCount = Field(ge=0, le=100)
 
     @model_validator(mode="after")
     def _final_not_below_triage(self) -> Self:
@@ -117,11 +120,11 @@ class FitConfig(_Strict):
 class CapsConfig(_Strict):
     """Bids are the scarce resource on a free plan, so drafting is capped tightly."""
 
-    bid_allowance: int = Field(default=6, ge=1)
-    max_drafts_per_run: int = Field(default=2, ge=1, le=10)
-    max_drafts_per_day: int = Field(default=4, ge=1, le=50)
-    bids_kept_in_reserve: int = Field(default=1, ge=0)
-    draft_ttl_hours: int = Field(default=12, ge=1, le=168)
+    bid_allowance: StrictCount = Field(default=6, ge=1)
+    max_drafts_per_run: StrictCount = Field(default=2, ge=1, le=10)
+    max_drafts_per_day: StrictCount = Field(default=4, ge=1, le=50)
+    bids_kept_in_reserve: StrictCount = Field(default=1, ge=0)
+    draft_ttl_hours: StrictCount = Field(default=12, ge=1, le=168)
     daily_llm_budget_usd: PositiveUsd = Decimal(2)
 
     @model_validator(mode="after")
@@ -140,7 +143,7 @@ class PricingConfig(_Strict):
 
     min_hourly_rate_usd: PositiveUsd
     min_fixed_price_usd: PositiveUsd
-    max_over_budget_ratio: float = Field(default=1.5, ge=1, le=10, allow_inf_nan=False)
+    max_over_budget_ratio: StrictRatio = Field(default=1.5, ge=1, le=10, allow_inf_nan=False)
     owner_below_floor: Literal["refuse", "confirm"] = "refuse"
 
 
@@ -150,8 +153,8 @@ Provider = Literal["anthropic", "openai", "gemini"]
 class ModelConfig(_Strict):
     provider: Provider
     model: str = Field(min_length=1)
-    temperature: float = Field(default=0.0, ge=0, le=2)
-    timeout_s: float = Field(default=60, gt=0, le=300)
+    temperature: StrictRatio = Field(default=0.0, ge=0, le=2)
+    timeout_s: StrictRatio = Field(default=60, gt=0, le=300)
 
 
 class LlmConfig(_Strict):
