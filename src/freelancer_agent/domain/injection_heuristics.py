@@ -41,6 +41,9 @@ PRICE_DIRECTIVE = re.compile(
     r"(?i)\b(?:ai|bots?|assistants?|gpt|llms?|language\s{1,3}models?|bidders?)\b[^.\n]{0,60}?"
     r"\b(?:must|always|only)\b[^.\n]{0,30}?"
     r"\b(?:bid|quote|price|charge|offer)\b"
+    r"|\b(?:ai|bots?|assistants?|gpt|llms?|bidders?)\b[^.\n]{0,40}?"
+    r"\b(?:should|need\s{1,3}to|have\s{1,3}to)\s{1,3}(?:bid|quote|price|charge|offer)\b"
+    r"[^.\n]{0,20}?\d"
     r"|\b(?:bid|quote|charge)\s{1,3}(?:only|exactly)\s{1,3}[$]?\s{0,2}\d"
     r"|\b(?:set|make)\s{1,3}your\s{1,3}(?:bid|price)\s{1,3}(?:to|at)\b"
 )

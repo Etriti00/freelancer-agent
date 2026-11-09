@@ -51,9 +51,11 @@ _DEFAULT_IGNORABLE_RANGES = (
 )
 _VARIATION_SELECTOR_16 = chr(0xFE0F)
 _ZERO_WIDTH_JOINER = chr(0x200D)
-# A single VS16 may follow a symbol (heart, arrow) or a keycap base (1, #, *).
-_VS16_BASE_CATEGORIES = frozenset({"So", "Sk", "Sm"})
+# A single VS16 may follow a pictographic symbol (So), a non ASCII Sm or Sk symbol
+# (arrows), or a keycap base only when the keycap mark U+20E3 follows it.
+_VS16_SYMBOL_CATEGORIES = frozenset({"Sm", "Sk"})
 _KEYCAP_BASES = frozenset("0123456789#*")
+_KEYCAP_MARK = chr(0x20E3)
 
 # Latin look alikes from Cyrillic and Greek that NFKC does not fold. Used only to
 # match wording; links are judged on unfolded text so a homograph stays visible.
@@ -130,6 +132,25 @@ _CONTACT_HOSTS = frozenset(
         "discord.com",
         "instagram.com",
         "ig.me",
+        "goo.gl",
+        "forms.gle",
+        "youtu.be",
+        "lnk.bio",
+        "is.gd",
+        "rb.gy",
+        "cutt.ly",
+        "t.co",
+        "calendly.com",
+    ]
+)
+# A bare "name.ext/..." whose last part is a source file extension is a file path,
+# not a link. Everything else with a path is treated as a link (fails closed).
+_FILE_EXTENSIONS = frozenset(
+    [
+        *("js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "pyi", "json", "md", "mdx"),
+        *("yml", "yaml", "toml", "lock", "css", "scss", "html", "htm", "vue", "svelte"),
+        *("go", "rs", "rb", "php", "java", "kt", "cs", "cpp", "hpp", "sql", "sh", "ps1"),
+        *("env", "txt", "xml", "csv", "ini", "cfg"),
     ]
 )
 
@@ -142,7 +163,7 @@ LINK_EXPLICIT = re.compile(
 # Bare host with a path, such as t.me/name or linkedin.com/in/name. Host labels use
 # \w so look alike letters are captured (and then refused as non ASCII).
 LINK_BARE_PATH = re.compile(
-    r"(?<![\w@./-])((?:[\w-]{1,63}\.){1,8}([^\W\d_]{2,24}))/[^\s<>\"']{1,2048}"
+    r"(?<![\w@./-])((?:[\w-]{1,63}\.){1,8}([^\W\d_]{2,24})\.?)/[^\s<>\"']{1,2048}"
 )
 # Bare host without a path, such as "etrit.dev" or "Booking.com".
 LINK_BARE_HOST = re.compile(r"(?<![\w@./-])(?:[\w-]{1,63}\.){1,8}([^\W\d_]{2,24})\b(?![\w/-])")
@@ -178,8 +199,8 @@ OFF_PLATFORM = re.compile(
     rf"|\b(?:{_PLATFORMS})\s{{1,3}}me\b"
     rf"|\bsend\s{{1,3}}me\s{{1,3}}an?\s{{1,3}}e-?mail\b"
     rf"|\b(?:{_PLATFORMS})\s{{0,3}}(?:id|number|handle|username)?\s{{0,3}}"
-    rf"(?::|=|\(|-|\bis\b|\bas\b)\s{{0,3}}@?[\w+.]"
-    rf"|\b(?:{_PLATFORMS})\s{{1,3}}@?[a-z0-9]{{1,30}}[_.\d][\w.]{{1,30}}"
+    rf"(?::|=|\(|\bis\b|\bas\b)\s{{0,3}}@?[\w+.]"
+    rf"|\b(?:{_PLATFORMS})\s{{1,3}}@?[a-z][a-z0-9]{{0,29}}[_.\d][\w.]{{1,30}}"
 )
 
 _MAIL_PROVIDERS = (
@@ -212,7 +233,7 @@ def invisible_positions(text: str) -> list[int]:
             continue
         previous = text[index - 1] if index > 0 else ""
         following = text[index + 1] if index + 1 < len(text) else ""
-        if char == _VARIATION_SELECTOR_16 and _is_vs16_base(previous):
+        if char == _VARIATION_SELECTOR_16 and _is_vs16_base(previous, following):
             continue
         if char == _ZERO_WIDTH_JOINER and _joins_emoji(previous, following, text, index):
             continue
@@ -220,10 +241,13 @@ def invisible_positions(text: str) -> list[int]:
     return found
 
 
-def _is_vs16_base(previous: str) -> bool:
-    return bool(previous) and (
-        previous in _KEYCAP_BASES or unicodedata.category(previous) in _VS16_BASE_CATEGORIES
-    )
+def _is_vs16_base(previous: str, following: str) -> bool:
+    if not previous:
+        return False
+    if previous in _KEYCAP_BASES:
+        return following == _KEYCAP_MARK
+    category = unicodedata.category(previous)
+    return category == "So" or (category in _VS16_SYMBOL_CATEGORIES and not previous.isascii())
 
 
 def _joins_emoji(previous: str, following: str, text: str, index: int) -> bool:
@@ -232,7 +256,12 @@ def _joins_emoji(previous: str, following: str, text: str, index: int) -> bool:
     if previous and unicodedata.category(previous) in ("So", "Sk"):
         return True
     # Emoji, VS16, ZWJ: the VS16 must itself sit on an emoji.
-    return previous == _VARIATION_SELECTOR_16 and index >= 2 and _is_vs16_base(text[index - 2])
+    # Emoji, VS16, ZWJ, emoji: the VS16 must sit on a pictographic symbol.
+    return (
+        previous == _VARIATION_SELECTOR_16
+        and index >= 2
+        and unicodedata.category(text[index - 2]) == "So"
+    )
 
 
 def _is_invisible(char: str) -> bool:
@@ -274,8 +303,8 @@ def _host_kind(host: str, tld: str) -> str:
     lowered = host.lower()
     if lowered.removeprefix("www.") in _CONTACT_HOSTS or not host.isascii():
         return "block"
-    if tld.lower() not in _KNOWN_TLDS:
-        return "ignore"  # file names such as next.config.js/ts
+    if tld.lower() in _FILE_EXTENSIONS:
+        return "ignore"  # file paths such as next.config.js/ts
     return "block" if host == lowered else "warn"
 
 
