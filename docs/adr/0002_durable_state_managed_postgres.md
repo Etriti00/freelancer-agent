@@ -1,7 +1,7 @@
 # 0002: Durable state in managed Postgres
 
 Date: 2026-11-09
-Status: Accepted
+Status: Accepted (grants clarified after review round 2)
 
 ## Context
 
@@ -13,12 +13,12 @@ Use a managed PostgreSQL database (default proposal: Neon free tier; Supabase is
 
 Four application roles with separate grants:
 
-* `fa_drafter`: runner jobs (discover, draft, reconcile, submit).
-* `fa_approver`: the `decide` job only; the only role that can INSERT into `approvals`.
-* `fa_mcp`: the owner's laptop. Narrowest role: reads, and inserts drafts, revisions, and analyses. It cannot change a status except cancelling its own `awaiting_approval` drafts, and cannot claim or submit.
+* `fa_drafter`: runner jobs (discover, draft, mint tokens and send cards, reconcile, submit). May INSERT into `approval_tokens`.
+* `fa_approver`: the `decide` job only; the only role that can INSERT into `approvals`. May also INSERT into `approval_tokens` (edit cards and `/pause` and `/resume` confirmation cards).
+* `fa_mcp`: the owner's laptop. Narrowest role: reads, and inserts drafts, revisions, and analyses. It cannot change a status except cancelling its own `awaiting_approval` drafts, and cannot claim or submit. It has **no privileges at all on `approval_tokens`** (no INSERT, no SELECT), so an MCP created draft has no tokens until Actions mints them when the card is sent.
 * `fa_maintenance`: the retention and deletion CLI, the only role allowed to DELETE `draft_revisions` and the rows that depend on them.
 
-Further guards: once a draft has left `awaiting_approval`, triggers forbid inserting revisions and changing `current_rev`.
+Further guards: once a draft has left `awaiting_approval`, triggers forbid inserting revisions and changing `current_rev`. Revisions carry the price policy snapshot (floor, ceiling, exchange rate, clamped hours, ADR 0006) as typed columns and are immutable.
 
 The connection URLs are secrets in GitHub environments and, for `fa_mcp` only, Windows Credential Manager. ADR 0004 explains why even that is treated as readable by anything running as the owner.
 
@@ -33,6 +33,6 @@ The connection URLs are secrets in GitHub environments and, for `fa_mcp` only, W
 
 * One external dependency with free tier limits (inactivity pause, storage, connection counts) to confirm; hourly use should keep it active.
 * Short lived connections from Actions: use the vendor's pooled endpoint and keep transactions short; never call external APIs inside a transaction.
-* Tests run against real Postgres in containers, no mocks.
+* Tests run against real Postgres in containers, no mocks, including a test that `fa_mcp` cannot touch `approval_tokens`.
 * Backups and a restore test are part of the runbook; the audit log is the long term record.
-* GDPR deletion and retention are possible despite immutable revisions because only `fa_maintenance` may delete them, and `audit_log` holds no foreign keys to purged rows.
+* GDPR deletion and retention are possible despite immutable revisions because only `fa_maintenance` may delete them, and `audit_log` holds no foreign keys to purged rows. The retention job nulls `projects.client_id` on purge and deletes a `clients` row only when no unpurged project references it.
