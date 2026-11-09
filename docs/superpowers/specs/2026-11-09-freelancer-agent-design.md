@@ -418,7 +418,9 @@ The floor values shown are examples pending the owner's decision. The `caps.bid_
 
 ```python
 class LLMClient(Protocol):
-    def complete(self, *, system: str, user: str, schema: type[T], trace_id: str) -> LLMResult[T]: ...
+    def complete(
+        self, *, system: str, user: str, schema: type[T], trace_id: str
+    ) -> LLMResult[T]: ...
 ```
 
 Roles are `triage`, `analyst`, `generator`, `critic`, `fallback`. A shared wrapper adds timeout, up to 3 attempts with exponential backoff and jitter on 429, 5xx, and timeouts, one retry with the validation error on schema failure, fallback to the `fallback` role, and an `llm_calls` row per attempt. No role receives tools.
