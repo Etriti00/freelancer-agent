@@ -14,13 +14,19 @@ class UnusableProjectError(ValueError):
 def pricing_context(project: Project) -> PricingContext:
     if project.budget.maximum is None:
         raise UnusableProjectError(f"project {project.id} has no maximum budget")
-    return PricingContext(
-        project_type=ProjectType(project.type),
-        currency=project.currency.code,
-        usd_per_unit=project.currency.exchange_rate,
-        budget_min=project.budget.minimum,
-        budget_max=project.budget.maximum,
-    )
+    try:
+        return PricingContext(
+            project_type=ProjectType(project.type),
+            currency=project.currency.code,
+            usd_per_unit=project.currency.exchange_rate,
+            budget_min=project.budget.minimum,
+            budget_max=project.budget.maximum,
+        )
+    except ValueError as exc:
+        # Budgets and rates are set by clients and the API: an implausible rate, a
+        # minimum above the maximum or an absurd amount makes the project unusable,
+        # not the run.
+        raise UnusableProjectError(f"project {project.id} has unusable pricing: {exc}") from exc
 
 
 def project_facts(

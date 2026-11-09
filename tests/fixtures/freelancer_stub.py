@@ -27,6 +27,8 @@ class Reply:
     body: object = None
     headers: dict[str, str] = field(default_factory=dict[str, str])
     delay_s: float = 0.0
+    # Seconds between body bytes: a slow trickle that defeats per read timeouts.
+    trickle_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -82,7 +84,16 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header(name, value)
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
-        self.wfile.write(payload)
+        try:
+            if reply.trickle_s:
+                for index in range(len(payload)):
+                    self.wfile.write(payload[index : index + 1])
+                    self.wfile.flush()
+                    time.sleep(reply.trickle_s)
+            else:
+                self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return  # the client gave up, which is what deadline tests expect
 
     def log_message(self, format: str, *args: Any) -> None:
         return  # keep test output quiet

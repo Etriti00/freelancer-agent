@@ -1,44 +1,61 @@
 """Read side Freelancer API client (ADR 0004, spec section 6.1).
 
-* Every request path must match a hard coded allowlist before anything is sent,
-  so money moving endpoints (milestones, payments, withdrawals) are unreachable.
+* Every request path must fully match a hard coded allowlist before anything is
+  sent, so money moving endpoints (milestones, payments, withdrawals) are
+  unreachable.
 * This client only reads. Placing a bid or sending a message is a single attempt
   write path that belongs to the submit service (a later PR); it is not here.
-* GET requests retry transient failures (connection errors, timeouts, 429, 5xx)
-  with exponential backoff and jitter, honouring ``Retry-After``.
-* The token goes only into the ``freelancer-oauth-v1`` header and never into
-  errors, logs or ``repr``.
+* Each call has a wall clock deadline covering connects, reads, retries and
+  sleeps, and a cap on response size, so a slow or huge response cannot hold a run.
+* GET requests retry transient failures (connection errors, timeouts, broken
+  chunked bodies, 429, 5xx) with exponential backoff and jitter, honouring a
+  finite ``Retry-After``; nothing waits past the deadline.
+* The session ignores the environment (proxies, CA bundles, .netrc), so the token
+  goes only to the configured HTTPS host, only in the ``freelancer-oauth-v1``
+  header, and never into errors, logs or ``repr``.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import random
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from decimal import Decimal
-from typing import Final
+from typing import Final, Self
+from urllib.parse import urlsplit
 
 import requests
 from pydantic import BaseModel, SecretStr, ValidationError
 
-from freelancer_agent.freelancer.schemas import BidPage, Project, ProjectPage, SelfUser
+from freelancer_agent.freelancer.schemas import Bid, BidPage, Project, ProjectPage, SelfUser
 
 AUTH_HEADER: Final = "freelancer-oauth-v1"
 
 # (method, path pattern) pairs relative to the API base URL. Nothing else is sent.
+# ASCII digits only and full matches only: no trailing newline, no other scripts.
 ALLOWED_ENDPOINTS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
-    ("GET", re.compile(r"^projects/0\.1/projects/active/$")),
-    ("GET", re.compile(r"^projects/0\.1/projects/\d{1,12}/$")),
-    ("GET", re.compile(r"^projects/0\.1/bids/$")),
-    ("GET", re.compile(r"^users/0\.1/self/$")),
-    ("GET", re.compile(r"^users/0\.1/users/\d{1,12}/$")),
+    ("GET", re.compile(r"projects/0\.1/projects/active/", re.ASCII)),
+    ("GET", re.compile(r"projects/0\.1/projects/[0-9]{1,12}/", re.ASCII)),
+    ("GET", re.compile(r"projects/0\.1/bids/", re.ASCII)),
+    ("GET", re.compile(r"users/0\.1/self/", re.ASCII)),
+    ("GET", re.compile(r"users/0\.1/users/[0-9]{1,12}/", re.ASCII)),
 )
+_UNSAFE_PATH_CHARS: Final = ("%", "?", "#", "\\", "//", "\n", "\r")
 
 _RETRYABLE_STATUS: Final = frozenset({429, 500, 502, 503, 504})
+_TRANSIENT_ERRORS: Final = (
+    requests.ConnectionError,
+    requests.Timeout,
+    requests.exceptions.ChunkedEncodingError,
+)
 _MAX_RETRY_AFTER_S: Final = 60.0
 _MAX_PAGE: Final = 100
+_MAX_BID_PAGES: Final = 20
+_READ_CHUNK: Final = 64 * 1024
+_LOOPBACK_HOSTS: Final = frozenset({"127.0.0.1", "localhost", "::1"})
 
 ParamValue = str | int | bool
 Params = Sequence[tuple[str, ParamValue]]
@@ -63,27 +80,43 @@ class FreelancerClient:
         token: SecretStr,
         *,
         timeout_s: float = 20.0,
+        deadline_s: float = 60.0,
+        max_body_bytes: int = 5_000_000,
         max_get_attempts: int = 3,
         backoff_base_s: float = 1.0,
         sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
         rng: random.Random | None = None,
         session: requests.Session | None = None,
     ) -> None:
-        if not base_url.endswith("/"):
-            raise ValueError("base_url must end with a slash")
-        if max_get_attempts < 1:
-            raise ValueError("max_get_attempts must be at least 1")
+        _require_https(base_url)
+        if max_get_attempts < 1 or deadline_s <= 0 or timeout_s <= 0 or max_body_bytes < 1:
+            raise ValueError("attempts, deadline, timeout and body cap must be positive")
         self._base_url = base_url
         self._token = token
         self._timeout_s = timeout_s
+        self._deadline_s = deadline_s
+        self._max_body_bytes = max_body_bytes
         self._max_get_attempts = max_get_attempts
         self._backoff_base_s = backoff_base_s
         self._sleep = sleep
+        self._clock = clock
         self._rng = rng or random.Random()  # noqa: S311 (jitter, not security)
         self._session = session or requests.Session()
+        # Never take proxies, CA bundles or .netrc credentials from the environment.
+        self._session.trust_env = False
 
     def __repr__(self) -> str:
         return f"FreelancerClient(base_url={self._base_url!r})"
+
+    def close(self) -> None:
+        self._session.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     # Typed reads -------------------------------------------------------------
 
@@ -94,7 +127,7 @@ class FreelancerClient:
     def search_active_projects(
         self, *, skill_ids: Sequence[int], limit: int = 50, offset: int = 0
     ) -> ProjectPage:
-        if not 1 <= limit <= _MAX_PAGE or offset < 0:
+        if not 1 <= limit <= _MAX_PAGE or type(offset) is not int or offset < 0:
             raise ValueError(f"limit must be 1 to {_MAX_PAGE} and offset non negative")
         params: list[tuple[str, ParamValue]] = [
             ("limit", limit),
@@ -102,7 +135,7 @@ class FreelancerClient:
             ("job_details", "true"),
             ("full_description", "true"),
         ]
-        params += [("jobs[]", skill) for skill in skill_ids]
+        params += [("jobs[]", _positive_id(skill)) for skill in skill_ids]
         return _parse(ProjectPage, self._get("projects/0.1/projects/active/", params))
 
     def get_project(self, project_id: int) -> Project:
@@ -113,51 +146,126 @@ class FreelancerClient:
         return _parse(Project, result)
 
     def own_bids(self, bidder_id: int, *, project_ids: Sequence[int] = ()) -> BidPage:
-        """The owner's own bids, optionally only on some projects (live duplicate check)."""
-        params: list[tuple[str, ParamValue]] = [
-            ("bidders[]", _positive_id(bidder_id)),
-            ("limit", _MAX_PAGE),
-        ]
-        params += [("projects[]", _positive_id(p)) for p in project_ids]
-        return _parse(BidPage, self._get("projects/0.1/bids/", params))
+        """Every bid the owner has placed, optionally only on some projects.
+
+        Pages through the results (the endpoint returns no total), so the already
+        bid set is complete. More than ``_MAX_BID_PAGES`` full pages is an error
+        rather than a silently truncated list.
+        """
+        if len(project_ids) > _MAX_PAGE:
+            raise ValueError(f"at most {_MAX_PAGE} project ids per call")
+        base: list[tuple[str, ParamValue]] = [("bidders[]", _positive_id(bidder_id))]
+        base += [("projects[]", _positive_id(p)) for p in project_ids]
+        bids: list[Bid] = []
+        for page in range(_MAX_BID_PAGES):
+            params = [*base, ("limit", _MAX_PAGE), ("offset", page * _MAX_PAGE)]
+            batch = _parse(BidPage, self._get("projects/0.1/bids/", params)).bids
+            bids.extend(batch)
+            if len(batch) < _MAX_PAGE:
+                return BidPage(bids=tuple(bids))
+        raise FreelancerApiError(
+            f"more than {_MAX_BID_PAGES * _MAX_PAGE} own bids; refusing a partial list"
+        )
 
     # Transport ---------------------------------------------------------------
 
     def _get(self, path: str, params: Params) -> Mapping[str, object]:
         _require_allowed("GET", path)
+        deadline = self._clock() + self._deadline_s
         last_error: FreelancerApiError | None = None
         for attempt in range(1, self._max_get_attempts + 1):
-            try:
-                response = self._session.get(
-                    self._base_url + path,
-                    params=list(params),
-                    headers={AUTH_HEADER: self._token.get_secret_value()},
-                    timeout=self._timeout_s,
-                    allow_redirects=False,
-                )
-            except (requests.ConnectionError, requests.Timeout) as exc:
-                last_error = FreelancerApiError(f"GET {path} failed: {type(exc).__name__}")
-                retry_after = None
-            else:
-                if response.status_code not in _RETRYABLE_STATUS:
-                    return _result(path, response)
-                last_error = FreelancerApiError(
-                    f"GET {path} returned {response.status_code}", status=response.status_code
-                )
-                retry_after = _retry_after_s(response)
-            if attempt < self._max_get_attempts:
-                self._sleep(retry_after if retry_after is not None else self._backoff(attempt))
-        assert last_error is not None  # noqa: S101 (the loop ran at least once)
-        raise last_error
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                break
+            outcome = self._attempt(path, params, deadline, remaining)
+            if not isinstance(outcome, _Retry):
+                return outcome
+            last_error = outcome.error
+            if attempt == self._max_get_attempts:
+                break
+            wait = outcome.retry_after_s
+            if wait is None:
+                wait = self._backoff(attempt)
+            if self._clock() + wait >= deadline:
+                break  # waiting would cross the deadline: give up now
+            self._sleep(wait)
+        raise last_error or FreelancerApiError(f"GET {path} exceeded its deadline")
+
+    def _attempt(
+        self, path: str, params: Params, deadline: float, remaining: float
+    ) -> Mapping[str, object] | _Retry:
+        per_op = min(self._timeout_s, remaining)
+        try:
+            with self._session.get(
+                self._base_url + path,
+                params=list(params),
+                headers={AUTH_HEADER: self._token.get_secret_value()},
+                timeout=(per_op, per_op),
+                allow_redirects=False,
+                stream=True,
+            ) as response:
+                if response.status_code in _RETRYABLE_STATUS:
+                    return _Retry(
+                        FreelancerApiError(
+                            f"GET {path} returned {response.status_code}",
+                            status=response.status_code,
+                        ),
+                        _retry_after_s(response),
+                    )
+                if response.status_code != 200:
+                    raise FreelancerApiError(
+                        f"GET {path} returned {response.status_code}",
+                        status=response.status_code,
+                    )
+                body = self._read_body(path, response, deadline)
+        except _TRANSIENT_ERRORS as exc:
+            return _Retry(FreelancerApiError(f"GET {path} failed: {type(exc).__name__}"), None)
+        except requests.RequestException as exc:
+            raise FreelancerApiError(f"GET {path} failed: {type(exc).__name__}") from exc
+        return _result(path, body)
+
+    def _read_body(self, path: str, response: requests.Response, deadline: float) -> bytes:
+        """Read the body in chunks, enforcing the deadline and the size cap."""
+        chunks: list[bytes] = []
+        size = 0
+        while True:
+            if self._clock() >= deadline:
+                raise FreelancerApiError(f"GET {path} exceeded its deadline while reading")
+            chunk = response.raw.read1(_READ_CHUNK, decode_content=True)
+            if not chunk:
+                return b"".join(chunks)
+            size += len(chunk)
+            if size > self._max_body_bytes:
+                raise FreelancerApiError(f"GET {path} body exceeds {self._max_body_bytes} bytes")
+            chunks.append(chunk)
 
     def _backoff(self, attempt: int) -> float:
         base = self._backoff_base_s * 2 ** (attempt - 1)
         return base + self._rng.uniform(0, base / 2)
 
 
+class _Retry:
+    __slots__ = ("error", "retry_after_s")
+
+    def __init__(self, error: FreelancerApiError, retry_after_s: float | None) -> None:
+        self.error = error
+        self.retry_after_s = retry_after_s
+
+
+def _require_https(base_url: str) -> None:
+    parts = urlsplit(base_url)
+    if not base_url.endswith("/") or parts.username or parts.password:
+        raise ValueError("base_url must end with a slash and carry no credentials")
+    if parts.scheme == "https" or (parts.scheme == "http" and parts.hostname in _LOOPBACK_HOSTS):
+        return
+    raise ValueError("base_url must use https (plain http is allowed only for loopback tests)")
+
+
 def _require_allowed(method: str, path: str) -> None:
-    if not any(m == method and pattern.match(path) for m, pattern in ALLOWED_ENDPOINTS):
-        raise ForbiddenEndpointError(f"{method} {path} is not on the endpoint allowlist")
+    unsafe = any(token in path for token in _UNSAFE_PATH_CHARS)
+    allowed = any(m == method and pattern.fullmatch(path) for m, pattern in ALLOWED_ENDPOINTS)
+    if unsafe or not allowed:
+        raise ForbiddenEndpointError(f"{method} {path!r} is not on the endpoint allowlist")
 
 
 def _positive_id(value: int) -> int:
@@ -171,20 +279,19 @@ def _retry_after_s(response: requests.Response) -> float | None:
     if header is None:
         return None
     try:
-        return min(max(float(header), 0.0), _MAX_RETRY_AFTER_S)
+        seconds = float(header)
     except ValueError:
         return None
+    if not math.isfinite(seconds):
+        return None
+    return min(max(seconds, 0.0), _MAX_RETRY_AFTER_S)
 
 
-def _result(path: str, response: requests.Response) -> Mapping[str, object]:
-    if response.status_code != 200:
-        raise FreelancerApiError(
-            f"GET {path} returned {response.status_code}", status=response.status_code
-        )
+def _result(path: str, raw: bytes) -> Mapping[str, object]:
     try:
-        body: object = json.loads(response.text, parse_float=Decimal)
-    except ValueError as exc:
-        raise FreelancerApiError(f"GET {path} returned a body that is not JSON") from exc
+        body: object = json.loads(raw, parse_float=Decimal)
+    except (ValueError, RecursionError) as exc:
+        raise FreelancerApiError(f"GET {path} returned a body that is not usable JSON") from exc
     if not isinstance(body, dict) or body.get("status") != "success":  # pyright: ignore[reportUnknownMemberType]
         raise FreelancerApiError(f"GET {path} returned an unsuccessful envelope")
     result = body.get("result")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
@@ -196,7 +303,5 @@ def _result(path: str, response: requests.Response) -> Mapping[str, object]:
 def _parse[ModelT: BaseModel](model: type[ModelT], result: Mapping[str, object]) -> ModelT:
     try:
         return model.model_validate(result)
-    except ValidationError as exc:
-        raise FreelancerApiError(
-            f"response did not match {model.__name__}: {exc.error_count()} errors"
-        ) from exc
+    except (ValidationError, RecursionError) as exc:
+        raise FreelancerApiError(f"response did not match {model.__name__}") from exc
