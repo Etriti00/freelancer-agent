@@ -351,6 +351,8 @@ def _decode(path: str, raw: bytes, encoding: str | None, cap: int) -> bytes:
         raise FreelancerApiError(f"GET {path} body exceeds {cap} bytes once decompressed")
     if not decoder.eof:
         raise FreelancerApiError(f"GET {path} returned a truncated gzip body")
+    if decoder.unused_data:
+        raise FreelancerApiError(f"GET {path} returned a corrupt gzip body (trailing data)")
     return body
 
 

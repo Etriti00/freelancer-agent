@@ -240,6 +240,7 @@ class TestFailures:
             (b"not gzip at all", "gzip", "corrupt gzip"),
             (gzip.compress(b'{"status": "success"}')[:-6], "gzip", "truncated gzip"),
             (b"{}", "br", "unsupported content encoding"),
+            (gzip.compress(b'{"status": "success"}') + b"junk", "gzip", "trailing data"),
         ],
     )
     def test_bad_encodings_are_api_errors(
