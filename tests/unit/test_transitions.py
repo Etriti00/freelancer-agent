@@ -11,6 +11,7 @@ from freelancer_agent.domain.transitions import (
     DraftStatus,
     InvalidTransitionError,
     Reason,
+    TransitionContext,
     approval_matches,
     check_transition,
     is_terminal,
@@ -18,12 +19,13 @@ from freelancer_agent.domain.transitions import (
 
 S = DraftStatus
 R = Reason
+OK = TransitionContext(unknown_recoveries=0, approval_valid=True)
 ALL_EDGES = [(src, dst, reason) for (src, dst), reasons in ALLOWED.items() for reason in reasons]
 
 
 @pytest.mark.parametrize(("current", "target", "reason"), ALL_EDGES)
 def test_every_listed_edge_is_allowed(current: S, target: S, reason: R) -> None:
-    check_transition(current, target, reason)
+    check_transition(current, target, reason, OK)
 
 
 @pytest.mark.parametrize(
@@ -33,14 +35,14 @@ def test_every_listed_edge_is_allowed(current: S, target: S, reason: R) -> None:
 def test_every_unlisted_edge_is_refused(current: S, target: S) -> None:
     for reason in R:
         with pytest.raises(InvalidTransitionError, match="not allowed"):
-            check_transition(current, target, reason)
+            check_transition(current, target, reason, OK)
 
 
 @pytest.mark.parametrize(("current", "target", "reason"), ALL_EDGES)
 def test_a_listed_edge_refuses_any_other_reason(current: S, target: S, reason: R) -> None:
     for other in set(R) - ALLOWED[(current, target)]:
         with pytest.raises(InvalidTransitionError, match=f"for {other}"):
-            check_transition(current, target, other)
+            check_transition(current, target, other, OK)
 
 
 def test_terminal_statuses_have_no_way_out() -> None:
@@ -66,25 +68,59 @@ def test_kill_switch_only_ever_releases_a_claim() -> None:
     assert edges == {(S.SUBMITTING, S.APPROVED)}
 
 
+def test_reaching_a_cap_releases_the_claim_instead_of_leaving_it_stuck() -> None:
+    check_transition(S.SUBMITTING, S.APPROVED, R.CAPS_REACHED, OK)
+
+
+def test_a_hash_mismatch_at_submit_cancels_without_a_post() -> None:
+    check_transition(S.SUBMITTING, S.CANCELLED, R.APPROVAL_MISMATCH, OK)
+    assert R.APPROVAL_MISMATCH not in ALLOWED[(S.SUBMITTING, S.FAILED)]
+
+
 def test_nothing_reaches_submitted_without_a_bid_outcome() -> None:
     reasons = {reason for _, dst, reason in ALL_EDGES if dst is S.SUBMITTED}
     assert reasons == {R.BID_PLACED, R.OWN_BID_FOUND}
 
 
-def test_approval_is_only_reached_from_awaiting_or_a_released_claim() -> None:
-    sources = {src for src, dst in ALLOWED if dst is S.APPROVED}
-    assert sources == {S.AWAITING_APPROVAL, S.SUBMITTING, S.SUBMIT_UNKNOWN}
+def test_no_api_rejection_is_possible_after_an_unknown_outcome() -> None:
+    assert R.API_REJECTED not in ALLOWED[(S.SUBMIT_UNKNOWN, S.FAILED)]
+    check_transition(S.SUBMIT_UNKNOWN, S.FAILED, R.RETRY_EXHAUSTED, OK)
+
+
+@pytest.mark.parametrize(
+    ("current", "reason"),
+    [(src, reason) for src, dst, reason in ALL_EDGES if dst is S.APPROVED],
+)
+def test_every_move_into_approved_needs_a_valid_approval(current: S, reason: R) -> None:
+    stale = TransitionContext(unknown_recoveries=0, approval_valid=False)
+    with pytest.raises(InvalidTransitionError, match="valid approval"):
+        check_transition(current, S.APPROVED, reason, stale)
+
+
+def test_approval_validity_does_not_affect_other_edges() -> None:
+    no_approval = TransitionContext(unknown_recoveries=0, approval_valid=False)
+    check_transition(S.AWAITING_APPROVAL, S.REJECTED, R.OWNER_REJECTED, no_approval)
+    check_transition(S.SUBMITTING, S.SUBMITTED, R.BID_PLACED, no_approval)
 
 
 def test_unknown_outcome_may_be_retried_once() -> None:
-    check_transition(S.SUBMIT_UNKNOWN, S.APPROVED, R.PROVEN_ABSENT, unknown_recoveries=0)
+    check_transition(S.SUBMIT_UNKNOWN, S.APPROVED, R.PROVEN_ABSENT, OK)
+    spent = TransitionContext(unknown_recoveries=1, approval_valid=True)
     with pytest.raises(InvalidTransitionError, match="only once"):
-        check_transition(S.SUBMIT_UNKNOWN, S.APPROVED, R.PROVEN_ABSENT, unknown_recoveries=1)
+        check_transition(S.SUBMIT_UNKNOWN, S.APPROVED, R.PROVEN_ABSENT, spent)
 
 
-def test_unknown_outcome_can_still_resolve_after_the_retry_is_spent() -> None:
-    check_transition(S.SUBMIT_UNKNOWN, S.SUBMITTED, R.OWN_BID_FOUND, unknown_recoveries=1)
-    check_transition(S.SUBMIT_UNKNOWN, S.FAILED, R.OUTCOME_UNKNOWN, unknown_recoveries=1)
+def test_spent_retries_do_not_affect_other_edges() -> None:
+    spent = TransitionContext(unknown_recoveries=5, approval_valid=True)
+    check_transition(S.SUBMIT_UNKNOWN, S.SUBMITTED, R.OWN_BID_FOUND, spent)
+    check_transition(S.SUBMIT_UNKNOWN, S.FAILED, R.RETRY_EXHAUSTED, spent)
+    check_transition(S.SUBMITTING, S.APPROVED, R.KILL_SWITCH, spent)
+
+
+@pytest.mark.parametrize("bad", [-1, True])
+def test_context_rejects_invalid_recovery_counts(bad: int) -> None:
+    with pytest.raises(ValueError, match="non negative integer"):
+        TransitionContext(unknown_recoveries=bad, approval_valid=True)
 
 
 class TestApprovalMatches:
