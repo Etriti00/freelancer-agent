@@ -309,19 +309,38 @@ def visible_nfkc(text: str) -> str:
 _NFKC_CHUNK = 2_000
 
 
+def _safe_split(text: str, index: int) -> bool:
+    """Whether NFKC of ``text`` equals NFKC of the parts split before ``index``.
+
+    Both neighbours must be starters, the right one must not decompose into a
+    leading mark (Tibetan U+0F73), and the pair must normalize the same together
+    as apart, which rules out compositions between starters (Hangul jamo, Tamil
+    vowel signs, halfwidth katakana voicing marks).
+    """
+    left, right = text[index - 1], text[index]
+    if unicodedata.combining(left) or unicodedata.combining(right):
+        return False
+    decomposed = unicodedata.normalize("NFKD", right)
+    if decomposed and unicodedata.combining(decomposed[0]):
+        return False
+    together = unicodedata.normalize("NFKC", left + right)
+    return together == unicodedata.normalize("NFKC", left) + unicodedata.normalize("NFKC", right)
+
+
 def _nfkc_capped(text: str) -> str:
     """NFKC that stops once the output reaches the scan cap.
 
     Some characters expand up to 18 fold, so normalizing all input and truncating
-    afterwards does work the scan then throws away. Chunks end before a combining
-    mark so a base character and its marks are always normalized together.
+    afterwards does work the scan then throws away. Chunks end only where
+    ``_safe_split`` proves the split cannot change the result, so the output is
+    exactly ``normalize("NFKC", text)[:MAX_SCAN_CHARS]``.
     """
     parts: list[str] = []
     produced = 0
     start = 0
     while start < len(text) and produced < MAX_SCAN_CHARS:
         end = min(start + _NFKC_CHUNK, len(text))
-        while end < len(text) and unicodedata.combining(text[end]):
+        while end < len(text) and not _safe_split(text, end):
             end += 1
         chunk = unicodedata.normalize("NFKC", text[start:end])
         parts.append(chunk)
