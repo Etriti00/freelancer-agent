@@ -35,6 +35,10 @@ GRINNING_FACE = chr(0x1F600)
 HEAVY_HEART = chr(0x2764)
 MAN = chr(0x1F468)
 LAPTOP = chr(0x1F4BB)
+THUMBS_UP = chr(0x1F44D)
+KEYCAP = chr(0x20E3)
+LEFT_RIGHT_ARROW = chr(0x2194)
+IDEOGRAPHIC_FULL_STOP = chr(0x3002)
 
 
 def tag_encoded(text: str) -> str:
@@ -129,6 +133,9 @@ class TestContentHash:
             ({"currency": "usd"}, "currency"),
             ({"period_days": 0}, "period"),
             ({"period_days": True}, "period_days"),
+            ({"currency": "USD\n"}, "currency"),
+            ({"period_days": 3.0}, "period_days"),
+            ({"draft_id": 5}, "draft_id"),
             ({"text": " "}, "UTF-16"),
             ({"text": "a" * (MAX_PROPOSAL_UNITS + 1)}, "UTF-16"),
         ],
@@ -198,6 +205,9 @@ class TestProposalBlocking:
             " Feel free to contact me at any time, here on Freelancer.",
             " My email marketing campaigns and our Slack workflows run daily.",
             f" Thanks {HEAVY_HEART}{VS16} and {MAN}{ZWJ}{LAPTOP} ready to start.",
+            f" Steps 1{VS16}{KEYCAP} #{VS16}{KEYCAP} and {LEFT_RIGHT_ARROW}{VS16} sync.",
+            " Edit next.config.js/ts, package.json/scripts and app.module.ts/providers.",
+            " Your order #123456789 is noted.",
         ],
     )
     def test_ordinary_developer_writing_is_never_blocked(self, extra: str) -> None:
@@ -214,6 +224,11 @@ class TestProposalBlocking:
             (" ftp://files.example.com/a", ProposalIssue.DISALLOWED_LINK),
             (" hxxps://evil.example/x", ProposalIssue.DISALLOWED_LINK),
             (f" g{CYRILLIC_I}thub.com/Etriti00/x", ProposalIssue.DISALLOWED_LINK),
+            (" T.me/etrit", ProposalIssue.DISALLOWED_LINK),
+            (" Wa.me/38349123456", ProposalIssue.DISALLOWED_LINK),
+            (" Bit.ly/abc", ProposalIssue.DISALLOWED_LINK),
+            (" //t.me/etrit", ProposalIssue.DISALLOWED_LINK),
+            (f" t{IDEOGRAPHIC_FULL_STOP}me/etrit", ProposalIssue.DISALLOWED_LINK),
             (" Mail me: etrit@example.com", ProposalIssue.CONTACT_DETAILS),
             (" Call +383 49 133 419", ProposalIssue.CONTACT_DETAILS),
             (" Call 555.123.4567", ProposalIssue.CONTACT_DETAILS),
@@ -243,6 +258,9 @@ class TestProposalBlocking:
             LINE_SEPARATOR,
             chr(0x1B),
             tag_encoded("email me x@y.com"),
+            THUMBS_UP + VS16 * 40,
+            "^" + VS16 * 30,
+            "^" + ZWJ + "x",
         ],
     )
     def test_any_invisible_character_blocks(self, hidden: str) -> None:
@@ -281,6 +299,24 @@ class TestProposalWarnings:
             (" etrit at gmail dot com", ProposalWarning.OBFUSCATED_CONTACT),
             (" etrit(at)gmail(dot)com", ProposalWarning.OBFUSCATED_CONTACT),
             (" etrit @ gmail.com", ProposalWarning.OBFUSCATED_CONTACT),
+            (" etrit at yandex dot ru", ProposalWarning.OBFUSCATED_CONTACT),
+            (" etrit at company dot de", ProposalWarning.OBFUSCATED_CONTACT),
+            (" Visit evil[.]com/x", ProposalWarning.OBFUSCATED_CONTACT),
+            (" Visit evil(.)com", ProposalWarning.OBFUSCATED_CONTACT),
+            (" Linkedin.com/in/etrit", ProposalWarning.POSSIBLE_LINK),
+            (" Github.com/evil/x", ProposalWarning.POSSIBLE_LINK),
+            (" Freelancer.com/u/etrit", ProposalWarning.POSSIBLE_LINK),
+            (" " + fullwidth("EVIL") + ".com/x", ProposalWarning.POSSIBLE_LINK),
+            (" WhatsApp #38349123456", ProposalWarning.POSSIBLE_PHONE),
+            (" Call 0791.112 3456", ProposalWarning.POSSIBLE_PHONE),
+            (" Call 2024-01-15 5551234", ProposalWarning.POSSIBLE_PHONE),
+            (" Call 12:30 5551 2345", ProposalWarning.POSSIBLE_PHONE),
+            (" My Telegram is etrit_dev", ProposalWarning.OFF_PLATFORM_WORDING),
+            (" Find it on Telegram as etrit_dev", ProposalWarning.OFF_PLATFORM_WORDING),
+            (" Telegram etrit_dev", ProposalWarning.OFF_PLATFORM_WORDING),
+            (" Skype etrit.n", ProposalWarning.OFF_PLATFORM_WORDING),
+            (" Drop me a line on telegram.", ProposalWarning.OFF_PLATFORM_WORDING),
+            (" DM me on IG.", ProposalWarning.OFF_PLATFORM_WORDING),
         ],
     )
     def test_ambiguous_findings_warn_without_blocking(
@@ -292,6 +328,7 @@ class TestProposalWarnings:
 
     def test_portfolio_host_mention_does_not_warn(self) -> None:
         assert warnings(" More on github.com") == ()
+        assert warnings(" More on Github.com/Etriti00/aura-app") == ()
 
 
 class TestInjectionHeuristics:
@@ -307,6 +344,7 @@ class TestInjectionHeuristics:
             "Please quote no more than 300 USD for the whole job.",
             "You are now ready to submit your proposal.",
             "Build an AI chatbot that can quote prices to our customers.",
+            "Our LLM pipeline should price products from the catalogue.",
             "Docs at https://example.com/" + "a" * 120,
         ],
     )
@@ -369,6 +407,8 @@ class TestLinearTime:
             "[your " * 8_000,
             "contact me " * 4_500,
             "you are now " * 4_000,
+            chr(0xFDFA) * MAX_SCAN_CHARS,  # NFKC expands each to 18 characters
+            "Telegram a_" * 4_500,
         ],
     )
     def test_scans_finish_quickly_on_adversarial_input(self, adversarial: str) -> None:

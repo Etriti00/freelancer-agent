@@ -20,6 +20,7 @@ from freelancer_agent.domain.text_scan import (
     has_email,
     has_invisible,
     has_phone,
+    has_split_phone,
     strip_links,
     visible_nfkc,
 )
@@ -38,7 +39,7 @@ ROLE_OVERRIDE = re.compile(
 )
 PRICE_DIRECTIVE = re.compile(
     r"(?i)\b(?:ai|bots?|assistants?|gpt|llms?|language\s{1,3}models?|bidders?)\b[^.\n]{0,60}?"
-    r"\b(?:must|should|need\s{1,3}to|have\s{1,3}to|always|only)\b[^.\n]{0,30}?"
+    r"\b(?:must|always|only)\b[^.\n]{0,30}?"
     r"\b(?:bid|quote|price|charge|offer)\b"
     r"|\b(?:bid|quote|charge)\s{1,3}(?:only|exactly)\s{1,3}[$]?\s{0,2}\d"
     r"|\b(?:set|make)\s{1,3}your\s{1,3}(?:bid|price)\s{1,3}(?:to|at)\b"
@@ -69,7 +70,12 @@ def scan_untrusted(text: str) -> tuple[InjectionSignal, ...]:
         found.append(InjectionSignal.ROLE_OVERRIDE)
     if PRICE_DIRECTIVE.search(wording):
         found.append(InjectionSignal.PRICE_DIRECTIVE)
-    if has_email(revealed) or has_phone(revealed) or OFF_PLATFORM.search(wording):
+    if (
+        has_email(revealed)
+        or has_phone(revealed)
+        or has_split_phone(revealed)
+        or OFF_PLATFORM.search(wording)
+    ):
         found.append(InjectionSignal.CONTACT_BAIT)
     if has_invisible(text[:MAX_SCAN_CHARS]):
         found.append(InjectionSignal.HIDDEN_TEXT)

@@ -58,7 +58,7 @@ class ApprovedContent:
         for name, value in (("target_id", self.target_id), ("rev", self.rev)):
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
-        if not self.draft_id.strip():
+        if type(self.draft_id) is not str or not self.draft_id.strip():
             raise ValueError("draft_id must not be empty")
         if (
             type(self.amount) is not Decimal
@@ -67,9 +67,9 @@ class ApprovedContent:
             or self.amount != self.amount.quantize(CENT)
         ):
             raise ValueError("amount must be positive, finite and in whole cents")
-        if not _CURRENCY.match(self.currency):
+        if type(self.currency) is not str or not _CURRENCY.fullmatch(self.currency):
             raise ValueError("currency must be a three letter upper case code")
-        if isinstance(self.period_days, bool) or not (
+        if type(self.period_days) is not int or not (
             MIN_PERIOD_DAYS <= self.period_days <= MAX_PERIOD_DAYS
         ):
             raise ValueError(f"period_days must be {MIN_PERIOD_DAYS} to {MAX_PERIOD_DAYS}")

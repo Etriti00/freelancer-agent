@@ -24,6 +24,7 @@ from freelancer_agent.domain.text_scan import (
     has_handle,
     has_invisible,
     has_phone,
+    has_split_phone,
     utf16_length,
     visible_nfkc,
 )
@@ -57,6 +58,7 @@ class ProposalIssue(StrEnum):
 class ProposalWarning(StrEnum):
     POSSIBLE_LINK = "possible_link"
     POSSIBLE_HANDLE = "possible_handle"
+    POSSIBLE_PHONE = "possible_phone"
     OFF_PLATFORM_WORDING = "off_platform_wording"
     OBFUSCATED_CONTACT = "obfuscated_contact"
 
@@ -144,13 +146,33 @@ def check_proposal(text: str, allowed_links: tuple[AllowedLink, ...] = ()) -> Pr
         issues.append(ProposalIssue.CONTACT_DETAILS)
 
     warnings: list[ProposalWarning] = []
-    if any(not any(a.allows_host(h) for a in allowed_links) for h in bare_hosts(visible)):
+    if any(not _mention_allowed(h, allowed_links) for h in bare_hosts(visible)):
         warnings.append(ProposalWarning.POSSIBLE_LINK)
     if has_handle(visible):
         warnings.append(ProposalWarning.POSSIBLE_HANDLE)
+    if ProposalIssue.CONTACT_DETAILS not in issues and has_split_phone(visible):
+        warnings.append(ProposalWarning.POSSIBLE_PHONE)
     if OFF_PLATFORM.search(wording):
         warnings.append(ProposalWarning.OFF_PLATFORM_WORDING)
-    revealed = deobfuscate(wording)
-    if revealed != wording and (has_email(revealed) or has_phone(revealed)):
+    if _reveals_contact(wording):
         warnings.append(ProposalWarning.OBFUSCATED_CONTACT)
     return ProposalReport(tuple(issues), tuple(warnings))
+
+
+def _mention_allowed(mention: str, allowed_links: tuple[AllowedLink, ...]) -> bool:
+    if "/" in mention:
+        return any(a.permits(mention) for a in allowed_links)
+    return any(a.allows_host(mention) for a in allowed_links)
+
+
+def _reveals_contact(wording: str) -> bool:
+    """True when undoing obfuscation exposes an address, number or link."""
+    revealed = deobfuscate(wording)
+    if revealed == wording:
+        return False
+    return (
+        has_email(revealed)
+        or has_phone(revealed)
+        or len(explicit_links(revealed)) > len(explicit_links(wording))
+        or len(bare_hosts(revealed)) > len(bare_hosts(wording))
+    )
