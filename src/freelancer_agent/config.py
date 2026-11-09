@@ -46,7 +46,7 @@ PositiveUsd = Annotated[Decimal, Field(gt=0, max_digits=10, decimal_places=2, al
 SkillId = Annotated[int, Strict(), Field(gt=0)]
 # Strict numbers: YAML `true` must not become 1 and "1.2" must not become 1.2.
 StrictCount = Annotated[int, Strict()]
-StrictRatio = Annotated[float, Strict()]
+StrictNumber = Annotated[float, Strict()]
 LanguageCode = Annotated[str, Field(pattern=r"^[a-z]{2}$")]
 CountryCode = Annotated[str, Field(pattern=r"^[A-Z]{2}$")]
 
@@ -143,7 +143,7 @@ class PricingConfig(_Strict):
 
     min_hourly_rate_usd: PositiveUsd
     min_fixed_price_usd: PositiveUsd
-    max_over_budget_ratio: StrictRatio = Field(default=1.5, ge=1, le=10, allow_inf_nan=False)
+    max_over_budget_ratio: StrictNumber = Field(default=1.5, ge=1, le=10, allow_inf_nan=False)
     owner_below_floor: Literal["refuse", "confirm"] = "refuse"
 
 
@@ -153,8 +153,8 @@ Provider = Literal["anthropic", "openai", "gemini"]
 class ModelConfig(_Strict):
     provider: Provider
     model: str = Field(min_length=1)
-    temperature: StrictRatio = Field(default=0.0, ge=0, le=2)
-    timeout_s: StrictRatio = Field(default=60, gt=0, le=300)
+    temperature: StrictNumber = Field(default=0.0, ge=0, le=2)
+    timeout_s: StrictNumber = Field(default=60, gt=0, le=300)
 
 
 class LlmConfig(_Strict):
