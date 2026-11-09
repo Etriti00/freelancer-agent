@@ -29,6 +29,10 @@ class Reply:
     delay_s: float = 0.0
     # Seconds between body bytes: a slow trickle that defeats per read timeouts.
     trickle_s: float = 0.0
+    # Content-Length to announce instead of the real one (truncated bodies).
+    declared_length: int | None = None
+    # Seconds to hold the connection open after the body before closing it.
+    stall_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -77,12 +81,17 @@ class _Handler(BaseHTTPRequestHandler):
         reply = self.stub.next_reply(method, self.path, dict(self.headers.items()))
         if reply.delay_s:
             time.sleep(reply.delay_s)
-        body = reply.body if isinstance(reply.body, str) else json.dumps(reply.body)
-        payload = body.encode("utf-8")
+        if isinstance(reply.body, bytes):
+            payload = reply.body
+        elif isinstance(reply.body, str):
+            payload = reply.body.encode("utf-8")
+        else:
+            payload = json.dumps(reply.body).encode("utf-8")
         self.send_response(reply.status)
         for name, value in reply.headers.items():
             self.send_header(name, value)
-        self.send_header("Content-Length", str(len(payload)))
+        length = reply.declared_length if reply.declared_length is not None else len(payload)
+        self.send_header("Content-Length", str(length))
         self.end_headers()
         try:
             if reply.trickle_s:
@@ -92,6 +101,9 @@ class _Handler(BaseHTTPRequestHandler):
                     time.sleep(reply.trickle_s)
             else:
                 self.wfile.write(payload)
+            if reply.stall_s:
+                self.wfile.flush()
+                time.sleep(reply.stall_s)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             return  # the client gave up, which is what deadline tests expect
 

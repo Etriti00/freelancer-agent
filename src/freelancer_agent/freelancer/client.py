@@ -6,7 +6,9 @@
 * This client only reads. Placing a bid or sending a message is a single attempt
   write path that belongs to the submit service (a later PR); it is not here.
 * Each call has a wall clock deadline covering connects, reads, retries and
-  sleeps, and a cap on response size, so a slow or huge response cannot hold a run.
+  sleeps: every attempt runs in a worker thread the caller waits on for at most
+  the time left, so no network or decoder behaviour can extend it. Bodies are
+  read undecoded under a size cap and gunzipped with an output cap.
 * GET requests retry transient failures (connection errors, timeouts, broken
   chunked bodies, 429, 5xx) with exponential backoff and jitter, honouring a
   finite ``Retry-After``; nothing waits past the deadline.
@@ -21,13 +23,16 @@ import json
 import math
 import random
 import re
+import threading
 import time
+import zlib
 from collections.abc import Callable, Mapping, Sequence
 from decimal import Decimal
 from typing import Final, Self
 from urllib.parse import urlsplit
 
 import requests
+import urllib3.exceptions
 from pydantic import BaseModel, SecretStr, ValidationError
 
 from freelancer_agent.freelancer.schemas import Bid, BidPage, Project, ProjectPage, SelfUser
@@ -46,11 +51,17 @@ ALLOWED_ENDPOINTS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
 _UNSAFE_PATH_CHARS: Final = ("%", "?", "#", "\\", "//", "\n", "\r")
 
 _RETRYABLE_STATUS: Final = frozenset({429, 500, 502, 503, 504})
+# Raw body reads bypass requests' error translation, so urllib3's own read
+# timeouts and broken or truncated bodies are listed too.
 _TRANSIENT_ERRORS: Final = (
     requests.ConnectionError,
     requests.Timeout,
     requests.exceptions.ChunkedEncodingError,
+    urllib3.exceptions.ReadTimeoutError,
+    urllib3.exceptions.ProtocolError,
 )
+_GZIP_ENCODINGS: Final = frozenset({"gzip", "x-gzip"})
+_GZIP_WBITS: Final = 31  # zlib: expect a gzip header and trailer
 _MAX_RETRY_AFTER_S: Final = 60.0
 _MAX_PAGE: Final = 100
 _MAX_BID_PAGES: Final = 20
@@ -177,7 +188,7 @@ class FreelancerClient:
             remaining = deadline - self._clock()
             if remaining <= 0:
                 break
-            outcome = self._attempt(path, params, deadline, remaining)
+            outcome = self._attempt_within(path, params, deadline, remaining)
             if not isinstance(outcome, _Retry):
                 return outcome
             last_error = outcome.error
@@ -191,6 +202,35 @@ class FreelancerClient:
             self._sleep(wait)
         raise last_error or FreelancerApiError(f"GET {path} exceeded its deadline")
 
+    def _attempt_within(
+        self, path: str, params: Params, deadline: float, remaining: float
+    ) -> Mapping[str, object] | _Retry:
+        """Run one attempt in a worker thread and wait at most ``remaining`` seconds.
+
+        Socket timeouts bound each read, not the whole response, and urllib3 can
+        loop internally (for example inside a gzip header), so the only reliable
+        wall clock bound is not to wait longer. An attempt still running at the
+        deadline is abandoned: its daemon thread ends at its own socket timeout and
+        its result is discarded.
+        """
+        box: list[Mapping[str, object] | _Retry | BaseException] = []
+
+        def work() -> None:
+            try:
+                box.append(self._attempt(path, params, deadline, remaining))
+            except BaseException as exc:
+                box.append(exc)
+
+        worker = threading.Thread(target=work, name=f"freelancer-get {path}", daemon=True)
+        worker.start()
+        worker.join(remaining)
+        if worker.is_alive() or not box:
+            raise FreelancerApiError(f"GET {path} exceeded its deadline")
+        outcome = box[0]
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
     def _attempt(
         self, path: str, params: Params, deadline: float, remaining: float
     ) -> Mapping[str, object] | _Retry:
@@ -199,7 +239,10 @@ class FreelancerClient:
             with self._session.get(
                 self._base_url + path,
                 params=list(params),
-                headers={AUTH_HEADER: self._token.get_secret_value()},
+                headers={
+                    AUTH_HEADER: self._token.get_secret_value(),
+                    "Accept-Encoding": "gzip, identity",
+                },
                 timeout=(per_op, per_op),
                 allow_redirects=False,
                 stream=True,
@@ -217,21 +260,26 @@ class FreelancerClient:
                         f"GET {path} returned {response.status_code}",
                         status=response.status_code,
                     )
-                body = self._read_body(path, response, deadline)
+                raw = self._read_raw(path, response, deadline)
+                encoding = response.headers.get("Content-Encoding")
         except _TRANSIENT_ERRORS as exc:
             return _Retry(FreelancerApiError(f"GET {path} failed: {type(exc).__name__}"), None)
-        except requests.RequestException as exc:
+        except (requests.RequestException, urllib3.exceptions.HTTPError) as exc:
             raise FreelancerApiError(f"GET {path} failed: {type(exc).__name__}") from exc
-        return _result(path, body)
+        return _result(path, _decode(path, raw, encoding, self._max_body_bytes))
 
-    def _read_body(self, path: str, response: requests.Response, deadline: float) -> bytes:
-        """Read the body in chunks, enforcing the deadline and the size cap."""
+    def _read_raw(self, path: str, response: requests.Response, deadline: float) -> bytes:
+        """Read the undecoded body in chunks under the size cap.
+
+        ``decode_content=False`` makes each call one socket read, so neither a
+        decoder nor urllib3 can loop on the wire; decoding happens afterwards.
+        """
         chunks: list[bytes] = []
         size = 0
         while True:
             if self._clock() >= deadline:
                 raise FreelancerApiError(f"GET {path} exceeded its deadline while reading")
-            chunk = response.raw.read1(_READ_CHUNK, decode_content=True)
+            chunk = response.raw.read1(_READ_CHUNK, decode_content=False)
             if not chunk:
                 return b"".join(chunks)
             size += len(chunk)
@@ -285,6 +333,25 @@ def _retry_after_s(response: requests.Response) -> float | None:
     if not math.isfinite(seconds):
         return None
     return min(max(seconds, 0.0), _MAX_RETRY_AFTER_S)
+
+
+def _decode(path: str, raw: bytes, encoding: str | None, cap: int) -> bytes:
+    """Undo the content encoding with an output cap (a small gzip can expand hugely)."""
+    name = (encoding or "identity").strip().lower()
+    if name == "identity":
+        return raw
+    if name not in _GZIP_ENCODINGS:
+        raise FreelancerApiError(f"GET {path} used an unsupported content encoding")
+    decoder = zlib.decompressobj(wbits=_GZIP_WBITS)
+    try:
+        body = decoder.decompress(raw, cap + 1)
+    except zlib.error as exc:
+        raise FreelancerApiError(f"GET {path} returned a corrupt gzip body") from exc
+    if len(body) > cap or decoder.unconsumed_tail:
+        raise FreelancerApiError(f"GET {path} body exceeds {cap} bytes once decompressed")
+    if not decoder.eof:
+        raise FreelancerApiError(f"GET {path} returned a truncated gzip body")
+    return body
 
 
 def _result(path: str, raw: bytes) -> Mapping[str, object]:

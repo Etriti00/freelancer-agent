@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gzip
+import json
 import random
 import time
 from decimal import Decimal
@@ -202,6 +204,68 @@ class TestFailures:
         with pytest.raises(FreelancerApiError, match="deadline"):
             client(freelancer_stub, Sleeps(), deadline_s=0.6, max_get_attempts=1).get_self()
         assert time.monotonic() - started < 2.0
+
+    def test_gzip_bodies_are_decoded(self, freelancer_stub: StubFreelancer) -> None:
+        body = gzip.compress(json.dumps({"status": "success", "result": self_json()}).encode())
+        freelancer_stub.reply(SELF, Reply(body=body, headers={"Content-Encoding": "gzip"}))
+        assert client(freelancer_stub, Sleeps()).get_self().id == 76352507
+        assert "gzip" in freelancer_stub.requests[0].headers["Accept-Encoding"]
+
+    def test_a_slow_gzip_header_cannot_outlast_the_deadline(
+        self, freelancer_stub: StubFreelancer
+    ) -> None:
+        # A gzip header with the comment flag set, then comment bytes sent slowly:
+        # a decoder would keep waiting for output, so only a real deadline helps.
+        header = bytes([0x1F, 0x8B, 0x08, 0x10, 0, 0, 0, 0, 0, 0xFF])
+        freelancer_stub.reply(
+            SELF,
+            Reply(body=header + b"c" * 40, headers={"Content-Encoding": "gzip"}, trickle_s=0.1),
+        )
+        started = time.monotonic()
+        with pytest.raises(FreelancerApiError, match="deadline"):
+            client(freelancer_stub, Sleeps(), deadline_s=0.8, max_get_attempts=1).get_self()
+        assert time.monotonic() - started < 1.5
+
+    def test_a_gzip_bomb_is_stopped_by_the_output_cap(
+        self, freelancer_stub: StubFreelancer
+    ) -> None:
+        bomb = gzip.compress(b"0" * 2_000_000)  # about 2 KB on the wire
+        freelancer_stub.reply(SELF, Reply(body=bomb, headers={"Content-Encoding": "gzip"}))
+        with pytest.raises(FreelancerApiError, match="once decompressed"):
+            client(freelancer_stub, Sleeps(), max_body_bytes=100_000).get_self()
+
+    @pytest.mark.parametrize(
+        ("body", "encoding", "message"),
+        [
+            (b"not gzip at all", "gzip", "corrupt gzip"),
+            (gzip.compress(b'{"status": "success"}')[:-6], "gzip", "truncated gzip"),
+            (b"{}", "br", "unsupported content encoding"),
+        ],
+    )
+    def test_bad_encodings_are_api_errors(
+        self, freelancer_stub: StubFreelancer, body: bytes, encoding: str, message: str
+    ) -> None:
+        freelancer_stub.reply(SELF, Reply(body=body, headers={"Content-Encoding": encoding}))
+        with pytest.raises(FreelancerApiError, match=message):
+            client(freelancer_stub, Sleeps()).get_self()
+
+    def test_a_truncated_body_is_retried(self, freelancer_stub: StubFreelancer) -> None:
+        freelancer_stub.reply(
+            SELF,
+            Reply(body=b"abcd", declared_length=100),
+            Reply(body={"status": "success", "result": self_json()}),
+        )
+        assert client(freelancer_stub, Sleeps()).get_self().id == 76352507
+        assert len(freelancer_stub.requests) == 2
+
+    def test_a_stalled_body_times_out_and_is_retried(self, freelancer_stub: StubFreelancer) -> None:
+        freelancer_stub.reply(
+            SELF,
+            Reply(body=b"abcd", declared_length=100, stall_s=1.0),
+            Reply(body={"status": "success", "result": self_json()}),
+        )
+        assert client(freelancer_stub, Sleeps(), timeout_s=0.3).get_self().id == 76352507
+        assert len(freelancer_stub.requests) == 2
 
     def test_a_retry_after_beyond_the_deadline_gives_up_without_waiting(
         self, freelancer_stub: StubFreelancer
