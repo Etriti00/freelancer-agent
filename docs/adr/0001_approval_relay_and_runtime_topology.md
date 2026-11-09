@@ -1,7 +1,7 @@
 # 0001: Approval relay on a Cloudflare Worker, logic in GitHub Actions
 
 Date: 2026-11-09
-Status: Proposed
+Status: Accepted
 
 ## Context
 
@@ -9,7 +9,7 @@ Every draft needs the owner's explicit approval in Telegram before anything is s
 
 ## Decision
 
-Point the Telegram webhook (with `secret_token`) at a stateless Cloudflare Worker. The Worker checks the secret header, the owner's user id, and the chat type, replies to Telegram instantly with an `answerCallbackQuery` webhook reply, and dispatches `telegram-event.yml` through `workflow_dispatch` with only the minimal event fields. All decisions and the submission run in Python inside that workflow, in two jobs: `decide` (approver credentials) and `submit` (runner credentials). The hourly run also reconciles any approved but unsubmitted drafts as a fallback.
+Point the Telegram webhook (with `secret_token`) at a stateless Cloudflare Worker. The Worker checks the secret header, the owner's user id, and the chat type, dispatches `telegram-event.yml` through `workflow_dispatch` with only the minimal event fields, and only after the dispatch succeeds answers the webhook with an `answerCallbackQuery` reply. A webhook reply is the HTTP response, so the Worker returns either 200 with the ack, or 500 with no ack so that Telegram retries delivery. All decisions and the submission run in Python inside that workflow, in two jobs: `decide` (approver credentials) and `submit` (runner credentials). The hourly run also reconciles any approved but unsubmitted drafts as a fallback.
 
 The Worker holds no Freelancer, LLM, Telegram bot, or database credentials. It holds a webhook secret, the owner id, and a fine grained GitHub token limited to Actions write on one repository.
 
@@ -22,8 +22,8 @@ The Worker holds no Freelancer, LLM, Telegram bot, or database credentials. It h
 
 ## Consequences
 
-* Approve to bid latency is roughly 30 to 90 seconds, dominated by Actions startup.
+* Approve to bid latency is roughly 30 to 90 seconds, dominated by Actions startup. The callback spinner on the owner's phone lasts as long as the dispatch call (normally under a second).
 * A second language (TypeScript) for about 80 lines, covered by its own tests.
 * The Worker is a single point for approvals: if it is down, Telegram retries and the owner can retry; nothing is lost or sent wrongly.
-* Actions minutes are consumed per approval event; the Worker's owner filter prevents strangers from spending minutes.
-* The workflow YAML cannot be executed in unit style tests, so it stays tiny and is covered by `actionlint` and a sandbox smoke run.
+* Actions minutes are consumed per approval event; the Worker's owner filter prevents strangers from spending minutes. The minute budget is worked out in the spec, section 11.1.
+* The workflow YAML cannot be executed in unit style tests, so it stays tiny and is covered by `actionlint`, `zizmor`, and a sandbox smoke run.

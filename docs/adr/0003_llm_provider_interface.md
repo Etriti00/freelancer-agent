@@ -1,7 +1,7 @@
 # 0003: One LLM interface over Anthropic, OpenAI, and Gemini
 
 Date: 2026-11-09
-Status: Proposed
+Status: Accepted
 Ported from: social-engagement-tool ADR 0002 (Proposed there; its adapters were never implemented, so this is the first implementation of the design).
 
 ## Context
