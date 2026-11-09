@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from functools import cache
 
 # Untrusted text longer than this is scanned only up to the cap and flagged; the
 # pipeline sends the LLM the same capped text, so nothing hides beyond the scan.
@@ -301,9 +302,68 @@ def visible_nfkc(text: str) -> str:
 
     Used for links, so no look alike folding happens here.
     """
-    normalized = unicodedata.normalize("NFKC", text[:MAX_SCAN_CHARS])[:MAX_SCAN_CHARS]
+    normalized = _nfkc_capped(text[:MAX_SCAN_CHARS])
     visible = "".join(c for c in normalized if c in _ALLOWED_CONTROLS or not _is_invisible(c))
     return visible.translate(_DOT_LIKE)
+
+
+_NFKC_CHUNK = 2_000
+
+
+@cache
+def _composition_followers() -> frozenset[str]:
+    """Characters that can be the second half of a canonical composition.
+
+    Built from the Unicode data: the second code point of every two part canonical
+    decomposition (an over approximation, which only makes splits rarer), plus the
+    Hangul vowel and trailing jamo that compose algorithmically.
+    """
+    followers: set[str] = set()
+    for code in range(0x30000):  # every canonical decomposition lies below this
+        mapping = unicodedata.decomposition(chr(code))
+        parts = mapping.split()
+        if len(parts) == 2 and not mapping.startswith("<"):
+            followers.add(chr(int(parts[1], 16)))
+    followers.update(chr(c) for c in range(0x1161, 0x1176))
+    followers.update(chr(c) for c in range(0x11A8, 0x11C3))
+    return frozenset(followers)
+
+
+def _safe_split(text: str, index: int) -> bool:
+    """Whether NFKC of ``text`` equals NFKC of the parts split before ``index``.
+
+    Decided from the right side only, so no amount of left context can matter: the
+    character must decompose to a starter (combining class 0, so nothing reorders
+    across the split) that can never be the second half of a composition (so
+    nothing on the left can compose with it, however long the composing run).
+    """
+    decomposed = unicodedata.normalize("NFKD", text[index])
+    if not decomposed:
+        return False
+    first = decomposed[0]
+    return unicodedata.combining(first) == 0 and first not in _composition_followers()
+
+
+def _nfkc_capped(text: str) -> str:
+    """NFKC that stops once the output reaches the scan cap.
+
+    Some characters expand up to 18 fold, so normalizing all input and truncating
+    afterwards does work the scan then throws away. Chunks end only where
+    ``_safe_split`` proves the split cannot change the result, so the output is
+    exactly ``normalize("NFKC", text)[:MAX_SCAN_CHARS]``.
+    """
+    parts: list[str] = []
+    produced = 0
+    start = 0
+    while start < len(text) and produced < MAX_SCAN_CHARS:
+        end = min(start + _NFKC_CHUNK, len(text))
+        while end < len(text) and not _safe_split(text, end):
+            end += 1
+        chunk = unicodedata.normalize("NFKC", text[start:end])
+        parts.append(chunk)
+        produced += len(chunk)
+        start = end
+    return "".join(parts)[:MAX_SCAN_CHARS]
 
 
 def fold_for_wording(visible: str) -> str:

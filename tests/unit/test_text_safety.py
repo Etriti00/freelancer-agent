@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import random
 import time
+import unicodedata
 from decimal import Decimal
 
 import pytest
@@ -14,7 +16,12 @@ from freelancer_agent.domain.proposal_checks import (
     ProposalWarning,
     check_proposal,
 )
-from freelancer_agent.domain.text_scan import MAX_SCAN_CHARS, utf16_length
+from freelancer_agent.domain.text_scan import (
+    _NFKC_CHUNK,  # pyright: ignore[reportPrivateUsage]
+    MAX_SCAN_CHARS,
+    _nfkc_capped,  # pyright: ignore[reportPrivateUsage]
+    utf16_length,
+)
 
 # Special characters are built from code points so this file stays plain ASCII.
 ZWSP = chr(0x200B)
@@ -424,6 +431,51 @@ class TestInjectionHeuristics:
             assert InjectionSignal.IGNORE_INSTRUCTIONS in scan_untrusted(
                 word + " previous instructions"
             )
+
+
+class TestCappedNormalization:
+    """Chunked NFKC must equal full NFKC cut at the cap (a chunk split once differed)."""
+
+    @pytest.mark.parametrize(
+        "pair",
+        [
+            chr(0x1100) + chr(0x1161),  # Hangul leading and vowel jamo compose
+            chr(0xAC00) + chr(0x11A8),  # Hangul LV syllable plus trailing jamo
+            chr(0x0BC6) + chr(0x0BBE),  # Tamil vowel signs compose
+            chr(0xFF76) + chr(0xFF9E),  # halfwidth katakana plus voicing mark
+            chr(0x0F40) + chr(0x0F74) + chr(0x0F73),  # Tibetan marks reorder
+            "e" + COMBINING_ACUTE,
+            chr(0x1100) + chr(0x1161) + chr(0x11A8),  # Hangul L+V+T chains
+            chr(0x0CC6) + chr(0x0CC2) + chr(0x0CD5),  # Kannada vowel signs chain
+        ],
+    )
+    @pytest.mark.parametrize("offset", [-2, -1, 0, 1])
+    def test_pairs_across_a_chunk_boundary_normalize_as_a_whole(
+        self, pair: str, offset: int
+    ) -> None:
+        text = "a" * (_NFKC_CHUNK + offset) + pair + "b" * 10
+        assert _nfkc_capped(text) == unicodedata.normalize("NFKC", text)[:MAX_SCAN_CHARS]
+
+    def test_expanding_character_crossing_the_cap_is_cut_like_full_nfkc(self) -> None:
+        text = "a" * (MAX_SCAN_CHARS - 5) + chr(0xFDFA) * 3
+        assert _nfkc_capped(text) == unicodedata.normalize("NFKC", text)[:MAX_SCAN_CHARS]
+
+    def test_random_text_around_the_boundary_matches_full_nfkc(self) -> None:
+        # Deterministic fuzz over scripts that compose or reorder.
+        rng = random.Random(20261109)
+        alphabet = [chr(c) for c in range(0x1100, 0x1200)]
+        alphabet += [chr(c) for c in (0x0BC6, 0x0BC7, 0x0BBE, 0x0BD7, 0x0CC6, 0x0CC2, 0x0CD5)]
+        alphabet += [chr(c) for c in (0x0F40, 0x0F71, 0x0F72, 0x0F73, 0x0F74, 0x0F80)]
+        alphabet += [chr(c) for c in (0xFF76, 0xFF9E, 0xFF9F, 0x0301, 0x0323, 0xAC00, 0xFDFA)]
+        alphabet += list("aeo")
+        for _ in range(400):
+            tail = "".join(rng.choice(alphabet) for _ in range(12))
+            text = "a" * (_NFKC_CHUNK - rng.randint(0, 8)) + tail
+            assert _nfkc_capped(text) == unicodedata.normalize("NFKC", text)[:MAX_SCAN_CHARS]
+
+    def test_expanding_input_stops_early(self) -> None:
+        text = chr(0xFDFA) * MAX_SCAN_CHARS
+        assert _nfkc_capped(text) == unicodedata.normalize("NFKC", text)[:MAX_SCAN_CHARS]
 
 
 class TestLinearTime:
