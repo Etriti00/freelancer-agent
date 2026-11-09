@@ -8,3 +8,8 @@ __pycache__/
 !.env.example
 dist/
 build/
+*.log
+*.pem
+*.key
+*.sqlite*
+.claude/settings.local.json

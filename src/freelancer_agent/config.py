@@ -8,16 +8,27 @@ OS credential store (Windows Credential Manager via ``keyring``) as a local fall
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Sequence
 from datetime import time
+from decimal import Decimal
 from pathlib import Path
-from typing import Literal, Protocol, Self
+from typing import Annotated, Literal, Protocol, Self
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import keyring
 import keyring.errors
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    Strict,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 KEYRING_SERVICE = "freelancer-agent"
 ENV_PREFIX = "FA_"
@@ -27,18 +38,40 @@ API_BASE_URLS: dict[str, str] = {
     "sandbox": "https://www.freelancer-sandbox.com/api/",
 }
 
+_HH_MM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+# Money in USD: finite, non negative, cent precision.
+UsdAmount = Annotated[Decimal, Field(ge=0, max_digits=10, decimal_places=2, allow_inf_nan=False)]
+PositiveUsd = Annotated[Decimal, Field(gt=0, max_digits=10, decimal_places=2, allow_inf_nan=False)]
+SkillId = Annotated[int, Strict(), Field(gt=0)]
+LanguageCode = Annotated[str, Field(pattern=r"^[a-z]{2}$")]
+CountryCode = Annotated[str, Field(pattern=r"^[A-Z]{2}$")]
+
 
 class ConfigError(Exception):
     """Raised when configuration or a required secret is missing or invalid."""
 
 
 class _Strict(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    # hide_input_in_errors: a secret pasted into the YAML by mistake must not be
+    # echoed back in error messages that end up in CI or MCP logs.
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, hide_input_in_errors=True, str_strip_whitespace=True
+    )
 
 
 class ActiveWindow(_Strict):
     start: time
     end: time
+
+    @field_validator("start", "end", mode="before")
+    @classmethod
+    def _quoted_hh_mm(cls, value: object) -> time:
+        # Unquoted YAML times such as 10:00 load as base 60 integers (600), which
+        # pydantic would silently read as seconds. Only quoted "HH:MM" is accepted.
+        if not isinstance(value, str) or not _HH_MM.match(value):
+            raise ValueError('use a quoted "HH:MM" string, for example "07:00"')
+        return time.fromisoformat(value)
 
     @model_validator(mode="after")
     def _start_before_end(self) -> Self:
@@ -48,13 +81,20 @@ class ActiveWindow(_Strict):
 
 
 class DiscoveryConfig(_Strict):
-    skill_ids: tuple[int, ...] = Field(min_length=1)
-    languages: tuple[str, ...] = ("en",)
+    skill_ids: tuple[SkillId, ...] = Field(min_length=1)
+    languages: tuple[LanguageCode, ...] = ("en",)
     max_projects_fetched: int = Field(default=200, ge=1, le=1000)
     max_competing_bids: int = Field(default=40, ge=1)
-    min_budget_usd: float = Field(default=20, ge=0)
-    max_budget_usd: float = Field(default=600, gt=0)
-    excluded_countries: tuple[str, ...] = ()
+    min_budget_usd: UsdAmount = Decimal(20)
+    max_budget_usd: PositiveUsd = Decimal(600)
+    excluded_countries: tuple[CountryCode, ...] = ()
+
+    @field_validator("skill_ids")
+    @classmethod
+    def _unique_skills(cls, value: tuple[int, ...]) -> tuple[int, ...]:
+        if len(set(value)) != len(value):
+            raise ValueError("skill_ids must not contain duplicates")
+        return value
 
     @model_validator(mode="after")
     def _budget_range(self) -> Self:
@@ -77,25 +117,30 @@ class FitConfig(_Strict):
 class CapsConfig(_Strict):
     """Bids are the scarce resource on a free plan, so drafting is capped tightly."""
 
+    bid_allowance: int = Field(default=6, ge=1)
     max_drafts_per_run: int = Field(default=2, ge=1, le=10)
     max_drafts_per_day: int = Field(default=4, ge=1, le=50)
     bids_kept_in_reserve: int = Field(default=1, ge=0)
     draft_ttl_hours: int = Field(default=12, ge=1, le=168)
-    daily_llm_budget_usd: float = Field(default=2.0, gt=0)
+    daily_llm_budget_usd: PositiveUsd = Decimal(2)
 
     @model_validator(mode="after")
-    def _run_cap_within_day_cap(self) -> Self:
+    def _caps_fit_the_plan(self) -> Self:
         if self.max_drafts_per_run > self.max_drafts_per_day:
             raise ValueError("max_drafts_per_run must not exceed max_drafts_per_day")
+        if self.max_drafts_per_day + self.bids_kept_in_reserve > self.bid_allowance:
+            raise ValueError(
+                "max_drafts_per_day plus bids_kept_in_reserve must not exceed bid_allowance"
+            )
         return self
 
 
 class PricingConfig(_Strict):
     """Floors are in USD; projects in other currencies are converted with the API rate."""
 
-    min_hourly_rate_usd: float = Field(gt=0)
-    min_fixed_price_usd: float = Field(gt=0)
-    max_over_budget_ratio: float = Field(default=1.5, ge=1)
+    min_hourly_rate_usd: PositiveUsd
+    min_fixed_price_usd: PositiveUsd
+    max_over_budget_ratio: float = Field(default=1.5, ge=1, le=10, allow_inf_nan=False)
     owner_below_floor: Literal["refuse", "confirm"] = "refuse"
 
 
@@ -172,13 +217,18 @@ SecretName = Literal[
 ]
 
 
+def secret_env_var(name: SecretName) -> str:
+    return ENV_PREFIX + name.upper()
+
+
 class SecretSource(Protocol):
     def get(self, name: SecretName) -> str | None: ...
 
 
 class EnvSecretSource:
     def get(self, name: SecretName) -> str | None:
-        return os.environ.get(ENV_PREFIX + name.upper()) or None
+        # GitHub Actions passes an unset secret as an empty string: treat it as missing.
+        return os.environ.get(secret_env_var(name)) or None
 
 
 class KeyringSecretSource:
@@ -189,6 +239,11 @@ class KeyringSecretSource:
             # No credential store on this host (for example a CI runner): the
             # secret is simply not available from this source.
             return None
+        except keyring.errors.KeyringError as exc:
+            raise ConfigError(
+                f"credential store failed while reading secret {name!r}; unlock it or set "
+                f"{secret_env_var(name)} instead"
+            ) from exc
 
 
 DEFAULT_SECRET_SOURCES: tuple[SecretSource, ...] = (EnvSecretSource(), KeyringSecretSource())
@@ -203,6 +258,6 @@ def require_secret(
         if value is not None:
             return SecretStr(value)
     raise ConfigError(
-        f"missing secret {name!r}: set {ENV_PREFIX}{name.upper()} or store it with "
+        f"missing secret {name!r}: set {secret_env_var(name)} or store it with "
         f"keyring under service {KEYRING_SERVICE!r}"
     )

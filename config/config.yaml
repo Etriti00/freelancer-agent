@@ -3,6 +3,7 @@
 
 environment: production
 timezone: Europe/Belgrade
+# Times must be quoted "HH:MM" strings; unquoted YAML times are rejected.
 active_hours:
   - { start: "07:00", end: "23:00" }
 
@@ -29,6 +30,8 @@ fit:
 
 caps:
   # Free plan: 6 bids that refill slowly. Spend them only on the best fits.
+  # Validation keeps max_drafts_per_day + bids_kept_in_reserve <= bid_allowance.
+  bid_allowance: 6
   max_drafts_per_run: 2
   max_drafts_per_day: 4
   bids_kept_in_reserve: 1

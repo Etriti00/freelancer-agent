@@ -1,13 +1,22 @@
 from __future__ import annotations
 
 import copy
+from collections.abc import Iterator
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import keyring
+import keyring.backend
+import keyring.errors
 import pytest
+from keyring.backends import fail
 
 from freelancer_agent.config import (
+    KEYRING_SERVICE,
     ConfigError,
+    EnvSecretSource,
+    KeyringSecretSource,
     SecretName,
     load_config,
     parse_config,
@@ -54,24 +63,61 @@ class FakeSource:
         return self.values.get(name)
 
 
+class InMemoryKeyring(keyring.backend.KeyringBackend):
+    priority = 1  # pyright: ignore[reportAssignmentType]  # keyring declares a classproperty
+
+    def __init__(self, values: dict[tuple[str, str], str]) -> None:
+        super().__init__()
+        self.values = values
+
+    def get_password(self, service: str, username: str) -> str | None:
+        return self.values.get((service, username))
+
+    def set_password(self, service: str, username: str, password: str) -> None:
+        self.values[(service, username)] = password
+
+    def delete_password(self, service: str, username: str) -> None:
+        self.values.pop((service, username), None)
+
+
+class LockedKeyring(InMemoryKeyring):
+    def get_password(self, service: str, username: str) -> str | None:
+        raise keyring.errors.KeyringLocked("locked")
+
+
+@pytest.fixture
+def restore_keyring() -> Iterator[None]:
+    original = keyring.get_keyring()
+    yield
+    keyring.set_keyring(original)
+
+
 def test_shipped_config_is_valid() -> None:
     config = load_config(REPO_CONFIG)
     assert config.api_base_url == "https://www.freelancer.com/api/"
     assert len(config.discovery.skill_ids) == 20
-    assert config.caps.max_drafts_per_day <= 6, "never plan more drafts than the free bid limit"
+    caps = config.caps
+    assert caps.max_drafts_per_day + caps.bids_kept_in_reserve <= caps.bid_allowance
 
 
 def test_minimal_config_gets_bid_conserving_defaults() -> None:
     config = parse_config(VALID)
+    assert config.caps.bid_allowance == 6
     assert config.caps.max_drafts_per_run == 2
     assert config.caps.max_drafts_per_day == 4
     assert config.caps.bids_kept_in_reserve == 1
     assert config.pricing.owner_below_floor == "refuse"
+    assert config.pricing.min_fixed_price_usd == Decimal(30)
 
 
 def test_sandbox_environment_switches_base_url() -> None:
     config = parse_config(_with(("environment",), "sandbox"))
     assert config.api_base_url == "https://www.freelancer-sandbox.com/api/"
+
+
+def test_caps_may_use_the_whole_allowance_exactly() -> None:
+    caps = {"bid_allowance": 6, "max_drafts_per_day": 5, "bids_kept_in_reserve": 1}
+    assert parse_config(_with(("caps",), caps)).caps.max_drafts_per_day == 5
 
 
 @pytest.mark.parametrize(
@@ -80,19 +126,49 @@ def test_sandbox_environment_switches_base_url() -> None:
         (("unexpected",), 1, "Extra inputs are not permitted"),
         (("timezone",), "Mars/Base", "unknown timezone"),
         (("active_hours",), [{"start": "23:00", "end": "07:00"}], "start must be before end"),
+        (("active_hours",), [{"start": 600, "end": "23:00"}], 'quoted "HH:MM"'),
+        (("active_hours",), [{"start": "07:00", "end": "23:00+02:00"}], 'quoted "HH:MM"'),
+        (("active_hours",), [{"start": "7:00", "end": "23:00"}], 'quoted "HH:MM"'),
         (("active_hours",), [], "at least 1"),
         (("discovery", "skill_ids"), [], "at least 1"),
+        (("discovery", "skill_ids"), [True], "valid integer"),
+        (("discovery", "skill_ids"), [-3], "greater than 0"),
+        (("discovery", "skill_ids"), [13, 13], "must not contain duplicates"),
+        (("discovery", "languages"), [""], "should match pattern"),
+        (("discovery", "excluded_countries"), ["india"], "should match pattern"),
         (("fit", "final_threshold"), 40, "final_threshold must be at least"),
         (("fit", "triage_threshold"), 101, "less than or equal to 100"),
         (("caps", "max_drafts_per_run"), 9, "must not exceed max_drafts_per_day"),
+        (("caps", "bids_kept_in_reserve"), 99, "must not exceed bid_allowance"),
+        (("caps", "max_drafts_per_day"), 6, "must not exceed bid_allowance"),
         (("pricing", "min_fixed_price_usd"), 0, "greater than 0"),
+        (("pricing", "min_hourly_rate_usd"), float("inf"), "finite number"),
+        (("pricing", "min_hourly_rate_usd"), "12.345", "decimal places"),
         (("pricing", "owner_below_floor"), "allow", "'refuse' or 'confirm'"),
         (("llm", "critic"), _model("mistral"), "anthropic"),
+        (("llm", "critic"), {**_model(), "model": "   "}, "at least 1 character"),
     ],
 )
 def test_invalid_config_is_rejected(path: tuple[str, ...], value: object, message: str) -> None:
     with pytest.raises(ConfigError, match=message):
         parse_config(_with(path, value))
+
+
+def test_validation_errors_do_not_echo_input_values() -> None:
+    with pytest.raises(ConfigError) as caught:
+        parse_config(_with(("timezone",), {"pasted": "sk-secret-value"}))
+    assert "sk-secret-value" not in str(caught.value)
+
+
+def test_unquoted_yaml_times_are_rejected(tmp_path: Path) -> None:
+    text = REPO_CONFIG.read_text(encoding="utf-8").replace(
+        '{ start: "07:00", end: "23:00" }', "{ start: 10:00, end: 23:00 }"
+    )
+    assert "start: 10:00" in text
+    unquoted = tmp_path / "config.yaml"
+    unquoted.write_text(text, encoding="utf-8")
+    with pytest.raises(ConfigError, match='quoted "HH:MM"'):
+        load_config(unquoted)
 
 
 def test_discovery_budget_range_must_be_ordered() -> None:
@@ -138,3 +214,32 @@ def test_missing_secret_names_the_fix() -> None:
 def test_secret_value_is_not_exposed_in_repr() -> None:
     secret = require_secret("freelancer_token", [FakeSource({"freelancer_token": "abc123"})])
     assert "abc123" not in repr(secret)
+
+
+def test_env_source_reads_prefixed_upper_case_variable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FA_ANTHROPIC_API_KEY", "key-from-env")
+    assert EnvSecretSource().get("anthropic_api_key") == "key-from-env"
+
+
+def test_env_source_treats_empty_value_as_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FA_ANTHROPIC_API_KEY", "")
+    assert EnvSecretSource().get("anthropic_api_key") is None
+
+
+@pytest.mark.usefixtures("restore_keyring")
+def test_keyring_source_reads_the_service_entry() -> None:
+    keyring.set_keyring(InMemoryKeyring({(KEYRING_SERVICE, "freelancer_token"): "stored"}))
+    assert KeyringSecretSource().get("freelancer_token") == "stored"
+
+
+@pytest.mark.usefixtures("restore_keyring")
+def test_keyring_source_without_backend_reports_missing() -> None:
+    keyring.set_keyring(fail.Keyring())
+    assert KeyringSecretSource().get("freelancer_token") is None
+
+
+@pytest.mark.usefixtures("restore_keyring")
+def test_locked_keyring_fails_with_guidance() -> None:
+    keyring.set_keyring(LockedKeyring({}))
+    with pytest.raises(ConfigError, match="FA_FREELANCER_TOKEN"):
+        KeyringSecretSource().get("freelancer_token")

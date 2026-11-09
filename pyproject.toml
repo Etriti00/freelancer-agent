@@ -13,7 +13,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "pytest>=8.3,<9",
+    "pytest>=9.0.3,<10",
     "ruff>=0.8,<1",
     "pyright>=1.1.390,<2",
     "types-pyyaml>=6.0.12",
