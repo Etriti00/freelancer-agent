@@ -65,6 +65,10 @@ class _Failure:
     constraint: str | None = None
     table: str | None = None
     column: str | None = None
+    # Only for connection level errors raised by libpq without a sqlstate (a
+    # dropped connection, an SSL failure): their text holds no row data and is the
+    # main clue for diagnosing them.
+    detail: str | None = None
 
 
 class StoreError(Exception):
@@ -79,7 +83,7 @@ class StoreError(Exception):
         super().__init__(
             f"{operation} failed ({failure.error_class}, sqlstate {failure.sqlstate},"
             f" constraint {failure.constraint}, table {failure.table},"
-            f" column {failure.column})"
+            f" column {failure.column})" + ("" if failure.detail is None else f": {failure.detail}")
         )
         self.operation = operation
         self.error_class = failure.error_class
@@ -87,6 +91,7 @@ class StoreError(Exception):
         self.constraint = failure.constraint
         self.table = failure.table
         self.column = failure.column
+        self.detail = failure.detail
 
 
 class DraftConflictError(Exception):
@@ -224,6 +229,16 @@ def _storable(text: str | None) -> str | None:
     return without_nul.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
 
 
+def _require_storable(value: str | None, name: str) -> None:
+    """Refuse model output PostgreSQL cannot store, instead of rewriting it.
+
+    The proposal text is what the owner approves by hash, so it is never altered
+    after the fact; the caller decides what to do with an unusable generation.
+    """
+    if value is not None and _storable(value) != value:
+        raise ValueError(f"{name} contains NUL or unpaired surrogate characters")
+
+
 _SKIPPED = frozenset({Disposition.SKIPPED_FILTER, Disposition.SKIPPED_LOW_FIT})
 
 
@@ -242,17 +257,24 @@ class Repository:
         try:
             with self._db.transaction():
                 return work()
+            # Reached only if the block swallowed psycopg.Rollback, which no work
+            # raises; fail loudly rather than return nothing.
+            raise RuntimeError(f"{operation} was rolled back without a result")
         except psycopg.Error as exc:
             diag = exc.diag
             if isinstance(exc, errors.UniqueViolation) and diag.constraint_name == LIVE_BID_INDEX:
                 failure = _Failure("live_bid_conflict")
             else:
+                connection_level = exc.sqlstate is None and isinstance(
+                    exc, psycopg.OperationalError | psycopg.InterfaceError
+                )
                 failure = _Failure(
                     type(exc).__name__,
                     exc.sqlstate,
                     diag.constraint_name,
                     diag.table_name,
                     diag.column_name,
+                    str(exc)[:200] if connection_level else None,
                 )
         except UnicodeError as exc:  # parameter adaptation; the message quotes the value
             failure = _Failure(type(exc).__name__)
@@ -310,7 +332,10 @@ class Repository:
         is a ``StoreError`` like any other unstorable value."""
         budget_max = project.budget.maximum
         bid_avg = project.bid_stats.bid_avg
-        unstorable = False
+        # Failures are recorded and raised after the try statements, so the
+        # StoreError carries no chained error (the same rule as in _run).
+        problem: str | None = None
+        minors: tuple[int, int | None, int | None] = (0, None, None)
         try:
             minors = (
                 rounded_minor(project.budget.minimum),
@@ -320,10 +345,14 @@ class Repository:
                 None if bid_avg is None else rounded_minor(bid_avg),
             )
         except ValueError:
-            unstorable = True
-            minors = (0, None, None)
-        if unstorable:
-            raise StoreError("upsert project", _Failure("amount_out_of_range"))
+            problem = "amount_out_of_range"
+        submitted_at = None
+        try:
+            submitted_at = datetime.fromtimestamp(project.time_submitted, UTC)
+        except (OverflowError, OSError, ValueError):  # platform dependent for huge values
+            problem = problem or "time_out_of_range"
+        if problem is not None:
+            raise StoreError("upsert project", _Failure(problem))
         return (
             _storable(project.title),
             _storable(project.description),
@@ -335,7 +364,7 @@ class Repository:
             [job.id for job in project.jobs],
             project.bid_stats.bid_count,
             minors[2],
-            datetime.fromtimestamp(project.time_submitted, UTC),
+            submitted_at,
             project.status,
         )
 
@@ -433,6 +462,16 @@ class Repository:
         }
         _check_audit_details(details)
         _check_code(new.trace_id, "trace_id")
+        analysis = new.analysis
+        for name, value in (
+            ("text", text),
+            ("complexity", analysis.complexity),
+            ("budget_realism", analysis.budget_realism),
+            ("competition_summary", analysis.competition_summary),
+            ("prompt_versions", analysis.prompt_versions),
+            *(("red_flags", flag) for flag in analysis.red_flags),
+        ):
+            _require_storable(value, name)
 
         def work() -> CreatedDraft:
             claimed = self._db.execute(

@@ -6,6 +6,7 @@ fails here, not in the hourly job.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, LiteralString
@@ -233,6 +234,22 @@ class TestDiscovery:
         assert caught.value.error_class == "amount_out_of_range"
         assert repo.dispositions([40810453]) == {}
 
+    def test_a_submit_time_no_datetime_can_hold_is_a_store_error(self, repo: Repository) -> None:
+        with pytest.raises(StoreError) as caught:
+            repo.upsert_project(project(time_submitted=10**15))
+        assert caught.value.error_class == "time_out_of_range"
+        assert caught.value.__context__ is None
+
+    def test_a_dropped_connection_keeps_its_libpq_message(self, migrated_database: Any) -> None:
+        connection = psycopg.connect(migrated_database.superuser_url, autocommit=True)
+        connection.close()
+        with pytest.raises(StoreError) as caught:
+            Repository(connection).runtime_state()
+        assert caught.value.error_class == "OperationalError"
+        assert caught.value.detail is not None
+        assert "closed" in caught.value.detail
+        assert caught.value.__context__ is None
+
     def test_a_skip_reason_needs_a_skipped_disposition(self, repo: Repository) -> None:
         repo.upsert_project(project())
         with pytest.raises(ValueError, match="skip reason"):
@@ -359,6 +376,20 @@ class TestBidDraft:
         repo.upsert_project(project(currency={"code": "USD", "exchange_rate": 1}))
         with pytest.raises(ProjectNotDraftableError):
             repo.create_bid_draft(bid_draft(stored))
+        assert repo.dispositions([stored.id]) == {stored.id: Disposition.NEW}
+        assert written_rows(db) == (0, 0, 0, 0)
+
+    @pytest.mark.parametrize("bad", [chr(0), chr(0xDC00)])
+    def test_model_output_postgres_cannot_hold_is_refused_before_writing(
+        self, repo: Repository, db: Conn, bad: str
+    ) -> None:
+        stored = project()
+        repo.upsert_project(stored)
+        with pytest.raises(ValueError, match="text contains"):
+            repo.create_bid_draft(bid_draft(stored, text=f"Hello{bad} there"))
+        flagged = replace(bid_draft(stored), analysis=replace(analysis(), red_flags=(f"odd{bad}",)))
+        with pytest.raises(ValueError, match="red_flags contains"):
+            repo.create_bid_draft(flagged)
         assert repo.dispositions([stored.id]) == {stored.id: Disposition.NEW}
         assert written_rows(db) == (0, 0, 0, 0)
 
