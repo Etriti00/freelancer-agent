@@ -44,9 +44,18 @@ pricing:
   max_over_budget_ratio: 1.5
   owner_below_floor: refuse
 
+# Anthropic models take effort, not temperature. Prices are USD per million
+# tokens from the provider's pricing page (checked 2026-11-10) and drive the
+# daily spend cap.
 llm:
-  triage:    { provider: anthropic, model: claude-haiku-5-5,  temperature: 0.0, timeout_s: 30 }
-  analyst:   { provider: anthropic, model: claude-sonnet-5-5, temperature: 0.2, timeout_s: 60 }
-  generator: { provider: anthropic, model: claude-sonnet-5-5, temperature: 0.6, timeout_s: 60 }
+  triage:
+    { provider: anthropic, model: claude-haiku-5-5, effort: low, timeout_s: 30,
+      input_usd_per_mtok: 0.10, output_usd_per_mtok: 0.50 }
+  analyst:
+    { provider: anthropic, model: claude-sonnet-5-5, effort: medium, timeout_s: 90,
+      input_usd_per_mtok: 2.00, output_usd_per_mtok: 10.00 }
+  generator:
+    { provider: anthropic, model: claude-sonnet-5-5, effort: medium, timeout_s: 90,
+      input_usd_per_mtok: 2.00, output_usd_per_mtok: 10.00 }
   critic:    { provider: gemini,    model: gemini-3.8-flash,  temperature: 0.0, timeout_s: 30 }
   fallback:  { provider: openai,    model: gpt-6.1-sol,       temperature: 0.4, timeout_s: 60 }

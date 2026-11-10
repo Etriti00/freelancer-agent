@@ -27,7 +27,9 @@ REPO_CONFIG = Path(__file__).resolve().parents[2] / "config" / "config.yaml"
 
 
 def _model(provider: str = "anthropic") -> dict[str, Any]:
-    return {"provider": provider, "model": "m", "temperature": 0.0, "timeout_s": 30}
+    # Anthropic models take effort; the other providers take temperature.
+    tuning = {"effort": "low"} if provider == "anthropic" else {"temperature": 0.0}
+    return {"provider": provider, "model": "m", "timeout_s": 30, **tuning}
 
 
 VALID: dict[str, Any] = {

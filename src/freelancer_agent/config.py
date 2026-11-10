@@ -154,13 +154,36 @@ class PricingConfig(_Strict):
 
 
 Provider = Literal["anthropic", "openai", "gemini"]
+Effort = Literal["low", "medium", "high", "xhigh", "max"]
+# Provider list prices in USD per million tokens; they drive llm_calls costs and
+# the daily spend cap, so they are copied from the provider's pricing page.
+UsdPerMillionTokens = Annotated[
+    Decimal, Field(gt=0, max_digits=8, decimal_places=4, allow_inf_nan=False)
+]
 
 
 class ModelConfig(_Strict):
     provider: Provider
     model: str = Field(min_length=1)
-    temperature: StrictNumber = Field(default=0.0, ge=0, le=2)
+    # Anthropic models reject sampling parameters (API version 2026-10-21), so
+    # temperature is for the other providers only; effort tunes Anthropic models.
+    temperature: StrictNumber | None = Field(default=None, ge=0, le=2)
+    effort: Effort | None = None
+    # Thinking counts against max_tokens, so it leaves room for both.
+    max_tokens: StrictCount = Field(default=16000, ge=1024, le=64000)
     timeout_s: StrictNumber = Field(default=60, gt=0, le=300)
+    input_usd_per_mtok: UsdPerMillionTokens | None = None
+    output_usd_per_mtok: UsdPerMillionTokens | None = None
+
+    @model_validator(mode="after")
+    def _provider_rules(self) -> Self:
+        if (self.input_usd_per_mtok is None) != (self.output_usd_per_mtok is None):
+            raise ValueError("set both input_usd_per_mtok and output_usd_per_mtok, or neither")
+        if self.provider == "anthropic" and self.temperature is not None:
+            raise ValueError(
+                "Anthropic models reject temperature (API version 2026-10-21); use effort"
+            )
+        return self
 
 
 class LlmConfig(_Strict):

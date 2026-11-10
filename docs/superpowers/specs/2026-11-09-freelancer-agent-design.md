@@ -403,13 +403,18 @@ pricing:
   owner_above_ceiling: refuse      # refuse | confirm
 mcp:                               # laptop config only
   freelancer_read_credential: none # none | scoped | accepted_risk (ADR 0004)
-llm:
-  triage:    { provider: anthropic, model: claude-haiku-5-5,  temperature: 0.0, timeout_s: 30 }
-  analyst:   { provider: anthropic, model: claude-sonnet-5-5, temperature: 0.2, timeout_s: 60 }
-  generator: { provider: anthropic, model: claude-sonnet-5-5, temperature: 0.6, timeout_s: 60 }
+llm:                               # Anthropic roles take effort; temperature is rejected by
+                                   # the API (version 2026-10-21) and refused at startup
+  triage:    { provider: anthropic, model: claude-haiku-5-5,  effort: low,    timeout_s: 30,
+               input_usd_per_mtok: 0.10, output_usd_per_mtok: 0.50 }
+  analyst:   { provider: anthropic, model: claude-sonnet-5-5, effort: medium, timeout_s: 90,
+               input_usd_per_mtok: 2.00, output_usd_per_mtok: 10.00 }
+  generator: { provider: anthropic, model: claude-sonnet-5-5, effort: medium, timeout_s: 90,
+               input_usd_per_mtok: 2.00, output_usd_per_mtok: 10.00 }
   critic:    { provider: gemini,    model: gemini-3.8-flash,  temperature: 0.0, timeout_s: 30 }
   fallback:  { provider: openai,    model: gpt-6.1-sol,       temperature: 0.4, timeout_s: 60 }
-  prices: { ... }                  # per model, per Mtok
+  # Every role that is called needs both prices (USD per million tokens): they price
+  # each llm_calls row and drive daily_llm_budget_usd. max_tokens defaults to 16000.
 ```
 
 The floor values shown are examples pending the owner's decision. The `caps.bid_allowance` value is a configured upper bound; the live membership read before drafting and before submitting is authoritative and the lower of the two wins. Model IDs follow the defaults recorded in the social engagement tool spec (checked there on 2026-10-14) and must be reconfirmed against each provider's model list during PR 5 and PR 6. Secrets come from environment variables; locally `config.py` falls back to Windows Credential Manager through `keyring` (service name `freelancer-agent`). `.env.example` is committed with placeholders. `RELAY_ACTOR` (the GitHub login of the identity that owns the Worker's dispatch token) is a GitHub environment variable of the `approver` environment, not a secret, and is validated at startup of the `decide` job.
