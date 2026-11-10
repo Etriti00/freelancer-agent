@@ -1,76 +1,88 @@
-"""The connection error text kept on StoreError must never carry server messages.
+"""The connection error text kept on StoreError is built only from fixed phrases.
 
-Pure string filtering, so a unit test; the E2E test covers a real closed connection.
+Pure string handling, so a unit test; the E2E test covers a real closed connection.
 """
 
 from __future__ import annotations
 
+import itertools
+
 import pytest
 
-from freelancer_agent.store.repository import DETAIL_LIMIT, connection_detail
+from freelancer_agent.store.repository import CONNECTION_PHRASES, connection_detail
+
+ROW_TEXT = "client secret 77"
 
 
 @pytest.mark.parametrize(
-    "message",
+    ("message", "expected"),
     [
-        "the connection is closed",
-        "consuming input failed: server closed the connection unexpectedly\n"
-        "\tThis probably means the server terminated abnormally",
-        "could not receive data from server: Software caused connection abort",
-        "flushing failed: SSL SYSCALL error: EOF detected",
-        "SSL error: decryption failed or bad record mac",
-        "the connection was closed: SSL SYSCALL error: EOF detected",
-        "could not send data to server: Broken pipe",
-        'lost synchronization with server: got message type "x", length 5',
-        'could not translate host name "db.example" to address: Name or service not known',
-        'connection to server on socket "/tmp/.s.PGSQL.5432" failed: No such file or'
-        " directory\n\tIs the server running locally and accepting connections?",
-        'connection to server at "db.example" (10.0.0.5), port 5432 failed: Connection refused',
+        ("the connection is closed", "the connection is closed"),
+        (
+            "consuming input failed: server closed the connection unexpectedly\n"
+            "\tThis probably means the server terminated abnormally",
+            "server closed the connection unexpectedly",
+        ),
+        (
+            "could not receive data from server: Software caused connection abort",
+            "could not receive data from server; Software caused connection abort",
+        ),
+        (
+            "flushing failed: SSL SYSCALL error: EOF detected",
+            "SSL SYSCALL error; EOF detected",
+        ),
+        (
+            "could not send data to server: Broken pipe",
+            "could not send data to server; Broken pipe",
+        ),
+        (
+            'connection to server at "db.example" (10.0.0.5), port 5432 failed: Connection refused',
+            "Connection refused",
+        ),
     ],
 )
-def test_libpq_wording_is_kept(message: str) -> None:
-    assert connection_detail(message) == message
+def test_known_phrases_are_kept_and_nothing_else(message: str, expected: str) -> None:
+    assert connection_detail(message) == expected
 
 
 @pytest.mark.parametrize(
     "message",
     [
-        # A server error and a connection drop collected in the same query cycle.
-        'consuming input failed: ERROR:  new row for relation "clients" violates check'
-        " constraint\nDETAIL:  Failing row contains (77, client secret)\n"
+        # A server error and a connection drop collected in the same query cycle,
+        # in the shapes the earlier label filters missed or caught.
+        f'consuming input failed: invalid input syntax for type integer: "{ROW_TEXT}"\n'
         "server closed the connection unexpectedly",
-        "FATAL:  terminating connection due to administrator command",
-        "server closed the connection unexpectedly\nDETAIL:  Key (id)=(5) already exists.",
-        "lost: HINT:  something",
-        "x\n  CONTEXT:  SQL statement",
-        # Servers with lc_messages in another language translate the labels.
-        "consuming input failed: ERREUR:  y\nDÉTAIL : La ligne en échec contient (77)",
-        "server closed the connection unexpectedly\r\nDETALLE:  (5)",
-        # Scripts without letter case, and the full width colon.
-        "consuming input failed: 错误:  违反检查约束\n详细信息:  失败, 行包含(77, 客户)",
-        "server closed the connection unexpectedly\n오류:  x\n상세정보:  (77)",
-        f"consuming input failed: エラー:  x\n詳細{chr(0xFF1A)}  (77, 顧客)",
-        # Cyrillic labels are the input under test, not look alike Latin letters.
-        "Russian: ОШИБКА:  x\nПОДРОБНОСТИ:  (77)",  # noqa: RUF001
-        "short: IO: 77",
-        # Georgian letters are lower case in Unicode; any non ASCII text is dropped.
-        "consuming input failed: შეცდომა:  x\nდეტალი:  (77)",
-        "consuming input failed: ÖLÜMCÜL (FATAL):  x",
-        "consuming input failed: NOM DE SCHÉMA :  public",
-        # ASCII labels that are not one upper case word.
-        "server closed the connection unexpectedly\nLINE 1: SELECT 'client secret'",
-        "lost: SCHEMA NAME:  public",
-        "lost: ERROR (FATAL):  x",
+        f"consuming input failed: ERROR:  x\nDETAIL:  Failing row contains ({ROW_TEXT})\n"
+        "server closed the connection unexpectedly",
+        f"consuming input failed: შეცდომა:  {ROW_TEXT}\nserver closed the connection unexpectedly",
+        f"consuming input failed: ÖLÜMCÜL (FATAL):  {ROW_TEXT}\nBroken pipe",
+        f"lost:\tERROR:  {ROW_TEXT}; Connection reset by peer",
+        f"错误:  {ROW_TEXT}\nthe connection is lost",
     ],
 )
-def test_anything_that_looks_like_a_server_message_is_dropped(message: str) -> None:
+def test_server_text_never_survives(message: str) -> None:
+    detail = connection_detail(message)
+    assert detail is not None
+    assert ROW_TEXT not in detail
+    assert set(detail.split("; ")) <= set(CONNECTION_PHRASES)
+
+
+@pytest.mark.parametrize(
+    "message",
+    ["", f"ERROR:  {ROW_TEXT}", "unexpected result from command", "x" * 1000],
+)
+def test_a_message_without_known_phrases_keeps_nothing(message: str) -> None:
     assert connection_detail(message) is None
 
 
-def test_non_ascii_libpq_text_is_dropped_too() -> None:
-    # A host name outside ASCII costs the diagnostic; dropping never leaks a row.
-    assert connection_detail('could not translate host name "bücher.example"') is None
+def test_each_phrase_appears_once_in_a_fixed_order() -> None:
+    # Each phrase appears at most once, in a fixed order, whatever the message.
+    message = " ".join(CONNECTION_PHRASES) * 3
+    detail = connection_detail(message)
+    assert detail == "; ".join(CONNECTION_PHRASES)
 
 
-def test_the_kept_text_is_bounded() -> None:
-    assert connection_detail("x" * 1000) == "x" * DETAIL_LIMIT
+def test_phrases_are_plain_constants() -> None:
+    for left, right in itertools.combinations(CONNECTION_PHRASES, 2):
+        assert left != right
+    assert all(phrase.isascii() and phrase.strip() == phrase for phrase in CONNECTION_PHRASES)

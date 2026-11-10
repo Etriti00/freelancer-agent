@@ -216,33 +216,43 @@ def _check_audit_details(details: dict[str, object]) -> None:
         _check_audit_value(value)
 
 
-# libpq collects every message of the current query in one buffer, so a server
-# error (whose DETAIL quotes the row) could share it with a later connection drop.
-# Only libpq's own error message wording is kept, and it is plain English ASCII,
-# so two rules suffice, both of which can only drop text:
-# 1. Any non ASCII character drops the detail. Server messages translated into
-#    any language (whatever the script or its letter case rules) are therefore
-#    never kept.
-# 2. In ASCII text, a segment whose label up to the first colon has no lower case
-#    letter is a server severity or field ("ERROR:", "DETAIL:", "LINE 1:",
-#    "SCHEMA NAME:"); libpq's own error messages always have one there.
-# Lookbehinds, so that consecutive segments ("lost: HINT:") are all examined.
-_LABEL_CANDIDATE = re.compile(r"(?:^|(?<=: )|(?<=\n))\s*([A-Za-z][^:\n]{0,40}?)\s?:")
-_ASCII_LOWER = re.compile(r"[a-z]")
-DETAIL_LIMIT = 200
+# Connection level errors carry libpq's buffer, which may also hold a server
+# error from the same query (and server errors quote rows, in any language, with
+# or without a severity label, which psycopg strips). Filtering that text can
+# always miss a shape, so the detail is built only from these fixed phrases of
+# libpq, psycopg and the operating system: it can never contain anything else.
+CONNECTION_PHRASES = (
+    "the connection is closed",
+    "the connection is lost",
+    "connection socket closed",
+    "no connection to the server",
+    "server closed the connection unexpectedly",
+    "SSL connection has been closed unexpectedly",
+    "SSL SYSCALL error",
+    "EOF detected",
+    "decryption failed or bad record mac",
+    "could not receive data from server",
+    "could not send data to server",
+    "lost synchronization with server",
+    "timeout expired",
+    "Connection reset by peer",
+    "Connection refused",
+    "Connection timed out",
+    "Broken pipe",
+    "Software caused connection abort",
+    "An existing connection was forcibly closed by the remote host",
+)
 
 
 def connection_detail(message: str) -> str | None:
-    """libpq's text for a connection level error, or None if it may quote data.
+    """The known connection phrases found in ``message``, or None if there are none.
 
-    Dropping is always the safe outcome: it loses a diagnostic, never leaks a row.
+    Only constants from ``CONNECTION_PHRASES`` are ever returned, so the result
+    cannot carry row data whatever the message holds; an unknown wording loses
+    the diagnostic, never leaks it.
     """
-    if not message.isascii():
-        return None
-    labels: list[str] = _LABEL_CANDIDATE.findall(message)
-    if any(_ASCII_LOWER.search(label) is None for label in labels):
-        return None
-    return message[:DETAIL_LIMIT]
+    found = [phrase for phrase in CONNECTION_PHRASES if phrase in message]
+    return "; ".join(found) or None
 
 
 def _require_aware(moment: datetime, name: str) -> None:
