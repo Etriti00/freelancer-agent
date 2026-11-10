@@ -18,6 +18,8 @@ from freelancer_agent.store.repository import DETAIL_LIMIT, connection_detail
         "\tThis probably means the server terminated abnormally",
         "could not receive data from server: Software caused connection abort",
         "flushing failed: SSL SYSCALL error: EOF detected",
+        "SSL error: decryption failed or bad record mac",
+        'connection to server at "db.example" (10.0.0.5), port 5432 failed: Connection refused',
     ],
 )
 def test_libpq_wording_is_kept(message: str) -> None:
@@ -35,6 +37,9 @@ def test_libpq_wording_is_kept(message: str) -> None:
         "server closed the connection unexpectedly\nDETAIL:  Key (id)=(5) already exists.",
         "lost: HINT:  something",
         "x\n  CONTEXT:  SQL statement",
+        # Servers with lc_messages in another language translate the labels.
+        "consuming input failed: ERREUR:  y\nDÉTAIL : La ligne en échec contient (77)",
+        "server closed the connection unexpectedly\r\nDETALLE:  (5)",
     ],
 )
 def test_anything_that_looks_like_a_server_message_is_dropped(message: str) -> None:

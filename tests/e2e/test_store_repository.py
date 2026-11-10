@@ -31,6 +31,7 @@ from freelancer_agent.store.repository import (
     RunKind,
     RunSummary,
     StoreError,
+    UnstorableTextError,
 )
 from tests.fixtures.config_factory import make_config
 from tests.fixtures.freelancer_stub import project_json
@@ -226,7 +227,7 @@ class TestDiscovery:
             db,
             "SELECT p.title, p.description, c.username FROM projects p"
             " JOIN clients c ON c.id = p.client_id WHERE p.id = 40810453",
-        ) == ("Scraper job", "Needs � care", "acme")
+        ) == ("Scraper job", f"Needs {chr(0xFFFD)} care", "acme")
 
     def test_a_budget_no_column_can_hold_is_a_store_error(self, repo: Repository) -> None:
         with pytest.raises(StoreError) as caught:
@@ -385,10 +386,10 @@ class TestBidDraft:
     ) -> None:
         stored = project()
         repo.upsert_project(stored)
-        with pytest.raises(ValueError, match="text contains"):
+        with pytest.raises(UnstorableTextError, match="text contains"):
             repo.create_bid_draft(bid_draft(stored, text=f"Hello{bad} there"))
         flagged = replace(bid_draft(stored), analysis=replace(analysis(), red_flags=(f"odd{bad}",)))
-        with pytest.raises(ValueError, match="red_flags contains"):
+        with pytest.raises(UnstorableTextError, match="red_flags contains"):
             repo.create_bid_draft(flagged)
         assert repo.dispositions([stored.id]) == {stored.id: Disposition.NEW}
         assert written_rows(db) == (0, 0, 0, 0)

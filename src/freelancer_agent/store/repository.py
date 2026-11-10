@@ -94,6 +94,10 @@ class StoreError(Exception):
         self.detail = failure.detail
 
 
+class UnstorableTextError(ValueError):
+    """Model output holds characters PostgreSQL cannot store: a rejected generation."""
+
+
 class DraftConflictError(Exception):
     """The project already has a live or sent bid draft."""
 
@@ -214,9 +218,11 @@ def _check_audit_details(details: dict[str, object]) -> None:
 
 # libpq collects every message of the current query in one buffer, so a server
 # error (whose DETAIL quotes the row) could share it with a later connection drop.
-_SERVER_MESSAGE = re.compile(
-    r"(?:^|: |\n)\s*(?:ERROR|FATAL|PANIC|DETAIL|HINT|CONTEXT|STATEMENT|LOCATION|WARNING|NOTICE):"
-)
+# Server messages start with an upper case severity or field label and a colon
+# ("ERROR:", "DETAIL:"; translated ones too, such as "ERREUR:" or "DÉTAIL :").
+# libpq's own wording never starts a segment that way.
+# Lookbehinds, so that consecutive segments ("lost: HINT:") are all examined.
+_LABEL_CANDIDATE = re.compile(r"(?:^|(?<=: )|(?<=\n))\s*([^\W\d_]{3,})\s?:")
 DETAIL_LIMIT = 200
 
 
@@ -226,7 +232,7 @@ def connection_detail(message: str) -> str | None:
     Only libpq's own wording is kept; any line that looks like a server message is
     reason to keep nothing, whichever psycopg version produced the error.
     """
-    if _SERVER_MESSAGE.search(message):
+    if any(label.isupper() for label in _LABEL_CANDIDATE.findall(message)):
         return None
     return message[:DETAIL_LIMIT]
 
@@ -255,7 +261,7 @@ def _require_storable(value: str | None, name: str) -> None:
     after the fact; the caller decides what to do with an unusable generation.
     """
     if value is not None and _storable(value) != value:
-        raise ValueError(f"{name} contains NUL or unpaired surrogate characters")
+        raise UnstorableTextError(f"{name} contains NUL or unpaired surrogate characters")
 
 
 _SKIPPED = frozenset({Disposition.SKIPPED_FILTER, Disposition.SKIPPED_LOW_FIT})
@@ -468,8 +474,9 @@ class Repository:
         overwritten and the stored price always matches the stored project. Creates
         no approval tokens: those are minted only when a card is sent.
 
-        Raises ``ValueError`` before writing anything when the model output holds
-        NUL or unpaired surrogates (treat it as a rejected generation),
+        Raises, before writing anything, ``UnstorableTextError`` when the model
+        output holds NUL or unpaired surrogates (treat it as a rejected generation)
+        and ``ValueError`` for other invalid input (a caller bug); then
         ``ProjectNotDraftableError`` or ``DraftConflictError`` when the project can
         no longer get a runner draft, and ``StoreError`` for database failures.
         """
