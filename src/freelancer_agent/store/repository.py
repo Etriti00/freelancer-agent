@@ -212,6 +212,25 @@ def _check_audit_details(details: dict[str, object]) -> None:
         _check_audit_value(value)
 
 
+# libpq collects every message of the current query in one buffer, so a server
+# error (whose DETAIL quotes the row) could share it with a later connection drop.
+_SERVER_MESSAGE = re.compile(
+    r"(?:^|: |\n)\s*(?:ERROR|FATAL|PANIC|DETAIL|HINT|CONTEXT|STATEMENT|LOCATION|WARNING|NOTICE):"
+)
+DETAIL_LIMIT = 200
+
+
+def connection_detail(message: str) -> str | None:
+    """libpq's text for a connection level error, or None if it may quote data.
+
+    Only libpq's own wording is kept; any line that looks like a server message is
+    reason to keep nothing, whichever psycopg version produced the error.
+    """
+    if _SERVER_MESSAGE.search(message):
+        return None
+    return message[:DETAIL_LIMIT]
+
+
 def _require_aware(moment: datetime, name: str) -> None:
     if moment.tzinfo is None:
         raise ValueError(f"{name} must be timezone aware")
@@ -274,7 +293,7 @@ class Repository:
                     diag.constraint_name,
                     diag.table_name,
                     diag.column_name,
-                    str(exc)[:200] if connection_level else None,
+                    connection_detail(str(exc)) if connection_level else None,
                 )
         except UnicodeError as exc:  # parameter adaptation; the message quotes the value
             failure = _Failure(type(exc).__name__)
@@ -448,6 +467,11 @@ class Repository:
         commit, so a decision or a refresh made since the runner chose it is never
         overwritten and the stored price always matches the stored project. Creates
         no approval tokens: those are minted only when a card is sent.
+
+        Raises ``ValueError`` before writing anything when the model output holds
+        NUL or unpaired surrogates (treat it as a rejected generation),
+        ``ProjectNotDraftableError`` or ``DraftConflictError`` when the project can
+        no longer get a runner draft, and ``StoreError`` for database failures.
         """
         text = normalize_text(new.text)
         policy = new.policy
