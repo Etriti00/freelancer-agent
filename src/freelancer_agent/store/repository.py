@@ -218,11 +218,17 @@ def _check_audit_details(details: dict[str, object]) -> None:
 
 # libpq collects every message of the current query in one buffer, so a server
 # error (whose DETAIL quotes the row) could share it with a later connection drop.
-# Server messages start with an upper case severity or field label and a colon
-# ("ERROR:", "DETAIL:"; translated ones too, such as "ERREUR:" or "DÉTAIL :").
-# libpq's own wording never starts a segment that way.
+# Server messages start with a severity or field label and a colon ("ERROR:",
+# "DETAIL:"), translated in any language ("ERREUR:", "DETAIL :" with accents),
+# including scripts without letter case (Chinese, Japanese, Korean), which may
+# use the full width colon U+FF1A. A label is therefore any run of two or more
+# letters with no lower case letter in it; libpq's own English wording always
+# has a lower case letter before a colon.
 # Lookbehinds, so that consecutive segments ("lost: HINT:") are all examined.
-_LABEL_CANDIDATE = re.compile(r"(?:^|(?<=: )|(?<=\n))\s*([^\W\d_]{3,})\s?:")
+_FULL_WIDTH_COLON = chr(0xFF1A)
+_LABEL_CANDIDATE = re.compile(
+    rf"(?:^|(?<=: )|(?<={_FULL_WIDTH_COLON} )|(?<=\n))\s*([^\W\d_]{{2,}})\s?[:{_FULL_WIDTH_COLON}]"
+)
 DETAIL_LIMIT = 200
 
 
@@ -232,7 +238,8 @@ def connection_detail(message: str) -> str | None:
     Only libpq's own wording is kept; any line that looks like a server message is
     reason to keep nothing, whichever psycopg version produced the error.
     """
-    if any(label.isupper() for label in _LABEL_CANDIDATE.findall(message)):
+    labels: list[str] = _LABEL_CANDIDATE.findall(message)
+    if any(not any(char.islower() for char in label) for label in labels):
         return None
     return message[:DETAIL_LIMIT]
 
