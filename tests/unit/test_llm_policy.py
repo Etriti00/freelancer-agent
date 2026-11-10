@@ -56,6 +56,14 @@ class TestJsonSchema:
     def test_declared_fields_cover_every_depth(self) -> None:
         assert frozenset({"score", "items", "note"}) == KNOWN
 
+    def test_free_form_mapping_fields_are_refused(self) -> None:
+        class Tags(BaseModel):
+            model_config = ConfigDict(extra="forbid")
+            tags: dict[str, int]
+
+        with pytest.raises(ValueError, match="free form mapping"):
+            json_schema_for(Tags)
+
 
 class TestCorrection:
     def test_names_fields_and_error_types_but_never_the_rejected_values(self) -> None:
@@ -145,6 +153,11 @@ class TestWorstCase:
     def test_bounds_tokens_by_characters_plus_overhead(self) -> None:
         assert worst_case_input_tokens("abc", "de") == 1_005
 
+    def test_counts_bytes_so_multibyte_text_is_not_undercounted(self) -> None:
+        # One emoji is one character but four UTF-8 bytes, and may be four tokens.
+        assert worst_case_input_tokens(chr(0x1F600)) == 1_004
+        assert worst_case_input_tokens("é") == 1_002
+
 
 class TestCodesOnly:
     def test_errors_and_records_carry_codes_not_text(self) -> None:
@@ -190,7 +203,10 @@ class TestModelConfig:
     def test_max_tokens_must_be_producible_within_the_timeout(self) -> None:
         with pytest.raises(ValidationError, match="cannot be produced"):
             ModelConfig(provider="anthropic", model="m", max_tokens=16000, timeout_s=60)
-        assert ModelConfig(provider="anthropic", model="m", max_tokens=6000, timeout_s=120)
+        # 10 s to the first token, then 40 tokens per second.
+        with pytest.raises(ValidationError, match="cannot be produced"):
+            ModelConfig(provider="anthropic", model="m", max_tokens=6000, timeout_s=120)
+        assert ModelConfig(provider="anthropic", model="m", max_tokens=6000, timeout_s=160)
 
 
 def llm_config(**roles: dict[str, object]) -> LlmConfig:

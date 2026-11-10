@@ -29,13 +29,14 @@ from freelancer_agent.config import (
 from freelancer_agent.llm.anthropic_adapter import API_BASE_URL, AnthropicAdapter
 from freelancer_agent.llm.policy import (
     MAX_ATTEMPTS,
-    MAX_PROMPT_CHARS,
+    MAX_PROMPT_BYTES,
     MAX_TIMEOUTS,
     correction_message,
     cost_usd_micros,
     declared_fields,
     json_schema_for,
     retry_wait_seconds,
+    utf8_size,
     worst_case_input_tokens,
 )
 from freelancer_agent.llm.types import (
@@ -148,8 +149,8 @@ class LLMService:
         """
         if role not in self._roles:
             raise ValueError(f"no model is configured for role {role.value}")
-        if len(system) + len(user) > MAX_PROMPT_CHARS:
-            raise ValueError(f"the prompt is longer than {MAX_PROMPT_CHARS} characters")
+        if utf8_size(system, user) > MAX_PROMPT_BYTES:
+            raise ValueError(f"the prompt is longer than {MAX_PROMPT_BYTES} UTF-8 bytes")
         chain = [role]
         if role is not Role.FALLBACK and Role.FALLBACK in self._roles:
             chain.append(Role.FALLBACK)
@@ -165,6 +166,9 @@ class LLMService:
 
     def _run[T: BaseModel](self, role: Role, call: _Call[T]) -> LLMResult[T] | LLMError:
         model = self._roles[role]
+        # Transformed once per role: providers accept different schema subsets.
+        wire_schema = model.adapter.wire_schema(call.json_schema)
+        wire_text = json.dumps(wire_schema)
         request = call.user
         corrected = False
         transient_failures = 0
@@ -175,14 +179,14 @@ class LLMService:
             started = self._timing.monotonic()
             try:
                 completion = model.adapter.complete(
-                    system=call.system, user=request, json_schema=call.json_schema
+                    system=call.system, user=request, json_schema=wire_schema
                 )
             except LLMError as exc:
                 estimate = None
                 if exc.usage is None and exc.maybe_billed:
                     billed_losses += 1
                     estimate = Usage(
-                        worst_case_input_tokens(call.system, request, json.dumps(call.json_schema)),
+                        worst_case_input_tokens(call.system, request, wire_text),
                         model.adapter.max_tokens,
                     )
                 self._record(

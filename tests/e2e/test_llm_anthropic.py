@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+import anthropic
 import psycopg
 import pytest
 from pydantic import BaseModel, ConfigDict, Field
@@ -19,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from freelancer_agent.config import ConfigError, ModelConfig
 from freelancer_agent.llm.anthropic_adapter import AnthropicAdapter
 from freelancer_agent.llm.policy import (
-    MAX_PROMPT_CHARS,
+    MAX_PROMPT_BYTES,
     cost_usd_micros,
     json_schema_for,
     worst_case_input_tokens,
@@ -192,9 +193,10 @@ class TestRetries:
         # A timed out request may have been billed: no tokens are known, so the
         # row is priced at the input bound plus a full max_tokens reply.
         sent = anthropic_stub.requests[0].body
-        bound = worst_case_input_tokens(
-            "Rate the project.", "Project text", json.dumps(json_schema_for(Triage))
-        )
+        # The bound measures the schema as sent, after the SDK's transform.
+        sent_schema = json.dumps(anthropic.transform_schema(json_schema_for(Triage)))
+        assert sent["output_config"]["format"]["schema"] == json.loads(sent_schema)
+        bound = worst_case_input_tokens("Rate the project.", "Project text", sent_schema)
         expected = cost_usd_micros(bound, sent["max_tokens"], Decimal("0.10"), Decimal("0.50"))
         assert timed_out[2:] == ("transient", "timeout", None, None, expected)
         assert expected > 1000
@@ -245,6 +247,18 @@ class TestRetries:
         )
         assert next(row[2:4] for row in logged(db)) == ("permanent", "http_503")
         assert sleeps.calls == []
+
+    def test_an_unclear_retry_hint_leaves_the_status_code_in_charge(
+        self, anthropic_stub: StubAnthropic, repo: Repository, db: Conn, sleeps: Sleeps
+    ) -> None:
+        busy = api_error(503, "api_error")
+        anthropic_stub.reply(
+            TRIAGE_MODEL,
+            Reply(status=503, body=busy.body, headers={"x-should-retry": "maybe"}),
+            Reply(body=message(VALID, model=TRIAGE_MODEL)),
+        )
+        assert call(service(anthropic_stub, repo, sleeps)).fit_score == 82
+        assert [row[2:4] for row in logged(db)] == [("transient", "http_503"), ("ok", None)]
 
     def test_three_transient_failures_move_to_the_fallback(
         self, anthropic_stub: StubAnthropic, repo: Repository, db: Conn, sleeps: Sleeps
@@ -363,8 +377,12 @@ class TestNoRetry:
             Reply(raw=b"<html>gateway</html>", headers={"Content-Type": "text/html"}),
             Reply(body={}),
             Reply(body={**message(VALID, model=TRIAGE_MODEL), "usage": {"input_tokens": -5}}),
+            # Labelled JSON but not JSON: the SDK raises a plain JSONDecodeError.
+            Reply(raw=b""),
+            Reply(raw=b'{"id": "msg_'),
+            Reply(raw=b"{not json"),
         ],
-        ids=["html", "empty_json", "bad_usage"],
+        ids=["html", "empty_json", "bad_usage", "empty_body", "cut_off_json", "garbage_json"],
     )
     def test_an_unreadable_success_is_classified_and_charged(
         self,
@@ -443,19 +461,44 @@ class TestIsolation:
             AnthropicAdapter(settings, api_key=key, base_url=anthropic_stub.base_url)
         assert "X-Evil" not in str(caught.value)
 
+    @pytest.mark.parametrize(
+        "user",
+        [
+            "x" * MAX_PROMPT_BYTES,
+            # Few characters but many bytes: a token covers at least one byte,
+            # so the limit counts bytes, not characters.
+            chr(0x1F600) * (MAX_PROMPT_BYTES // 4 + 1),
+        ],
+        ids=["ascii", "four_byte_chars"],
+    )
     def test_a_prompt_over_the_size_limit_is_refused_before_any_call(
-        self, anthropic_stub: StubAnthropic, repo: Repository, sleeps: Sleeps
+        self, anthropic_stub: StubAnthropic, repo: Repository, sleeps: Sleeps, user: str
     ) -> None:
         llm = service(anthropic_stub, repo, sleeps)
         with pytest.raises(ValueError, match="longer than"):
-            llm.complete(
-                Role.TRIAGE,
-                system="s",
-                user="x" * MAX_PROMPT_CHARS,
-                schema=Triage,
-                context=CONTEXT,
-            )
+            llm.complete(Role.TRIAGE, system="s", user=user, schema=Triage, context=CONTEXT)
         assert anthropic_stub.requests == []
+
+    def test_a_connection_that_never_opened_is_retried_but_not_charged(
+        self, repo: Repository, db: Conn, sleeps: Sleeps
+    ) -> None:
+        # Nothing listens on port 9: the connection is refused before any byte
+        # is sent, so nothing can have been billed.
+        adapter = AnthropicAdapter(
+            ModelConfig(provider="anthropic", model=TRIAGE_MODEL),
+            api_key="test-key",
+            base_url="http://127.0.0.1:9",
+        )
+        llm = LLMService(
+            {Role.TRIAGE: RoleModel(adapter, Decimal("0.10"), Decimal("0.50"))},
+            repo,
+            daily_budget_usd_micros=10_000_000,
+            timing=Timing(sleep=sleeps, jitter=lambda: 0.5),
+        )
+        with pytest.raises(LLMUnavailableError, match="unavailable:connect"):
+            call(llm)
+        assert [row[2:] for row in logged(db)] == [("transient", "connect", None, None, 0)] * 3
+        assert len(sleeps.calls) == 2
 
 
 def earlier_spend(cost: int) -> LlmCallRecord:

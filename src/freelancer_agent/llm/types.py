@@ -115,8 +115,15 @@ class ProviderAdapter(Protocol):
         """The output cap of one request: the worst case a lost reply can cost."""
         ...
 
+    def wire_schema(self, json_schema: dict[str, Any]) -> dict[str, Any]:
+        """The schema in the form this provider's structured output accepts."""
+        ...
+
     def complete(self, *, system: str, user: str, json_schema: dict[str, Any]) -> Completion:
-        """Raise an ``LLMError`` subclass on failure, never a provider exception."""
+        """Send ``json_schema`` (already from ``wire_schema``) as the output format.
+
+        Raise an ``LLMError`` subclass on failure, never a provider exception.
+        """
         ...
 
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import socket
 from dataclasses import dataclass
 from typing import Any
 
@@ -87,7 +88,10 @@ class AnthropicAdapter:
             # An explicit transport: without one the SDK mounts proxy transports
             # from the environment's proxy variables, whatever trust_env says.
             http_client=anthropic.DefaultHttpxClient(
-                transport=httpx2.HTTPTransport(trust_env=False), trust_env=False
+                transport=httpx2.HTTPTransport(
+                    trust_env=False, socket_options=_keepalive_options()
+                ),
+                trust_env=False,
             ),
         )
 
@@ -103,9 +107,14 @@ class AnthropicAdapter:
     def max_tokens(self) -> int:
         return self._config.max_tokens
 
+    def wire_schema(self, json_schema: dict[str, Any]) -> dict[str, Any]:
+        """The schema as the API accepts it: unsupported constraints move into
+        descriptions (the service still validates with the full model)."""
+        return anthropic.transform_schema(json_schema)
+
     def complete(self, *, system: str, user: str, json_schema: dict[str, Any]) -> Completion:
         output_config: OutputConfigParam = {
-            "format": {"type": "json_schema", "schema": anthropic.transform_schema(json_schema)}
+            "format": {"type": "json_schema", "schema": json_schema}
         }
         if self._config.effort is not None:
             output_config["effort"] = self._config.effort
@@ -128,24 +137,39 @@ class AnthropicAdapter:
                 messages=[{"role": "user", "content": user}],
                 output_config=output_config,
             )
-        except anthropic.APITimeoutError:
-            return TransientLLMError("timeout", maybe_billed=True)
-        except anthropic.APIConnectionError:
-            return TransientLLMError("connection", maybe_billed=True)
+        except anthropic.APIConnectionError as exc:
+            # Includes timeouts. A connection that never opened sent nothing,
+            # so it is not charged; anything later may have been billed.
+            if isinstance(exc.__cause__, httpx2.ConnectError | httpx2.ConnectTimeout):
+                return TransientLLMError("connect")
+            code = "timeout" if isinstance(exc, anthropic.APITimeoutError) else "connection"
+            return TransientLLMError(code, maybe_billed=True)
         except anthropic.APIStatusError as exc:
             return _status_failure(exc)
-        except anthropic.APIError:
-            # Includes a 200 whose body is not a valid message.
+        except (anthropic.APIError, ValueError):
+            # A 200 whose body is not a valid message; the SDK raises a plain
+            # JSONDecodeError (a ValueError) for a body that is not JSON at all.
             return PermanentLLMError("bad_response", maybe_billed=True)
+
+
+def _keepalive_options() -> list[tuple[int, int, int | bool]]:
+    """The TCP keepalive options the SDK sets on its default transport."""
+    options: list[tuple[int, int, int | bool]] = [(socket.SOL_SOCKET, socket.SO_KEEPALIVE, True)]
+    for name, value in (("TCP_KEEPINTVL", 60), ("TCP_KEEPCNT", 5), ("TCP_KEEPIDLE", 60)):
+        option = getattr(socket, name, None)
+        if option is not None:
+            options.append((socket.IPPROTO_TCP, option, value))
+    return options
 
 
 def _status_failure(exc: anthropic.APIStatusError) -> LLMError:
     status = exc.status_code
     headers = exc.response.headers
-    should_retry = headers.get("x-should-retry")
+    should_retry = (headers.get("x-should-retry") or "").strip().lower()
     retryable = status in _RETRYABLE_STATUS or status >= 500
-    if should_retry is not None:
-        retryable = should_retry.strip().lower() == "true"
+    # Like the SDK: only an exact true or false overrides the status code.
+    if should_retry in ("true", "false"):
+        retryable = should_retry == "true"
     if not retryable:
         return PermanentLLMError(f"http_{status}")
     return TransientLLMError(f"http_{status}", retry_after_s=_retry_after(headers))

@@ -405,16 +405,18 @@ mcp:                               # laptop config only
   freelancer_read_credential: none # none | scoped | accepted_risk (ADR 0004)
 llm:                               # Anthropic roles take effort; temperature is rejected by
                                    # the API (version 2026-10-21) and refused at startup
-  triage:    { provider: anthropic, model: claude-haiku-5-5,  effort: low,    timeout_s: 30,
-               input_usd_per_mtok: 0.10, output_usd_per_mtok: 0.50 }
-  analyst:   { provider: anthropic, model: claude-sonnet-5-5, effort: medium, timeout_s: 90,
-               input_usd_per_mtok: 2.00, output_usd_per_mtok: 10.00 }
-  generator: { provider: anthropic, model: claude-sonnet-5-5, effort: medium, timeout_s: 90,
-               input_usd_per_mtok: 2.00, output_usd_per_mtok: 10.00 }
-  critic:    { provider: gemini,    model: gemini-3.8-flash,  temperature: 0.0, timeout_s: 30 }
+  triage:    { provider: anthropic, model: claude-haiku-5-5,  effort: low,    max_tokens: 2000,
+               timeout_s: 60, input_usd_per_mtok: 0.10, output_usd_per_mtok: 0.50 }
+  analyst:   { provider: anthropic, model: claude-sonnet-5-5, effort: medium, max_tokens: 6000,
+               timeout_s: 180, input_usd_per_mtok: 2.00, output_usd_per_mtok: 10.00 }
+  generator: { provider: anthropic, model: claude-sonnet-5-5, effort: medium, max_tokens: 6000,
+               timeout_s: 180, input_usd_per_mtok: 2.00, output_usd_per_mtok: 10.00 }
+  critic:    { provider: gemini,    model: gemini-3.8-flash,  temperature: 0.0, timeout_s: 60 }
   fallback:  { provider: openai,    model: gpt-6.1-sol,       temperature: 0.4, timeout_s: 60 }
   # Every role that is called needs both prices (USD per million tokens): they price
-  # each llm_calls row and drive daily_llm_budget_usd. max_tokens defaults to 16000.
+  # each llm_calls row and drive daily_llm_budget_usd. max_tokens defaults to 2000
+  # (thinking included) and must fit the timeout: max_tokens <= (timeout_s - 10) * 40,
+  # assuming 10 s to the first token and at least 40 output tokens per second.
 ```
 
 The floor values shown are examples pending the owner's decision. The `caps.bid_allowance` value is a configured upper bound; the live membership read before drafting and before submitting is authoritative and the lower of the two wins. Model IDs follow the defaults recorded in the social engagement tool spec (checked there on 2026-10-14) and must be reconfirmed against each provider's model list during PR 5 and PR 6. Secrets come from environment variables; locally `config.py` falls back to Windows Credential Manager through `keyring` (service name `freelancer-agent`). `.env.example` is committed with placeholders. `RELAY_ACTOR` (the GitHub login of the identity that owns the Worker's dispatch token) is a GitHub environment variable of the `approver` environment, not a secret, and is validated at startup of the `decide` job.
@@ -435,7 +437,7 @@ class LLMService:  # the only entry point callers use
 build_role_models(llm_config, roles)  # builds only the roles a caller needs
 ```
 
-Roles are `triage`, `analyst`, `generator`, `critic`, `fallback`. The service checks the daily spend before every attempt, makes up to 3 attempts with exponential backoff and equal jitter on 429, 5xx and timeouts (honouring `retry-after` up to 60 seconds and `x-should-retry`; a timeout is retried at most once because it may already be billed), gives one schema correction that names only declared fields and error types, falls back to the `fallback` role on any other failure, and writes an `llm_calls` row per attempt. Refused, truncated and lost replies are priced (lost ones at a worst case estimate) so nothing escapes the cap. System plus user text is at most 60,000 characters. No role receives tools. The cap is checked, not reserved, so a day can end at most one attempt over it; the runner's workflow therefore uses a concurrency group with `cancel-in-progress: false` so two runs never spend in parallel.
+Roles are `triage`, `analyst`, `generator`, `critic`, `fallback`. The service checks the daily spend before every attempt, makes up to 3 attempts with exponential backoff and equal jitter on 429, 5xx and timeouts (honouring `retry-after` up to 60 seconds and `x-should-retry`; a timeout is retried at most once because it may already be billed), gives one schema correction that names only declared fields and error types, falls back to the `fallback` role on any other failure, and writes an `llm_calls` row per attempt. Refused, truncated and lost replies are priced (lost ones at a worst case estimate) so nothing escapes the cap. System plus user text is at most 60,000 UTF-8 bytes; since a token covers at least one byte, that bounds the input tokens of an attempt (and the worst case estimate counts bytes for the same reason). No role receives tools. The cap is checked, not reserved, so a day can end at most one attempt over it; the runner's workflow therefore uses a concurrency group with `cancel-in-progress: false` so two runs never spend in parallel.
 
 ### 6.4 Worker interface
 
@@ -632,7 +634,7 @@ Follows the owner's testing rules: E2E first, mocks only at the network boundary
 
 ### 11.1 Cost estimate (assumptions, prices are config and must be updated from provider pages)
 
-List prices checked on the Anthropic pricing page on 2026-11-10 (the values in `config.yaml`): Claude Haiku 5.5 0.10 USD in and 0.50 USD out per million tokens (prompts up to 100,000 tokens; above that five times as much, which the service's prompt size limit keeps out of reach); Claude Sonnet 5.5 2 USD in and 10 USD out. Gemini flash class 0.3 in and 2.5 out is still a planning assumption until its adapter lands. Output tokens include adaptive thinking, so the output estimates below allow for it.
+List prices checked on the Anthropic pricing page on 2026-11-10 (the values in `config.yaml`): Claude Haiku 5.5 0.10 USD in and 0.50 USD out per million tokens (prompts up to 100,000 tokens; above that five times as much, which the service's prompt size limit of 60,000 UTF-8 bytes keeps out of reach, as a token covers at least one byte); Claude Sonnet 5.5 2 USD in and 10 USD out. Gemini flash class 0.3 in and 2.5 out is still a planning assumption until its adapter lands. Output tokens include adaptive thinking, so the output estimates below allow for it.
 
 | Step | Per unit tokens | Units per active run | Cost per run |
 |---|---|---|---|

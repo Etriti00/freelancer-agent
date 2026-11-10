@@ -16,16 +16,21 @@ MAX_ATTEMPTS = 3
 MAX_TIMEOUTS = 2
 BACKOFF_BASE_S = 1.0
 BACKOFF_CAP_S = 20.0
-# A provider's retry-after is honoured up to this wait; longer means move on.
+# A provider's retry-after is honoured, but no single wait exceeds this.
 RETRY_AFTER_CAP_S = 60.0
 # A correction quotes at most this many schema errors, by location and type only.
 MAX_REPORTED_ERRORS = 10
 MAX_LOCATION_CHARS = 80
 UNEXPECTED_FIELD = "(unexpected field)"
-# System plus user text per attempt. It bounds the cost of one attempt, keeps the
-# worst case estimate for a lost reply honest, and stays far below the 100,000
-# token prompt size above which Haiku 5.5 is priced five times higher.
-MAX_PROMPT_CHARS = 60_000
+# System plus user text per attempt, in UTF-8 bytes. A token covers at least one
+# byte, so this bounds the input tokens of one attempt (with the schema and a
+# correction, still far below the 100,000 token prompt size above which Haiku 5.5
+# is priced five times higher) and keeps the lost reply estimate a true bound.
+MAX_PROMPT_BYTES = 60_000
+
+
+def utf8_size(*texts: str) -> int:
+    return sum(len(text.encode("utf-8", "surrogatepass")) for text in texts)
 
 
 def json_schema_for(schema: type[BaseModel]) -> dict[str, Any]:
@@ -33,7 +38,8 @@ def json_schema_for(schema: type[BaseModel]) -> dict[str, Any]:
 
     Output models also forbid extra fields themselves, and the same Pydantic
     model validates every response, so constraints a provider cannot express in
-    its structured output are still enforced.
+    its structured output are still enforced. A free form mapping field
+    (``dict[str, X]``) is refused: structured output would force it empty.
     """
     document = schema.model_json_schema()
     _close_objects(document)
@@ -44,6 +50,8 @@ def _close_objects(node: object) -> None:
     if isinstance(node, dict):
         mapping = cast(dict[str, Any], node)
         if mapping.get("type") == "object":
+            if isinstance(mapping.get("additionalProperties"), dict):
+                raise ValueError("output models cannot have free form mapping fields")
             mapping["additionalProperties"] = False
         for value in mapping.values():
             _close_objects(value)
@@ -117,10 +125,10 @@ def cost_usd_micros(
 def worst_case_input_tokens(*texts: str) -> int:
     """An upper bound on the input tokens of a request carrying ``texts``.
 
-    Every token covers at least one character, so the character count bounds
-    the token count; the request's fixed overhead is covered by a margin.
+    Every token covers at least one byte, so the UTF-8 size bounds the token
+    count; the request's fixed overhead is covered by a margin.
     """
-    return sum(len(text) for text in texts) + 1_000
+    return utf8_size(*texts) + 1_000
 
 
 def backoff_seconds(attempt: int, jitter: float) -> float:
