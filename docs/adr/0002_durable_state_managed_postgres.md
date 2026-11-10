@@ -22,6 +22,8 @@ Further guards: once a draft has left `awaiting_approval`, triggers forbid inser
 
 The connection URLs are secrets in GitHub environments and, for `fa_mcp` only, Windows Credential Manager. ADR 0004 explains why even that is treated as readable by anything running as the owner.
 
+**Deployment (2026-11-09).** Neon project in AWS us-east-1 on PostgreSQL 18 (owner decision: kept over Frankfurt; Neon offers a data processing agreement). Migrations run as the database owner, a non superuser with CREATEROLE, from the `database_owner_url` secret; the four roles are NOLOGIN groups with column level grants, and login users are created in SQL as the owner (`CREATE ROLE x LOGIN IN ROLE fa_y`), each in exactly one fa_ group (the audit trigger refuses an ambiguous writer), never through the Neon console or API, whose roles join `neon_superuser`.
+
 ## Alternatives considered
 
 * **Git committed state file.** Races between overlapping jobs, no transactions, permanent history of client data and proposals. Rejected.

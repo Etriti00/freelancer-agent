@@ -321,9 +321,18 @@ class TestGrants:
             " FROM pg_proc AS p WHERE p.pronamespace = 'public'::regnamespace"
         ).fetchall()
         functions = {name: (config, executors) for name, config, executors in rows}
+        pinned = ["search_path=pg_catalog, pg_temp"]
+        # Trigger functions need no EXECUTE grant to fire; helpers called inside
+        # triggers and CHECKs are granted to the app roles only.
         assert functions == {
-            "set_updated_at": (["search_path=pg_catalog, pg_temp"], []),
-            "utf16_length": (["search_path=pg_catalog, pg_temp"], sorted(ROLES)),
+            "set_updated_at": (pinned, []),
+            "utf16_length": (pinned, sorted(ROLES)),
+            "caller_is": (pinned, sorted(ROLES)),
+            "drafts_guard": (pinned, []),
+            "draft_revisions_guard": (pinned, []),
+            "approvals_guard": (pinned, []),
+            "approval_tokens_guard": (pinned, []),
+            "audit_log_actor": (pinned, []),
         }
 
 
@@ -428,6 +437,7 @@ class TestRoleBehaviour:
         draft = insert_draft(db, insert_project(db))
         insert_revision(db, draft)
         insert_approval(db, draft)
+        db.execute("UPDATE drafts SET status = 'rejected' WHERE id = %s", (draft,))
         as_role(db, "fa_maintenance")
         db.execute("DELETE FROM approvals WHERE draft_id = %s", (draft,))
         db.execute("DELETE FROM draft_revisions WHERE draft_id = %s", (draft,))
