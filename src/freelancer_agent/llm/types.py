@@ -12,9 +12,13 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol, get_args
 
 _CODE = re.compile(r"^[a-z0-9_.:-]{1,64}$")
+
+# What one attempt came to, as stored in llm_calls.outcome.
+Outcome = Literal["ok", "schema_invalid", "transient", "refusal", "truncated", "permanent"]
+OUTCOMES: frozenset[str] = frozenset(get_args(Outcome))
 
 
 class Role(StrEnum):
@@ -29,19 +33,34 @@ class LLMError(Exception):
     """A call failed; ``code`` is a short machine readable reason.
 
     ``usage`` is set when the provider answered (a refusal or a truncated reply
-    still costs tokens, which count against the daily cap).
+    still costs tokens, which count against the daily cap). ``maybe_billed``
+    marks a failure after the request may have reached the provider with no
+    usage returned (a timeout, a dropped connection, an unreadable response):
+    the service charges a worst case estimate so the cap cannot be bypassed.
     """
 
-    def __init__(self, code: str, usage: Usage | None = None) -> None:
+    def __init__(
+        self, code: str, usage: Usage | None = None, *, maybe_billed: bool = False
+    ) -> None:
         if not _CODE.fullmatch(code):
             raise ValueError("an LLM error code must be a short code")
         super().__init__(code)
         self.code = code
         self.usage = usage
+        self.maybe_billed = maybe_billed
 
 
 class TransientLLMError(LLMError):
-    """Rate limit, overload, server error, timeout or connection failure: retry."""
+    """Rate limit, overload, server error, timeout or connection failure: retry.
+
+    ``retry_after_s`` is the provider's requested wait, if it sent one.
+    """
+
+    def __init__(
+        self, code: str, *, retry_after_s: float | None = None, maybe_billed: bool = False
+    ) -> None:
+        super().__init__(code, maybe_billed=maybe_billed)
+        self.retry_after_s = retry_after_s
 
 
 class PermanentLLMError(LLMError):
@@ -80,7 +99,6 @@ class Completion:
 
     text: str
     usage: Usage
-    model: str
 
 
 class ProviderAdapter(Protocol):
@@ -91,6 +109,11 @@ class ProviderAdapter(Protocol):
 
     @property
     def model(self) -> str: ...
+
+    @property
+    def max_tokens(self) -> int:
+        """The output cap of one request: the worst case a lost reply can cost."""
+        ...
 
     def complete(self, *, system: str, user: str, json_schema: dict[str, Any]) -> Completion:
         """Raise an ``LLMError`` subclass on failure, never a provider exception."""
@@ -122,13 +145,14 @@ class LlmCallRecord:
     output_tokens: int | None
     latency_ms: int
     cost_usd_micros: int
-    outcome: str
+    outcome: Outcome
     error: str | None
 
     def __post_init__(self) -> None:
-        for name, value in (("outcome", self.outcome), ("error", self.error)):
-            if value is not None and not _CODE.fullmatch(value):
-                raise ValueError(f"{name} must be a short code, not free text")
+        if self.outcome not in OUTCOMES:
+            raise ValueError(f"unknown outcome {self.outcome!r}")
+        if self.error is not None and not _CODE.fullmatch(self.error):
+            raise ValueError("error must be a short code, not free text")
 
 
 class CallRecorder(Protocol):

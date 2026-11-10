@@ -8,6 +8,7 @@ written as an ``llm_calls`` row with metadata only.
 
 from __future__ import annotations
 
+import json
 import random
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -25,13 +26,17 @@ from freelancer_agent.config import (
     SecretSource,
     require_secret,
 )
-from freelancer_agent.llm.anthropic_adapter import AnthropicAdapter
+from freelancer_agent.llm.anthropic_adapter import API_BASE_URL, AnthropicAdapter
 from freelancer_agent.llm.policy import (
     MAX_ATTEMPTS,
-    backoff_seconds,
+    MAX_PROMPT_CHARS,
+    MAX_TIMEOUTS,
     correction_message,
     cost_usd_micros,
+    declared_fields,
     json_schema_for,
+    retry_wait_seconds,
+    worst_case_input_tokens,
 )
 from freelancer_agent.llm.types import (
     BudgetExceededError,
@@ -40,6 +45,7 @@ from freelancer_agent.llm.types import (
     LLMError,
     LLMResult,
     LLMUnavailableError,
+    Outcome,
     PermanentLLMError,
     ProviderAdapter,
     RefusalError,
@@ -50,12 +56,19 @@ from freelancer_agent.llm.types import (
     Usage,
 )
 
-_OUTCOMES: tuple[tuple[type[LLMError], str], ...] = (
+_OUTCOMES: tuple[tuple[type[LLMError], Outcome], ...] = (
     (TransientLLMError, "transient"),
     (RefusalError, "refusal"),
     (TruncatedError, "truncated"),
     (PermanentLLMError, "permanent"),
 )
+
+
+def _outcome(error: LLMError) -> Outcome:
+    for kind, name in _OUTCOMES:
+        if isinstance(error, kind):
+            return name
+    raise TypeError(f"an adapter raised an unclassified {type(error).__name__}")
 
 
 def _utc_now() -> datetime:
@@ -90,8 +103,11 @@ class Timing:
 @dataclass(frozen=True, slots=True)
 class _Outcome:
     usage: Usage | None
-    outcome: str
+    outcome: Outcome
     error: str | None
+    # Worst case usage charged when a reply may have been billed but was lost;
+    # it prices the row but is not logged as token counts.
+    estimate: Usage | None = None
 
 
 @dataclass(slots=True)
@@ -100,6 +116,7 @@ class _Call[T: BaseModel]:
     user: str
     schema: type[T]
     json_schema: dict[str, Any]
+    known_fields: frozenset[str]
     context: CallContext
     attempts: int = 0
     cost_usd_micros: int = 0
@@ -131,10 +148,13 @@ class LLMService:
         """
         if role not in self._roles:
             raise ValueError(f"no model is configured for role {role.value}")
+        if len(system) + len(user) > MAX_PROMPT_CHARS:
+            raise ValueError(f"the prompt is longer than {MAX_PROMPT_CHARS} characters")
         chain = [role]
         if role is not Role.FALLBACK and Role.FALLBACK in self._roles:
             chain.append(Role.FALLBACK)
-        call = _Call(system, user, schema, json_schema_for(schema), context)
+        json_schema = json_schema_for(schema)
+        call = _Call(system, user, schema, json_schema, declared_fields(json_schema), context)
         last_code = "no_attempt"
         for target in chain:
             outcome = self._run(target, call)
@@ -148,6 +168,7 @@ class LLMService:
         request = call.user
         corrected = False
         transient_failures = 0
+        billed_losses = 0
         while True:
             self._check_budget()
             call.attempts += 1
@@ -157,11 +178,31 @@ class LLMService:
                     system=call.system, user=request, json_schema=call.json_schema
                 )
             except LLMError as exc:
-                outcome = next(name for kind, name in _OUTCOMES if isinstance(exc, kind))
-                self._record(role, model, call, started, _Outcome(exc.usage, outcome, exc.code))
-                if isinstance(exc, TransientLLMError) and transient_failures + 1 < MAX_ATTEMPTS:
+                estimate = None
+                if exc.usage is None and exc.maybe_billed:
+                    billed_losses += 1
+                    estimate = Usage(
+                        worst_case_input_tokens(call.system, request, json.dumps(call.json_schema)),
+                        model.adapter.max_tokens,
+                    )
+                self._record(
+                    role,
+                    model,
+                    call,
+                    started,
+                    _Outcome(exc.usage, _outcome(exc), exc.code, estimate),
+                )
+                if (
+                    isinstance(exc, TransientLLMError)
+                    and transient_failures + 1 < MAX_ATTEMPTS
+                    and billed_losses < MAX_TIMEOUTS
+                ):
                     transient_failures += 1
-                    self._timing.sleep(backoff_seconds(transient_failures, self._timing.jitter()))
+                    self._timing.sleep(
+                        retry_wait_seconds(
+                            transient_failures, self._timing.jitter(), exc.retry_after_s
+                        )
+                    )
                     continue
                 return exc
             try:
@@ -174,14 +215,14 @@ class LLMService:
                 if corrected:
                     return SchemaError("schema_invalid")
                 corrected = True
-                request = correction_message(call.user, exc)
+                request = correction_message(call.user, exc, call.known_fields)
                 continue
             self._record(role, model, call, started, _Outcome(completion.usage, "ok", None))
             return LLMResult(
                 value=value,
                 role=role,
                 provider=model.adapter.provider,
-                model=completion.model,
+                model=model.adapter.model,
                 attempts=call.attempts,
                 cost_usd_micros=call.cost_usd_micros,
             )
@@ -195,11 +236,12 @@ class LLMService:
         self, role: Role, model: RoleModel, call: _Call[Any], started: float, result: _Outcome
     ) -> None:
         usage = result.usage
+        priced = usage or result.estimate
         cost = 0
-        if usage is not None:
+        if priced is not None:
             cost = cost_usd_micros(
-                usage.input_tokens,
-                usage.output_tokens,
+                priced.input_tokens,
+                priced.output_tokens,
                 model.input_usd_per_mtok,
                 model.output_usd_per_mtok,
             )
@@ -228,7 +270,7 @@ def build_role_models(
     roles: Iterable[Role],
     *,
     secrets: Sequence[SecretSource] = DEFAULT_SECRET_SOURCES,
-    anthropic_base_url: str | None = None,
+    anthropic_base_url: str = API_BASE_URL,
 ) -> dict[Role, RoleModel]:
     """Models for the requested roles only, so an unused role's provider is not needed."""
     built: dict[Role, RoleModel] = {}

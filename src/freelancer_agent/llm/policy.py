@@ -1,4 +1,4 @@
-"""Pure rules for calling models: schemas, corrections, cost and backoff.
+"""Pure rules for calling models: schemas, corrections, cost, sizes and backoff.
 
 No I/O here, so every rule is unit tested directly; ``service`` applies them.
 """
@@ -12,17 +12,28 @@ from typing import Any, cast
 from pydantic import BaseModel, ValidationError
 
 MAX_ATTEMPTS = 3
+# A timeout may already have been billed, so it is retried at most once.
+MAX_TIMEOUTS = 2
 BACKOFF_BASE_S = 1.0
 BACKOFF_CAP_S = 20.0
+# A provider's retry-after is honoured up to this wait; longer means move on.
+RETRY_AFTER_CAP_S = 60.0
 # A correction quotes at most this many schema errors, by location and type only.
 MAX_REPORTED_ERRORS = 10
+MAX_LOCATION_CHARS = 80
+UNEXPECTED_FIELD = "(unexpected field)"
+# System plus user text per attempt. It bounds the cost of one attempt, keeps the
+# worst case estimate for a lost reply honest, and stays far below the 100,000
+# token prompt size above which Haiku 5.5 is priced five times higher.
+MAX_PROMPT_CHARS = 60_000
 
 
 def json_schema_for(schema: type[BaseModel]) -> dict[str, Any]:
     """The model's JSON schema with every object closed to extra properties.
 
-    Structured output requires closed objects; output models also forbid extra
-    fields themselves, and the same Pydantic model validates every response.
+    Output models also forbid extra fields themselves, and the same Pydantic
+    model validates every response, so constraints a provider cannot express in
+    its structured output are still enforced.
     """
     document = schema.model_json_schema()
     _close_objects(document)
@@ -41,14 +52,35 @@ def _close_objects(node: object) -> None:
             _close_objects(item)
 
 
-def correction_message(user: str, error: ValidationError) -> str:
-    """The original request plus what was wrong, by field and error type only.
+def declared_fields(schema: dict[str, Any]) -> frozenset[str]:
+    """Every property name the schema declares, at any depth."""
+    names: set[str] = set()
 
-    The rejected values are never quoted back: they are model output that may
-    carry injected instructions, and they could be long.
+    def walk(node: object) -> None:
+        if isinstance(node, dict):
+            mapping = cast(dict[str, Any], node)
+            properties = mapping.get("properties")
+            if isinstance(properties, dict):
+                names.update(cast(dict[str, Any], properties))
+            for value in mapping.values():
+                walk(value)
+        elif isinstance(node, list):
+            for item in cast(list[Any], node):
+                walk(item)
+
+    walk(schema)
+    return frozenset(names)
+
+
+def correction_message(user: str, error: ValidationError, known_fields: frozenset[str]) -> str:
+    """The original request plus what was wrong, by declared field and error type.
+
+    Nothing from the rejected output is quoted back: not its values, and not
+    keys the model invented (an extra key can carry injected instructions), which
+    appear as a fixed placeholder. Error types are Pydantic's own identifiers.
     """
     problems = [
-        f"- {'.'.join(str(part) for part in item['loc']) or '(root)'}: {item['type']}"
+        f"- {_location(item['loc'], known_fields)}: {item['type']}"
         for item in error.errors(include_input=False, include_url=False)[:MAX_REPORTED_ERRORS]
     ]
     return (
@@ -56,6 +88,14 @@ def correction_message(user: str, error: ValidationError) -> str:
         + "\n".join(problems)
         + "\nReply again with only JSON that matches the schema."
     )
+
+
+def _location(loc: tuple[int | str, ...], known_fields: frozenset[str]) -> str:
+    parts = [
+        str(part) if isinstance(part, int) or part in known_fields else UNEXPECTED_FIELD
+        for part in loc
+    ]
+    return (".".join(parts) or "(root)")[:MAX_LOCATION_CHARS]
 
 
 def cost_usd_micros(
@@ -74,6 +114,15 @@ def cost_usd_micros(
     return int(total.to_integral_value(rounding=ROUND_CEILING))
 
 
+def worst_case_input_tokens(*texts: str) -> int:
+    """An upper bound on the input tokens of a request carrying ``texts``.
+
+    Every token covers at least one character, so the character count bounds
+    the token count; the request's fixed overhead is covered by a margin.
+    """
+    return sum(len(text) for text in texts) + 1_000
+
+
 def backoff_seconds(attempt: int, jitter: float) -> float:
     """Delay before retry number ``attempt`` (1 based): exponential, capped, jittered.
 
@@ -87,3 +136,11 @@ def backoff_seconds(attempt: int, jitter: float) -> float:
         raise ValueError("jitter must be in [0, 1)")
     ceiling = min(BACKOFF_CAP_S, BACKOFF_BASE_S * math.pow(2, attempt - 1))
     return ceiling * (0.5 + jitter / 2)
+
+
+def retry_wait_seconds(attempt: int, jitter: float, retry_after_s: float | None) -> float:
+    """The backoff, or the provider's requested wait when that is longer (capped)."""
+    wait = backoff_seconds(attempt, jitter)
+    if retry_after_s is not None and math.isfinite(retry_after_s) and retry_after_s > 0:
+        wait = max(wait, min(retry_after_s, RETRY_AFTER_CAP_S))
+    return wait

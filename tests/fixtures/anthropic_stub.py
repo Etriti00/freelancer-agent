@@ -24,6 +24,8 @@ class Reply:
     body: object = None
     headers: dict[str, str] = field(default_factory=dict[str, str])
     delay_s: float = 0.0
+    # Bytes sent as is instead of ``body`` as JSON (a gateway's HTML page).
+    raw: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -99,9 +101,10 @@ class _Handler(BaseHTTPRequestHandler):
         reply = self.stub.next_reply(self.path, headers, body)
         if reply.delay_s:
             time.sleep(reply.delay_s)
-        payload = json.dumps(reply.body).encode("utf-8")
+        payload = reply.raw if reply.raw is not None else json.dumps(reply.body).encode("utf-8")
         self.send_response(reply.status)
-        self.send_header("Content-Type", "application/json")
+        if "Content-Type" not in reply.headers:
+            self.send_header("Content-Type", "application/json")
         for name, value in reply.headers.items():
             self.send_header(name, value)
         self.send_header("Content-Length", str(len(payload)))

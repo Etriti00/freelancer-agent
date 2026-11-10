@@ -154,6 +154,9 @@ class PricingConfig(_Strict):
 
 
 Provider = Literal["anthropic", "openai", "gemini"]
+# A conservative floor for model output speed, used to keep max_tokens and
+# timeout_s consistent.
+MIN_OUTPUT_TOKENS_PER_S = 50
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
 # Provider list prices in USD per million tokens; they drive llm_calls costs and
 # the daily spend cap, so they are copied from the provider's pricing page.
@@ -169,8 +172,10 @@ class ModelConfig(_Strict):
     # temperature is for the other providers only; effort tunes Anthropic models.
     temperature: StrictNumber | None = Field(default=None, ge=0, le=2)
     effort: Effort | None = None
-    # Thinking counts against max_tokens, so it leaves room for both.
-    max_tokens: StrictCount = Field(default=16000, ge=1024, le=64000)
+    # Thinking counts against max_tokens, so it leaves room for both. A reply that
+    # outruns the timeout is lost yet billed, so max_tokens must be producible
+    # within timeout_s at MIN_OUTPUT_TOKENS_PER_S.
+    max_tokens: StrictCount = Field(default=2000, ge=1024, le=64000)
     timeout_s: StrictNumber = Field(default=60, gt=0, le=300)
     input_usd_per_mtok: UsdPerMillionTokens | None = None
     output_usd_per_mtok: UsdPerMillionTokens | None = None
@@ -182,6 +187,11 @@ class ModelConfig(_Strict):
         if self.provider == "anthropic" and self.temperature is not None:
             raise ValueError(
                 "Anthropic models reject temperature (API version 2026-10-21); use effort"
+            )
+        if self.max_tokens > self.timeout_s * MIN_OUTPUT_TOKENS_PER_S:
+            raise ValueError(
+                f"max_tokens {self.max_tokens} cannot be produced within timeout_s "
+                f"{self.timeout_s} (assumes {MIN_OUTPUT_TOKENS_PER_S} output tokens per second)"
             )
         return self
 
