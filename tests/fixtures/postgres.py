@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote, urlsplit, urlunsplit
 
 import psycopg
@@ -119,13 +119,22 @@ def insert_draft(
     connection: psycopg.Connection[Any],
     project_id: int,
     *,
-    status: str = "awaiting_approval",
+    status: Literal["awaiting_approval", "rejected", "expired", "cancelled"] = (
+        "awaiting_approval"
+    ),
     source: str = "runner",
 ) -> str:
+    """Insert a waiting draft; a different ``status`` is reached by one allowed move.
+
+    New drafts always start awaiting approval (the 0002 guard), so a test that
+    needs a finished draft moves it along an edge the status machine allows.
+    """
     row = connection.execute(
-        "INSERT INTO drafts (kind, project_id, status, source, expires_at)"
-        " VALUES ('bid', %s, %s, %s, now() + interval '12 hours') RETURNING id::text",
-        (project_id, status, source),
+        "INSERT INTO drafts (kind, project_id, source, expires_at)"
+        " VALUES ('bid', %s, %s, now() + interval '12 hours') RETURNING id::text",
+        (project_id, source),
     ).fetchone()
     assert row is not None
+    if status != "awaiting_approval":
+        connection.execute("UPDATE drafts SET status = %s WHERE id = %s", (status, row[0]))
     return row[0]
