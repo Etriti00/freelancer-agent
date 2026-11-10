@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from functools import cache
+from functools import cache, lru_cache
 
 # Untrusted text longer than this is scanned only up to the cap and flagged; the
 # pipeline sends the LLM the same capped text, so nothing hides beyond the scan.
@@ -286,7 +286,22 @@ def _joins_emoji(previous: str, following: str, text: str, index: int) -> bool:
     )
 
 
+_ASCII_VISIBLE = frozenset(chr(c) for c in range(0x20, 0x7F))
+
+
 def _is_invisible(char: str) -> bool:
+    # Printable ASCII is the overwhelming majority of real text and never invisible.
+    if char in _ASCII_VISIBLE:
+        return False
+    return _is_invisible_slow(char)
+
+
+# Bounded: untrusted text can contain any of 1.1 million code points, and an unbounded
+# cache would grow to about 100 MB for the life of the process. 65,536 entries stay a
+# few MB and still avoid thrashing on large non Latin inputs (measured in review).
+@lru_cache(maxsize=65_536)
+def _is_invisible_slow(char: str) -> bool:
+    """Category and range lookup, cached per distinct character."""
     code = ord(char)
     if unicodedata.category(char) in _INVISIBLE_CATEGORIES:
         return True
