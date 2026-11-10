@@ -197,14 +197,48 @@ class TestDiscovery:
         # would quote the whole row, including the client's name.
         with pytest.raises(StoreError) as caught:
             repo.upsert_project(project(), ClientRecord(77, "acme-private", "de", None, None, None))
-        assert caught.value.sqlstate == "23514"
-        assert caught.value.constraint == "clients_country_check"
-        assert "acme" not in str(caught.value)
-        assert caught.value.__cause__ is None
-        assert caught.value.__suppress_context__
+        error = caught.value
+        assert (error.error_class, error.sqlstate, error.constraint, error.table) == (
+            "CheckViolation",
+            "23514",
+            "clients_country_check",
+            "clients",
+        )
+        assert "acme" not in str(error)
+        # Dropped, not only hidden: nothing reachable still quotes the row.
+        assert error.__cause__ is None
+        assert error.__context__ is None
         # The failed statement rolled back only its own savepoint.
         repo.upsert_project(project())
         assert repo.dispositions([40810453]) == {40810453: Disposition.NEW}
+
+    def test_text_postgres_cannot_hold_is_cleaned_before_storing(
+        self, repo: Repository, db: Conn
+    ) -> None:
+        nul = chr(0)
+        lone_surrogate = chr(0xD800)
+        repo.upsert_project(
+            project(title=f"Scraper{nul} job", description=f"Needs {lone_surrogate} care"),
+            ClientRecord(77, f"ac{nul}me", "DE", None, None, None),
+        )
+        assert one(
+            db,
+            "SELECT p.title, p.description, c.username FROM projects p"
+            " JOIN clients c ON c.id = p.client_id WHERE p.id = 40810453",
+        ) == ("Scraper job", "Needs � care", "acme")
+
+    def test_a_budget_no_column_can_hold_is_a_store_error(self, repo: Repository) -> None:
+        with pytest.raises(StoreError) as caught:
+            repo.upsert_project(project(budget={"minimum": 1.0, "maximum": 1e20}))
+        assert caught.value.error_class == "amount_out_of_range"
+        assert repo.dispositions([40810453]) == {}
+
+    def test_a_skip_reason_needs_a_skipped_disposition(self, repo: Repository) -> None:
+        repo.upsert_project(project())
+        with pytest.raises(ValueError, match="skip reason"):
+            repo.set_disposition(40810453, Disposition.CLOSED, SkipReason.LANGUAGE)
+        repo.set_disposition(40810453, Disposition.SKIPPED_LOW_FIT)
+        assert repo.dispositions([40810453]) == {40810453: Disposition.SKIPPED_LOW_FIT}
 
     def test_only_known_projects_have_a_disposition(self, repo: Repository) -> None:
         repo.upsert_project(project())
@@ -328,6 +362,20 @@ class TestBidDraft:
         assert repo.dispositions([stored.id]) == {stored.id: Disposition.NEW}
         assert written_rows(db) == (0, 0, 0, 0)
 
+    def test_a_purged_project_is_never_drafted(self, repo: Repository, db: Conn) -> None:
+        stored = project()
+        repo.upsert_project(stored)
+        reset_role(db)
+        as_role(db, "fa_maintenance")
+        db.execute(
+            "UPDATE projects SET title = NULL, purged_at = now() WHERE id = %s", (stored.id,)
+        )
+        reset_role(db)
+        as_role(db, "fa_drafter")
+        with pytest.raises(ProjectNotDraftableError):
+            repo.create_bid_draft(bid_draft(stored))
+        assert written_rows(db) == (0, 0, 0, 0)
+
     def test_a_live_draft_from_the_laptop_blocks_a_runner_draft(
         self, repo: Repository, db: Conn
     ) -> None:
@@ -402,6 +450,10 @@ class TestAuditAndRuns:
             repo.record_audit("note", details={"title": "Python scraper for product pages"})
         with pytest.raises(ValueError, match="dict"):
             repo.record_audit("note", details={"nested": {"a": 1}})
+        with pytest.raises(ValueError, match="event"):
+            repo.record_audit("client said hello")
+        with pytest.raises(ValueError, match="trace_id"):
+            repo.record_audit("note", trace_id="free text trace")
         repo.record_audit("note", details={"hash": "ab" * 32, "amounts": [1, 2], "ok": True})
         assert one(db, "SELECT count(*) FROM audit_log WHERE event = 'note'") == (1,)
 
