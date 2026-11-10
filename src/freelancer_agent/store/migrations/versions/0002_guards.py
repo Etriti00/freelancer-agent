@@ -28,10 +28,12 @@ lockers that both update would hit, and does not block foreign key checks.
 
 Every function is SECURITY INVOKER (the caller's own grants apply), pins
 search_path and uses schema qualified names; EXECUTE is revoked from PUBLIC and
-granted only on the caller_is helper. Every refusal carries a stable CONSTRAINT
-name (psycopg diag.constraint_name) so callers and tests can tell rules apart.
-Callers are identified by current_user through role privileges (USAGE); the
-upgrade refuses to run if the migrating owner itself inherits an fa_ role.
+granted only on the caller_is helper. Every guard refusal at run time carries a
+stable CONSTRAINT name (psycopg diag.constraint_name) so callers and tests can
+tell rules apart; the one migration time precondition below is not a guard and
+has none. Callers are identified by current_user through role privileges (USAGE),
+and roles with SUPERUSER or CREATEROLE (the owner) are never app roles; the
+upgrade also refuses to run if the migrating owner already inherits an fa_ role.
 
 Reversible only while the database holds no real data: downgrade drops the
 triggers and functions and leaves 0001 exactly as it was. After go live roll back
@@ -67,13 +69,18 @@ $$;
 
 HELPERS_SQL = """
 -- True when the current role acts with the privileges of app_role (directly or
--- through SET ROLE). Superusers and the owner are not treated as app roles.
+-- through SET ROLE). Superusers and roles that can create roles (the owner) are
+-- never app roles: that holds structurally, even if a provider setting such as
+-- createrole_self_grant later makes the owner inherit logins it provisions. No
+-- app login is ever given CREATEROLE.
 CREATE FUNCTION public.caller_is(app_role text) RETURNS boolean
     LANGUAGE sql
     STABLE
     SET search_path = pg_catalog, pg_temp
 AS $$
-    SELECT pg_has_role(current_user, app_role, 'USAGE') AND NOT r.rolsuper
+    SELECT pg_has_role(current_user, app_role, 'USAGE')
+        AND NOT r.rolsuper
+        AND NOT r.rolcreaterole
     FROM pg_catalog.pg_roles AS r
     WHERE r.rolname = current_user
 $$;
@@ -107,7 +114,7 @@ BEGIN
 
     -- The laptop may only cancel its own waiting drafts (column grants already
     -- limit it to the status column).
-    IF public.caller_is('fa_mcp') AND NOT (
+    IF public.caller_is('fa_mcp') AND NEW.status IS DISTINCT FROM OLD.status AND NOT (
         OLD.source = 'mcp'
         AND OLD.status = 'awaiting_approval'
         AND NEW.status = 'cancelled'
@@ -178,8 +185,9 @@ BEGIN
                 USING ERRCODE = 'check_violation', CONSTRAINT = 'draft_retry_once';
         END IF;
 
+        -- clock_timestamp(), not now(): a long open transaction must not freeze time.
         IF OLD.status = 'awaiting_approval' AND NEW.status = 'approved'
-            AND OLD.expires_at < now() THEN
+            AND OLD.expires_at < clock_timestamp() THEN
             RAISE EXCEPTION 'an expired draft cannot be approved'
                 USING ERRCODE = 'check_violation', CONSTRAINT = 'draft_approval_expired';
         END IF;
@@ -225,6 +233,14 @@ BEGIN
                 USING ERRCODE = 'insufficient_privilege',
                       CONSTRAINT = 'revision_delete_maintenance';
         END IF;
+        -- Retention and erasure only touch finished drafts.
+        PERFORM 1 FROM public.drafts
+        WHERE id = OLD.draft_id
+        AND status IN ('submitted', 'failed', 'rejected', 'expired', 'cancelled');
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'revisions of an unfinished draft cannot be deleted'
+                USING ERRCODE = 'check_violation', CONSTRAINT = 'revision_delete_terminal';
+        END IF;
         RETURN OLD;
     END IF;
 
@@ -259,6 +275,18 @@ BEGIN
                 USING ERRCODE = 'insufficient_privilege', CONSTRAINT = 'revision_runner_scope';
         END IF;
         NEW.author := 'llm';
+    END IF;
+
+    -- An approval is final: a revision added after it could never become current.
+    -- The laptop may only add revision 1, and no approval can exist before a
+    -- revision does (approvals reference one), so the laptop, which cannot read
+    -- approvals, never needs this check.
+    IF NOT public.caller_is('fa_mcp') THEN
+        PERFORM 1 FROM public.approvals WHERE draft_id = NEW.draft_id;
+        IF FOUND THEN
+            RAISE EXCEPTION 'no revisions can be added once the draft has an approval'
+                USING ERRCODE = 'check_violation', CONSTRAINT = 'revision_after_approval';
+        END IF;
     END IF;
 
     IF draft.kind = 'bid' THEN
@@ -311,6 +339,14 @@ BEGIN
                 USING ERRCODE = 'insufficient_privilege',
                       CONSTRAINT = 'approval_delete_maintenance';
         END IF;
+        -- An approved but unsent draft must keep the approval it will be sent on.
+        PERFORM 1 FROM public.drafts
+        WHERE id = OLD.draft_id
+        AND status IN ('submitted', 'failed', 'rejected', 'expired', 'cancelled');
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'the approval of an unfinished draft cannot be deleted'
+                USING ERRCODE = 'check_violation', CONSTRAINT = 'approval_delete_terminal';
+        END IF;
         RETURN OLD;
     END IF;
     -- Lock the draft so an edit moving current_rev cannot slip past this check.
@@ -319,6 +355,10 @@ BEGIN
         RAISE EXCEPTION 'only the current revision of a waiting draft can be approved'
             USING ERRCODE = 'check_violation', CONSTRAINT = 'approval_current_waiting';
     END IF;
+    -- Write the draft row (no change): a concurrent edit at REPEATABLE READ or
+    -- SERIALIZABLE that cannot see this approval then fails to serialise instead
+    -- of moving current_rev past it. At READ COMMITTED the lock alone suffices.
+    UPDATE public.drafts SET status = status WHERE id = NEW.draft_id;
     RETURN NEW;
 END;
 $$;

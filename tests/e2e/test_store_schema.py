@@ -437,6 +437,7 @@ class TestRoleBehaviour:
         draft = insert_draft(db, insert_project(db))
         insert_revision(db, draft)
         insert_approval(db, draft)
+        db.execute("UPDATE drafts SET status = 'rejected' WHERE id = %s", (draft,))
         as_role(db, "fa_maintenance")
         db.execute("DELETE FROM approvals WHERE draft_id = %s", (draft,))
         db.execute("DELETE FROM draft_revisions WHERE draft_id = %s", (draft,))

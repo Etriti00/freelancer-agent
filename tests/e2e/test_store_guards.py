@@ -10,6 +10,7 @@ import itertools
 import threading
 import time
 from collections.abc import Callable, Iterator
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import Any, LiteralString
 
@@ -193,8 +194,8 @@ class TestStatusMachine:
         """Advancing current_rev after an approval would strand the draft forever."""
         draft = new_draft(db, ids.project(db))
         add_revision(db, draft)
+        add_revision(db, draft, 2, content_hash=HASH_2)  # an edit drafted before approval
         approve(db, draft)
-        add_revision(db, draft, 2, content_hash=HASH_2)
         assert (
             refusal(db, "UPDATE drafts SET current_rev = 2 WHERE id = %s", (draft,))
             == "draft_current_rev_after_approval"
@@ -207,6 +208,21 @@ class TestStatusMachine:
         db.execute(
             "UPDATE drafts SET expires_at = now() - interval '1 minute' WHERE id = %s", (draft,)
         )
+        assert (
+            refusal(db, "UPDATE drafts SET status = 'approved' WHERE id = %s", (draft,))
+            == "draft_approval_expired"
+        )
+
+    def test_expiry_uses_the_wall_clock_not_the_transaction_start(self, db: Conn, ids: Ids) -> None:
+        draft = new_draft(db, ids.project(db))
+        add_revision(db, draft)
+        approve(db, draft)
+        db.execute(
+            "UPDATE drafts SET expires_at = clock_timestamp() + interval '200 milliseconds'"
+            " WHERE id = %s",
+            (draft,),
+        )
+        db.execute("SELECT pg_sleep(0.3)")  # same transaction: now() has not moved
         assert (
             refusal(db, "UPDATE drafts SET status = 'approved' WHERE id = %s", (draft,))
             == "draft_approval_expired"
@@ -264,9 +280,35 @@ class TestRevisions:
             refusal(db, "DELETE FROM approvals WHERE draft_id = %s", (draft,))
             == "approval_delete_maintenance"
         )
+        set_status(db, draft, "approved")
+        as_role(db, "fa_maintenance")
+        # An approved but unsent draft keeps the approval it will be sent on.
+        assert (
+            refusal(db, "DELETE FROM approvals WHERE draft_id = %s", (draft,))
+            == "approval_delete_terminal"
+        )
+        assert (
+            refusal(db, "DELETE FROM draft_revisions WHERE draft_id = %s", (draft,))
+            == "revision_delete_terminal"
+        )
+        reset_role(db)
+        set_status(db, draft, "cancelled")
         as_role(db, "fa_maintenance")
         db.execute("DELETE FROM approvals WHERE draft_id = %s", (draft,))
         db.execute("DELETE FROM draft_revisions WHERE draft_id = %s", (draft,))
+
+    def test_a_revision_needs_an_existing_draft(self, db: Conn) -> None:
+        with pytest.raises(errors.ForeignKeyViolation) as caught, db.transaction():
+            add_revision(db, "00000000-0000-7000-8000-000000000000")
+        assert caught.value.diag.constraint_name == "revision_missing_draft"
+
+    def test_no_revision_once_an_approval_exists(self, db: Conn, ids: Ids) -> None:
+        draft = new_draft(db, ids.project(db))
+        add_revision(db, draft)
+        approve(db, draft)
+        with pytest.raises(errors.CheckViolation) as caught, db.transaction():
+            add_revision(db, draft, 2, content_hash=HASH_2)
+        assert caught.value.diag.constraint_name == "revision_after_approval"
 
     def test_revisions_are_numbered_without_gaps(self, db: Conn, ids: Ids) -> None:
         draft = new_draft(db, ids.project(db))
@@ -486,6 +528,15 @@ class TestAuditActor:
         ).fetchone()
         assert row == (actor,)
 
+    def test_a_login_in_two_groups_cannot_write_the_audit_log(self, db: Conn) -> None:
+        # Created inside the rolled back test transaction, so it never persists.
+        db.execute("CREATE ROLE fa_test_two_groups IN ROLE fa_mcp, fa_drafter")
+        as_role(db, "fa_test_two_groups")
+        assert (
+            refusal(db, "INSERT INTO audit_log (actor, event) VALUES ('owner', 'x')")
+            == "audit_one_group"
+        )
+
 
 # Races need committed work in separate connections, so they use their own server.
 
@@ -513,22 +564,35 @@ def wait_until_blocked(admin: Conn, pid: int) -> None:
     raise AssertionError(f"backend {pid} never blocked on a lock")
 
 
-def run_blocked(
-    conn: Conn, work: Callable[[Conn], None]
-) -> tuple[threading.Thread, list[BaseException]]:
-    failures: list[BaseException] = []
+class Blocked:
+    """Runs ``work`` on ``conn`` in a daemon thread and records how it ended."""
 
-    def target() -> None:
-        try:
-            work(conn)
-            conn.commit()
-        except BaseException as exc:  # collected and asserted by the test
-            conn.rollback()
-            failures.append(exc)
+    def __init__(self, conn: Conn, work: Callable[[Conn], None]) -> None:
+        self.failures: list[BaseException] = []
 
-    thread = threading.Thread(target=target)
-    thread.start()
-    return thread, failures
+        def target() -> None:
+            try:
+                work(conn)
+                conn.commit()
+            except BaseException as exc:  # collected and asserted by the test
+                self.failures.append(exc)
+                with suppress(psycopg.Error):
+                    conn.rollback()
+
+        self.thread = threading.Thread(target=target, daemon=True)
+        self.thread.start()
+
+    def finish(self) -> None:
+        """Join before the connection closes; a hung worker fails loudly."""
+        self.thread.join(10)
+        assert not self.thread.is_alive(), "the blocked transaction never finished"
+
+
+def refused_with(blocked: Blocked) -> str | None:
+    assert len(blocked.failures) == 1, blocked.failures
+    failure = blocked.failures[0]
+    assert isinstance(failure, psycopg.Error), failure
+    return failure.diag.constraint_name or type(failure).__name__
 
 
 class TestRaces:
@@ -551,15 +615,13 @@ class TestRaces:
         ):
             set_status(expirer, draft, "expired")  # holds the draft row, uncommitted
             as_role(editor, "fa_approver")
-            thread, failures = run_blocked(
-                editor, lambda c: add_revision(c, draft, 2, content_hash=HASH_2)
-            )
-            wait_until_blocked(admin, editor.info.backend_pid)
-            expirer.commit()
-            thread.join(10)
-        assert len(failures) == 1
-        assert isinstance(failures[0], psycopg.Error)
-        assert failures[0].diag.constraint_name == "revision_draft_not_waiting"
+            blocked = Blocked(editor, lambda c: add_revision(c, draft, 2, content_hash=HASH_2))
+            try:
+                wait_until_blocked(admin, editor.info.backend_pid)
+                expirer.commit()
+            finally:
+                blocked.finish()
+        assert refused_with(blocked) == "revision_draft_not_waiting"
 
     def test_an_approval_cannot_land_on_a_revision_that_just_stopped_being_current(
         self, race_database: DatabaseUrls
@@ -575,10 +637,29 @@ class TestRaces:
             add_revision(edit, draft, 2, content_hash=HASH_2)
             edit.execute("UPDATE drafts SET current_rev = 2 WHERE id = %s", (draft,))
             as_role(approval, "fa_approver")
-            thread, failures = run_blocked(approval, lambda c: approve(c, draft))
-            wait_until_blocked(admin, approval.info.backend_pid)
-            edit.commit()
-            thread.join(10)
-        assert len(failures) == 1
-        assert isinstance(failures[0], psycopg.Error)
-        assert failures[0].diag.constraint_name == "approval_current_waiting"
+            blocked = Blocked(approval, lambda c: approve(c, draft))
+            try:
+                wait_until_blocked(admin, approval.info.backend_pid)
+                edit.commit()
+            finally:
+                blocked.finish()
+        assert refused_with(blocked) == "approval_current_waiting"
+
+    def test_an_edit_at_repeatable_read_cannot_move_past_a_new_approval(
+        self, race_database: DatabaseUrls
+    ) -> None:
+        """The snapshot cannot see the approval, so the write conflict must stop it."""
+        url = race_database.superuser_url
+        draft = self.setup_draft(url, 70003)
+        with psycopg.connect(url, autocommit=True) as setup:
+            add_revision(setup, draft, 2, content_hash=HASH_2)
+        with psycopg.connect(url) as edit, psycopg.connect(url) as approval:
+            edit.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+            as_role(edit, "fa_approver")
+            edit.execute("SELECT 1 FROM drafts WHERE id = %s", (draft,))  # take the snapshot
+            as_role(approval, "fa_approver")
+            approve(approval, draft)
+            approval.commit()
+            with pytest.raises(errors.SerializationFailure):
+                edit.execute("UPDATE drafts SET current_rev = 2 WHERE id = %s", (draft,))
+            edit.rollback()
