@@ -9,7 +9,13 @@ from freelancer_agent.domain.dispositions import (
     Disposition,
     runner_may_draft,
 )
-from freelancer_agent.domain.money import exact_minor, from_minor, rounded_minor
+from freelancer_agent.domain.money import (
+    MAX_REPORTED_AMOUNT,
+    MAX_STORED_MINOR,
+    exact_minor,
+    from_minor,
+    rounded_minor,
+)
 from freelancer_agent.domain.pricing_policy import MAX_AMOUNT
 
 D = Decimal
@@ -34,15 +40,26 @@ class TestExactMinor:
 class TestRoundedMinor:
     @pytest.mark.parametrize(
         ("amount", "minor"),
-        [(D("1050.005"), 105001), (D("1050.004"), 105000), (D("0.004"), 0), (D("99.995"), 10000)],
+        [
+            (D("1050.005"), 105001),
+            (D("1050.004"), 105000),
+            (D("0.004"), 0),
+            (D("99.995"), 10000),
+            # Reported budgets in small unit currencies exceed the bid price cap.
+            (D("25000000.5"), 2_500_000_050),
+        ],
     )
     def test_reported_figures_round_half_up_once(self, amount: D, minor: int) -> None:
         assert rounded_minor(amount) == minor
 
-    @pytest.mark.parametrize("amount", [D("-0.01"), D("NaN"), MAX_AMOUNT + 1])
+    @pytest.mark.parametrize("amount", [D("-0.01"), D("NaN"), MAX_REPORTED_AMOUNT + 1])
     def test_impossible_figures_are_refused(self, amount: D) -> None:
         with pytest.raises(ValueError, match="amount must be"):
             rounded_minor(amount)
+
+
+def test_the_largest_reported_amount_fits_a_bigint() -> None:
+    assert rounded_minor(MAX_REPORTED_AMOUNT) <= MAX_STORED_MINOR
 
 
 class TestFromMinor:
