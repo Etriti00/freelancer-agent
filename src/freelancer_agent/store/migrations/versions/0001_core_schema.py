@@ -9,12 +9,14 @@ revision 0002, which must cover (from the PR 7 reviews):
 * the status machine on UPDATE and on INSERT (new drafts only awaiting_approval);
 * immutable revisions, rev numbering and snapshot pinning on INSERT, and no
   revisions once a draft left awaiting_approval;
-* the approval check, as SECURITY DEFINER with a pinned search_path, schema
-  qualified names and EXECUTE revoked from PUBLIC (fa_mcp cannot read approvals);
+* the approval check with a pinned search_path, schema qualified names and EXECUTE
+  revoked from PUBLIC (0002 implements it as SECURITY INVOKER: every role that
+  reaches it can read what it needs, and fa_mcp is refused before reaching it);
 * for fa_mcp: force source = 'mcp' and author = 'mcp', clamp expires_at, refuse
   revisions on drafts it did not create, allow only cancelling its own drafts;
 * derive audit_log.actor from current_user; make approval_tokens.used_at write once;
-* identify callers by current_user (the owner is a member of every fa_ role).
+* identify callers by current_user and role privileges (USAGE): the owner holds
+  ADMIN on every fa_ role without inheriting it, so membership alone is not enough.
 Apply 0001 and 0002 together and create no login users before 0002 is in place.
 
 The roles are NOLOGIN groups. Login users with passwords are provisioned outside

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote, urlsplit, urlunsplit
 
 import psycopg
@@ -119,7 +119,9 @@ def insert_draft(
     connection: psycopg.Connection[Any],
     project_id: int,
     *,
-    status: str = "awaiting_approval",
+    status: Literal["awaiting_approval", "rejected", "expired", "cancelled"] = (
+        "awaiting_approval"
+    ),
     source: str = "runner",
 ) -> str:
     """Insert a waiting draft; a different ``status`` is reached by one allowed move.
