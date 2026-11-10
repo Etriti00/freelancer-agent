@@ -241,14 +241,13 @@ class TestDiscovery:
         assert caught.value.error_class == "time_out_of_range"
         assert caught.value.__context__ is None
 
-    def test_a_dropped_connection_keeps_its_libpq_message(self, migrated_database: Any) -> None:
+    def test_a_dropped_connection_names_its_known_cause(self, migrated_database: Any) -> None:
         connection = psycopg.connect(migrated_database.superuser_url, autocommit=True)
         connection.close()
         with pytest.raises(StoreError) as caught:
             Repository(connection).runtime_state()
         assert caught.value.error_class == "OperationalError"
-        assert caught.value.detail is not None
-        assert "closed" in caught.value.detail
+        assert caught.value.detail == "the connection is closed"
         assert caught.value.__context__ is None
 
     def test_a_skip_reason_needs_a_skipped_disposition(self, repo: Repository) -> None:

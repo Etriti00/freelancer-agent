@@ -65,9 +65,9 @@ class _Failure:
     constraint: str | None = None
     table: str | None = None
     column: str | None = None
-    # Only for connection level errors raised by libpq without a sqlstate (a
-    # dropped connection, an SSL failure): their text holds no row data and is the
-    # main clue for diagnosing them.
+    # Only for connection level errors without a sqlstate (a dropped connection,
+    # an SSL failure): the known phrases from CONNECTION_PHRASES found in the
+    # message, never the message itself.
     detail: str | None = None
 
 
@@ -230,17 +230,20 @@ CONNECTION_PHRASES = (
     "SSL connection has been closed unexpectedly",
     "SSL SYSCALL error",
     "EOF detected",
+    # OpenSSL 3 reports an abrupt close (for example by a proxy) this way.
+    "unexpected eof while reading",
     "decryption failed or bad record mac",
     "could not receive data from server",
     "could not send data to server",
     "lost synchronization with server",
     "timeout expired",
+    # Socket error texts: the operating system's on Linux, libpq's own table on
+    # Windows (which maps the Windows codes to these same words).
     "Connection reset by peer",
     "Connection refused",
     "Connection timed out",
     "Broken pipe",
     "Software caused connection abort",
-    "An existing connection was forcibly closed by the remote host",
 )
 
 

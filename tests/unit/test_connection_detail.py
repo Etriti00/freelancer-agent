@@ -39,32 +39,47 @@ ROW_TEXT = "client secret 77"
             'connection to server at "db.example" (10.0.0.5), port 5432 failed: Connection refused',
             "Connection refused",
         ),
+        # OpenSSL 3 wording for a connection closed abruptly, for example by a proxy.
+        ("SSL error: unexpected eof while reading", "unexpected eof while reading"),
     ],
 )
 def test_known_phrases_are_kept_and_nothing_else(message: str, expected: str) -> None:
     assert connection_detail(message) == expected
 
 
+CLOSED = "server closed the connection unexpectedly"
+
+
 @pytest.mark.parametrize(
-    "message",
+    ("message", "expected"),
     [
         # A server error and a connection drop collected in the same query cycle,
-        # in the shapes the earlier label filters missed or caught.
-        f'consuming input failed: invalid input syntax for type integer: "{ROW_TEXT}"\n'
-        "server closed the connection unexpectedly",
-        f"consuming input failed: ERROR:  x\nDETAIL:  Failing row contains ({ROW_TEXT})\n"
-        "server closed the connection unexpectedly",
-        f"consuming input failed: შეცდომა:  {ROW_TEXT}\nserver closed the connection unexpectedly",
-        f"consuming input failed: ÖLÜMCÜL (FATAL):  {ROW_TEXT}\nBroken pipe",
-        f"lost:\tERROR:  {ROW_TEXT}; Connection reset by peer",
-        f"错误:  {ROW_TEXT}\nthe connection is lost",
+        # in any language or label shape.
+        (
+            f'consuming input failed: invalid input syntax for type integer: "{ROW_TEXT}"\n'
+            f"{CLOSED}",
+            CLOSED,
+        ),
+        (
+            f"consuming input failed: ERROR:  x\nDETAIL:  Failing row contains ({ROW_TEXT})\n"
+            f"{CLOSED}",
+            CLOSED,
+        ),
+        (f"consuming input failed: შეცდომა:  {ROW_TEXT}\n{CLOSED}", CLOSED),
+        (f"consuming input failed: ÖLÜMCÜL (FATAL):  {ROW_TEXT}\nBroken pipe", "Broken pipe"),
+        (f"lost:\tERROR:  {ROW_TEXT}; Connection reset by peer", "Connection reset by peer"),
+        (f"错误:  {ROW_TEXT}\nthe connection is lost", "the connection is lost"),
+        (
+            f"SSL error: unexpected eof while reading\nERROR:  {ROW_TEXT}",
+            "unexpected eof while reading",
+        ),
     ],
 )
-def test_server_text_never_survives(message: str) -> None:
+def test_server_text_never_survives(message: str, expected: str) -> None:
     detail = connection_detail(message)
-    assert detail is not None
-    assert ROW_TEXT not in detail
-    assert set(detail.split("; ")) <= set(CONNECTION_PHRASES)
+    assert detail == expected
+    assert ROW_TEXT not in (detail or "")
+    assert set((detail or "").split("; ")) <= set(CONNECTION_PHRASES)
 
 
 @pytest.mark.parametrize(
