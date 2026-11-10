@@ -461,6 +461,18 @@ class TestLaptopRole:
         )
         db.execute("UPDATE drafts SET status = 'cancelled' WHERE id = %s", (own,))
 
+    def test_the_laptop_cannot_rewrite_a_draft_without_changing_it(
+        self, db: Conn, ids: Ids
+    ) -> None:
+        # A no change update would still rewrite the row, take its lock and break
+        # stricter transactions on it, so it is refused like any other change.
+        runner = new_draft(db, ids.project(db))
+        as_role(db, "fa_mcp")
+        assert (
+            refusal(db, "UPDATE drafts SET status = status WHERE id = %s", (runner,))
+            == "draft_laptop_cancel_only"
+        )
+
 
 class TestRealRoles:
     """Each role's own work, done as that role, so a grant change that breaks a

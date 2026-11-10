@@ -33,7 +33,8 @@ stable CONSTRAINT name (psycopg diag.constraint_name) so callers and tests can
 tell rules apart; the one migration time precondition below is not a guard and
 has none. Callers are identified by current_user through role privileges (USAGE),
 and roles with SUPERUSER or CREATEROLE (the owner) are never app roles; the
-upgrade also refuses to run if the migrating owner already inherits an fa_ role.
+upgrade refuses to run only if a migrating role without either attribute
+inherits an fa_ role, since the guards would then mistake it for that app role.
 
 Reversible only while the database holds no real data: downgrade drops the
 triggers and functions and leaves 0001 exactly as it was. After go live roll back
@@ -52,15 +53,17 @@ depends_on = None
 PRECONDITIONS_SQL = """
 DO $$
 BEGIN
-    -- The guards treat any role with fa_ privileges as that app role. The owner
-    -- administers the roles without inheriting them (PostgreSQL 16+ CREATEROLE
-    -- default); if a provider setting such as createrole_self_grant made it
-    -- inherit one, it would be mistaken for an app role, so refuse to continue.
+    -- caller_is never treats a superuser or a CREATEROLE role as an app role, so
+    -- an owner with CREATEROLE may inherit fa_ roles (createrole_self_grant).
+    -- An owner without CREATEROLE that inherits one would be mistaken for that
+    -- app role by every guard, so refuse to continue in that case only.
     IF EXISTS (
         SELECT 1
         FROM unnest(ARRAY['fa_drafter', 'fa_approver', 'fa_mcp', 'fa_maintenance']) AS r
         WHERE pg_has_role(current_user, r, 'USAGE')
-    ) AND NOT (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user) THEN
+    ) AND NOT (
+        SELECT rolsuper OR rolcreaterole FROM pg_catalog.pg_roles WHERE rolname = current_user
+    ) THEN
         RAISE EXCEPTION 'the migrating role must not inherit an fa_ role';
     END IF;
 END
@@ -114,7 +117,7 @@ BEGIN
 
     -- The laptop may only cancel its own waiting drafts (column grants already
     -- limit it to the status column).
-    IF public.caller_is('fa_mcp') AND NEW.status IS DISTINCT FROM OLD.status AND NOT (
+    IF public.caller_is('fa_mcp') AND NOT (
         OLD.source = 'mcp'
         AND OLD.status = 'awaiting_approval'
         AND NEW.status = 'cancelled'
