@@ -218,28 +218,29 @@ def _check_audit_details(details: dict[str, object]) -> None:
 
 # libpq collects every message of the current query in one buffer, so a server
 # error (whose DETAIL quotes the row) could share it with a later connection drop.
-# Server messages start with a severity or field label and a colon ("ERROR:",
-# "DETAIL:"), translated in any language ("ERREUR:", "DETAIL :" with accents),
-# including scripts without letter case (Chinese, Japanese, Korean), which may
-# use the full width colon U+FF1A. A label is therefore any run of two or more
-# letters with no lower case letter in it; libpq's own English wording always
-# has a lower case letter before a colon.
+# Only libpq's own error message wording is kept, and it is plain English ASCII,
+# so two rules suffice, both of which can only drop text:
+# 1. Any non ASCII character drops the detail. Server messages translated into
+#    any language (whatever the script or its letter case rules) are therefore
+#    never kept.
+# 2. In ASCII text, a segment whose label up to the first colon has no lower case
+#    letter is a server severity or field ("ERROR:", "DETAIL:", "LINE 1:",
+#    "SCHEMA NAME:"); libpq's own error messages always have one there.
 # Lookbehinds, so that consecutive segments ("lost: HINT:") are all examined.
-_FULL_WIDTH_COLON = chr(0xFF1A)
-_LABEL_CANDIDATE = re.compile(
-    rf"(?:^|(?<=: )|(?<={_FULL_WIDTH_COLON} )|(?<=\n))\s*([^\W\d_]{{2,}})\s?[:{_FULL_WIDTH_COLON}]"
-)
+_LABEL_CANDIDATE = re.compile(r"(?:^|(?<=: )|(?<=\n))\s*([A-Za-z][^:\n]{0,40}?)\s?:")
+_ASCII_LOWER = re.compile(r"[a-z]")
 DETAIL_LIMIT = 200
 
 
 def connection_detail(message: str) -> str | None:
     """libpq's text for a connection level error, or None if it may quote data.
 
-    Only libpq's own wording is kept; any line that looks like a server message is
-    reason to keep nothing, whichever psycopg version produced the error.
+    Dropping is always the safe outcome: it loses a diagnostic, never leaks a row.
     """
+    if not message.isascii():
+        return None
     labels: list[str] = _LABEL_CANDIDATE.findall(message)
-    if any(not any(char.islower() for char in label) for label in labels):
+    if any(_ASCII_LOWER.search(label) is None for label in labels):
         return None
     return message[:DETAIL_LIMIT]
 

@@ -53,10 +53,23 @@ def test_libpq_wording_is_kept(message: str) -> None:
         # Cyrillic labels are the input under test, not look alike Latin letters.
         "Russian: ОШИБКА:  x\nПОДРОБНОСТИ:  (77)",  # noqa: RUF001
         "short: IO: 77",
+        # Georgian letters are lower case in Unicode; any non ASCII text is dropped.
+        "consuming input failed: შეცდომა:  x\nდეტალი:  (77)",
+        "consuming input failed: ÖLÜMCÜL (FATAL):  x",
+        "consuming input failed: NOM DE SCHÉMA :  public",
+        # ASCII labels that are not one upper case word.
+        "server closed the connection unexpectedly\nLINE 1: SELECT 'client secret'",
+        "lost: SCHEMA NAME:  public",
+        "lost: ERROR (FATAL):  x",
     ],
 )
 def test_anything_that_looks_like_a_server_message_is_dropped(message: str) -> None:
     assert connection_detail(message) is None
+
+
+def test_non_ascii_libpq_text_is_dropped_too() -> None:
+    # A host name outside ASCII costs the diagnostic; dropping never leaks a row.
+    assert connection_detail('could not translate host name "bücher.example"') is None
 
 
 def test_the_kept_text_is_bounded() -> None:
