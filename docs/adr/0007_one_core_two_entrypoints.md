@@ -14,7 +14,7 @@ Build a modular monolith: one Python package `freelancer_agent` with modules `do
 * The submit service is the only code path that can place a bid or send a reply, and it runs only in the GitHub Actions `submit` job. The MCP composition root does not import it or construct a write capable Freelancer client; `submit_approved_draft` and draft card sending dispatch `mcp-dispatch.yml`.
 * Token minting (`telegram/tokens.py` mint and `pipeline/cards.py`) is a separate step from draft persistence. The draft persistence service (`pipeline/draft.py`) creates the draft and its revision and never tokens, so the MCP server can reuse it without ever creating a token. The cards service mints tokens at card send time, inside Actions.
 
-The Cloudflare Worker is the only code outside the package. Python 3.12, uv with a committed lockfile, Pydantic v2, ruff, pyright strict, pytest, sync code with httpx and psycopg 3. The MCP server uses the official MCP Python SDK over stdio; its license, maintenance, and API (including any elicitation support) are confirmed when PR 14 is opened.
+The Cloudflare Worker is the only code outside the package. Python 3.12, uv with a committed lockfile, Pydantic v2, ruff, pyright strict, pytest, sync code with requests and psycopg 3. The MCP server uses the official MCP Python SDK over stdio; its license, maintenance, and API (including any elicitation support) are confirmed when PR 14 is opened.
 
 ## Alternatives considered
 
