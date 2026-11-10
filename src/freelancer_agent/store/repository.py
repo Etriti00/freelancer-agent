@@ -238,7 +238,8 @@ CONNECTION_PHRASES = (
     "lost synchronization with server",
     "timeout expired",
     # Socket error texts: the operating system's on Linux, libpq's own table on
-    # Windows (which maps the Windows codes to these same words).
+    # Windows (which uses these words for the Winsock codes); Broken pipe occurs
+    # only on Linux, since Winsock has no EPIPE.
     "Connection reset by peer",
     "Connection refused",
     "Connection timed out",
