@@ -1,0 +1,527 @@
+"""The repository against the real schema, acting as the runner's role (fa_drafter).
+
+Running as fa_drafter means a missing grant or a guard the repository trips over
+fails here, not in the hourly job.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import Any, LiteralString
+
+import psycopg
+import pytest
+
+from freelancer_agent.domain.content_hash import ApprovedContent
+from freelancer_agent.domain.dispositions import Disposition
+from freelancer_agent.domain.money import from_minor
+from freelancer_agent.domain.pricing_policy import ProjectType, apply_policy
+from freelancer_agent.domain.selection import SkipReason
+from freelancer_agent.freelancer.mapping import pricing_context
+from freelancer_agent.freelancer.schemas import Project
+from freelancer_agent.store.repository import (
+    AnalysisRecord,
+    ClientRecord,
+    DraftConflictError,
+    NewBidDraft,
+    ProjectNotDraftableError,
+    Repository,
+    RunKind,
+    RunSummary,
+    StoreError,
+    UnstorableTextError,
+)
+from tests.fixtures.config_factory import make_config
+from tests.fixtures.freelancer_stub import project_json
+from tests.fixtures.postgres import as_role, insert_draft, reset_role
+
+D = Decimal
+Conn = psycopg.Connection[Any]
+PRICING = make_config().pricing  # 25 USD per hour, 30 USD fixed, ratio 1.5
+ACME = ClientRecord(77, "acme", "DE", D("4.90"), 23, True)
+# Paths through the status machine, as in test_store_guards.
+PATHS: dict[str, list[str]] = {
+    "awaiting_approval": [],
+    "approved": ["approved"],
+    "submitting": ["approved", "submitting"],
+    "submit_unknown": ["approved", "submitting", "submit_unknown"],
+    "submitted": ["approved", "submitting", "submitted"],
+    "failed": ["approved", "submitting", "failed"],
+    "rejected": ["rejected"],
+    "expired": ["expired"],
+    "cancelled": ["cancelled"],
+}
+
+
+@pytest.fixture
+def repo(db: Conn) -> Repository:
+    as_role(db, "fa_drafter")
+    return Repository(db)
+
+
+def project(**changes: Any) -> Project:
+    return Project.model_validate(project_json(**changes))
+
+
+def analysis() -> AnalysisRecord:
+    return AnalysisRecord(
+        fit_score=82,
+        skill_overlap=D("0.667"),
+        est_hours_low=D(2),
+        est_hours_high=D(4),
+        complexity="low",
+        worth_low_minor=600000,
+        worth_high_minor=900000,
+        budget_realism="realistic",
+        competition_summary="3 bids, avg 1050 INR",
+        red_flags=("vague scope",),
+        prompt_versions="triage@1,value@1",
+    )
+
+
+def bid_draft(stored: Project, text: str = "I can build this scraper.") -> NewBidDraft:
+    ctx = pricing_context(stored)
+    return NewBidDraft(
+        project_id=stored.id,
+        project_type=ctx.project_type,
+        analysis=analysis(),
+        policy=apply_policy(D(9000), ctx, PRICING, D(2)),
+        period_days=5,
+        text=text,
+        injection_flag=False,
+        ttl=timedelta(hours=12),
+        trace_id="trace-1",
+    )
+
+
+def one(db: Conn, query: LiteralString, params: tuple[object, ...] = ()) -> tuple[Any, ...]:
+    row = db.execute(query, params).fetchone()
+    assert row is not None
+    return row
+
+
+def written_rows(db: Conn) -> tuple[Any, ...]:
+    return one(
+        db,
+        "SELECT (SELECT count(*) FROM project_analyses), (SELECT count(*) FROM drafts),"
+        " (SELECT count(*) FROM draft_revisions),"
+        " (SELECT count(*) FROM audit_log WHERE event = 'draft_created')",
+    )
+
+
+class TestDiscovery:
+    def test_a_new_project_is_stored_with_amounts_in_minor_units(
+        self, repo: Repository, db: Conn
+    ) -> None:
+        repo.upsert_project(project())
+        assert repo.dispositions([40810453]) == {40810453: Disposition.NEW}
+        assert one(
+            db,
+            "SELECT budget_min_minor, budget_max_minor, bid_avg_minor, skill_ids,"
+            " submitted_at, currency, exchange_rate FROM projects WHERE id = 40810453",
+        ) == (
+            150000,
+            1250000,
+            105000,
+            [13, 95],
+            datetime.fromtimestamp(1794254798, UTC),
+            "INR",
+            D("0.010684"),
+        )
+
+    def test_budgets_in_small_unit_currencies_are_stored(self, repo: Repository, db: Conn) -> None:
+        # About 1600 USD in IDR: far above the bid price cap, still a valid project
+        # that must be stored so it can be skipped and deduplicated.
+        idr = project(
+            currency={"code": "IDR", "exchange_rate": 0.000063},
+            budget={"minimum": 15_000_000.0, "maximum": 25_000_000.0},
+            bid_stats={"bid_count": 2, "bid_avg": 20_000_000.5},
+        )
+        repo.upsert_project(idr)
+        assert one(
+            db, "SELECT budget_max_minor, bid_avg_minor FROM projects WHERE id = 40810453"
+        ) == (2_500_000_000, 2_000_000_050)
+
+    def test_a_maximum_below_half_a_cent_is_stored_as_one_minor_unit(
+        self, repo: Repository, db: Conn
+    ) -> None:
+        repo.upsert_project(project(budget={"minimum": 0.0, "maximum": 0.004}))
+        assert one(db, "SELECT budget_max_minor FROM projects WHERE id = 40810453") == (1,)
+
+    def test_a_refresh_updates_api_facts_but_keeps_the_runner_decision(
+        self, repo: Repository, db: Conn
+    ) -> None:
+        repo.upsert_project(project())
+        repo.set_disposition(40810453, Disposition.SKIPPED_FILTER, SkipReason.TOO_MANY_BIDS)
+        (first_seen,) = one(db, "SELECT first_seen_at FROM projects WHERE id = 40810453")
+        repo.upsert_project(project(bid_stats={"bid_count": 41, "bid_avg": 990.0}))
+        assert one(
+            db,
+            "SELECT bid_count, disposition, skip_reason, first_seen_at FROM projects"
+            " WHERE id = 40810453",
+        ) == (41, "skipped_filter", "too_many_bids", first_seen)
+
+    def test_a_project_links_its_client_and_keeps_it_on_refresh(
+        self, repo: Repository, db: Conn
+    ) -> None:
+        repo.upsert_project(project(), ACME)
+        repo.upsert_project(project())
+        assert one(db, "SELECT client_id FROM projects WHERE id = 40810453") == (77,)
+        repo.upsert_project(project(), ClientRecord(77, "acme", "DE", D("4.95"), 24, True))
+        assert one(db, "SELECT rating, review_count FROM clients WHERE id = 77") == (
+            D("4.95"),
+            24,
+        )
+
+    def test_a_refetch_never_undoes_a_purge_or_an_erasure(self, repo: Repository, db: Conn) -> None:
+        repo.upsert_project(project(), ACME)
+        reset_role(db)  # the retention job runs as fa_maintenance
+        as_role(db, "fa_maintenance")
+        db.execute(
+            "UPDATE projects SET title = NULL, description = NULL, client_id = NULL,"
+            " purged_at = now() WHERE id = 40810453"
+        )
+        db.execute("DELETE FROM clients WHERE id = 77")
+        reset_role(db)
+        as_role(db, "fa_drafter")
+        repo.upsert_project(project(), ACME)
+        assert one(
+            db, "SELECT title, description, client_id FROM projects WHERE id = 40810453"
+        ) == (None, None, None)
+        assert one(db, "SELECT count(*) FROM clients") == (0,)
+
+    def test_a_database_error_carries_no_client_text_and_spares_the_run(
+        self, repo: Repository, db: Conn
+    ) -> None:
+        # A lower case country breaks the clients CHECK; psycopg's own message
+        # would quote the whole row, including the client's name.
+        with pytest.raises(StoreError) as caught:
+            repo.upsert_project(project(), ClientRecord(77, "acme-private", "de", None, None, None))
+        error = caught.value
+        assert (error.error_class, error.sqlstate, error.constraint, error.table) == (
+            "CheckViolation",
+            "23514",
+            "clients_country_check",
+            "clients",
+        )
+        assert "acme" not in str(error)
+        # Dropped, not only hidden: nothing reachable still quotes the row.
+        assert error.__cause__ is None
+        assert error.__context__ is None
+        # The failed statement rolled back only its own savepoint.
+        repo.upsert_project(project())
+        assert repo.dispositions([40810453]) == {40810453: Disposition.NEW}
+
+    def test_text_postgres_cannot_hold_is_cleaned_before_storing(
+        self, repo: Repository, db: Conn
+    ) -> None:
+        nul = chr(0)
+        lone_surrogate = chr(0xD800)
+        repo.upsert_project(
+            project(title=f"Scraper{nul} job", description=f"Needs {lone_surrogate} care"),
+            ClientRecord(77, f"ac{nul}me", "DE", None, None, None),
+        )
+        assert one(
+            db,
+            "SELECT p.title, p.description, c.username FROM projects p"
+            " JOIN clients c ON c.id = p.client_id WHERE p.id = 40810453",
+        ) == ("Scraper job", f"Needs {chr(0xFFFD)} care", "acme")
+
+    def test_a_budget_no_column_can_hold_is_a_store_error(self, repo: Repository) -> None:
+        with pytest.raises(StoreError) as caught:
+            repo.upsert_project(project(budget={"minimum": 1.0, "maximum": 1e20}))
+        assert caught.value.error_class == "amount_out_of_range"
+        assert repo.dispositions([40810453]) == {}
+
+    def test_a_submit_time_no_datetime_can_hold_is_a_store_error(self, repo: Repository) -> None:
+        with pytest.raises(StoreError) as caught:
+            repo.upsert_project(project(time_submitted=10**15))
+        assert caught.value.error_class == "time_out_of_range"
+        assert caught.value.__context__ is None
+
+    def test_a_dropped_connection_names_its_known_cause(self, migrated_database: Any) -> None:
+        connection = psycopg.connect(migrated_database.superuser_url, autocommit=True)
+        connection.close()
+        with pytest.raises(StoreError) as caught:
+            Repository(connection).runtime_state()
+        assert caught.value.error_class == "OperationalError"
+        assert caught.value.detail == "the connection is closed"
+        assert caught.value.__context__ is None
+
+    def test_a_skip_reason_needs_a_skipped_disposition(self, repo: Repository) -> None:
+        repo.upsert_project(project())
+        with pytest.raises(ValueError, match="skip reason"):
+            repo.set_disposition(40810453, Disposition.CLOSED, SkipReason.LANGUAGE)
+        repo.set_disposition(40810453, Disposition.SKIPPED_LOW_FIT)
+        assert repo.dispositions([40810453]) == {40810453: Disposition.SKIPPED_LOW_FIT}
+
+    def test_only_known_projects_have_a_disposition(self, repo: Repository) -> None:
+        repo.upsert_project(project())
+        assert repo.dispositions([40810453, 1]) == {40810453: Disposition.NEW}
+        assert repo.dispositions([]) == {}
+
+    def test_an_unknown_project_cannot_get_a_disposition(self, repo: Repository) -> None:
+        with pytest.raises(LookupError, match="not stored"):
+            repo.set_disposition(1, Disposition.CLOSED)
+
+
+class TestBidDraft:
+    def test_a_draft_is_stored_with_its_price_snapshot_and_audit(
+        self, repo: Repository, db: Conn
+    ) -> None:
+        stored = project()
+        repo.upsert_project(stored)
+        created = repo.create_bid_draft(bid_draft(stored))
+
+        assert one(
+            db, "SELECT status, source, current_rev FROM drafts WHERE id = %s", (created.draft_id,)
+        ) == ("awaiting_approval", "runner", 1)
+        revision = one(
+            db,
+            "SELECT amount_minor, currency, period_days, text, content_hash, author,"
+            " floor_minor, ceiling_minor, exchange_rate, hours_low_clamped,"
+            " policy_adjustments FROM draft_revisions WHERE draft_id = %s AND rev = 1",
+            (created.draft_id,),
+        )
+        # Floor: 2 h at 25 USD = 50 USD / 0.010684 = 4679.895 INR, rounded up to
+        # 4679.90; ceiling 12500 * 1.5.
+        assert revision == (
+            900000,
+            "INR",
+            5,
+            "I can build this scraper.",
+            created.content_hash,
+            "llm",
+            467990,
+            1875000,
+            D("0.010684"),
+            D(2),
+            [],
+        )
+        recomputed = ApprovedContent(
+            kind="bid",
+            target_id=stored.id,
+            draft_id=created.draft_id,
+            rev=1,
+            amount=from_minor(revision[0]),
+            currency=revision[1],
+            period_days=revision[2],
+            text=revision[3],
+        ).content_hash()
+        assert recomputed == created.content_hash
+        assert repo.dispositions([stored.id]) == {stored.id: Disposition.DRAFTED}
+        assert one(
+            db,
+            "SELECT fit_score, trace_id FROM project_analyses WHERE id = %s",
+            (created.analysis_id,),
+        ) == (82, "trace-1")
+        actor, details = one(
+            db,
+            "SELECT actor, details FROM audit_log WHERE draft_id = %s AND event = 'draft_created'",
+            (created.draft_id,),
+        )
+        assert actor == "runner"
+        assert details["content_hash"] == created.content_hash
+        assert details["amount_minor"] == 900000
+
+    def test_text_is_stored_normalized(self, repo: Repository, db: Conn) -> None:
+        stored = project()
+        repo.upsert_project(stored)
+        created = repo.create_bid_draft(bid_draft(stored, text="Line one\r\nLine two"))
+        assert one(
+            db, "SELECT text FROM draft_revisions WHERE draft_id = %s", (created.draft_id,)
+        ) == ("Line one\nLine two",)
+
+    def test_an_hourly_draft_stores_no_hours(self, repo: Repository, db: Conn) -> None:
+        stored = project(type="hourly", budget={"minimum": 2000.0, "maximum": 4000.0})
+        repo.upsert_project(stored)
+        new = bid_draft(stored)
+        assert new.project_type is ProjectType.HOURLY
+        created = repo.create_bid_draft(new)
+        assert one(
+            db,
+            "SELECT hours_low_clamped, floor_minor FROM draft_revisions WHERE draft_id = %s",
+            (created.draft_id,),
+        ) == (None, 233995)  # 25 USD / 0.010684 = 2339.94... INR, rounded up
+
+    def test_a_second_draft_for_a_drafted_project_writes_nothing(
+        self, repo: Repository, db: Conn
+    ) -> None:
+        stored = project()
+        repo.upsert_project(stored)
+        repo.create_bid_draft(bid_draft(stored))
+        with pytest.raises(ProjectNotDraftableError):
+            repo.create_bid_draft(bid_draft(stored))
+        assert written_rows(db) == (1, 1, 1, 1)
+
+    def test_a_decision_made_since_selection_is_never_overwritten(
+        self, repo: Repository, db: Conn
+    ) -> None:
+        stored = project()
+        repo.upsert_project(stored)
+        repo.set_disposition(stored.id, Disposition.BID_EXISTS)
+        with pytest.raises(ProjectNotDraftableError):
+            repo.create_bid_draft(bid_draft(stored))
+        assert repo.dispositions([stored.id]) == {stored.id: Disposition.BID_EXISTS}
+        assert written_rows(db) == (0, 0, 0, 0)
+
+    def test_a_draft_in_another_currency_than_the_project_is_refused(
+        self, repo: Repository, db: Conn
+    ) -> None:
+        stored = project()
+        repo.upsert_project(stored)
+        # The project was refreshed into USD after the INR price was computed.
+        repo.upsert_project(project(currency={"code": "USD", "exchange_rate": 1}))
+        with pytest.raises(ProjectNotDraftableError):
+            repo.create_bid_draft(bid_draft(stored))
+        assert repo.dispositions([stored.id]) == {stored.id: Disposition.NEW}
+        assert written_rows(db) == (0, 0, 0, 0)
+
+    @pytest.mark.parametrize("bad", [chr(0), chr(0xDC00)])
+    def test_model_output_postgres_cannot_hold_is_refused_before_writing(
+        self, repo: Repository, db: Conn, bad: str
+    ) -> None:
+        stored = project()
+        repo.upsert_project(stored)
+        with pytest.raises(UnstorableTextError, match="text contains"):
+            repo.create_bid_draft(bid_draft(stored, text=f"Hello{bad} there"))
+        flagged = replace(bid_draft(stored), analysis=replace(analysis(), red_flags=(f"odd{bad}",)))
+        with pytest.raises(UnstorableTextError, match="red_flags contains"):
+            repo.create_bid_draft(flagged)
+        assert repo.dispositions([stored.id]) == {stored.id: Disposition.NEW}
+        assert written_rows(db) == (0, 0, 0, 0)
+
+    def test_a_purged_project_is_never_drafted(self, repo: Repository, db: Conn) -> None:
+        stored = project()
+        repo.upsert_project(stored)
+        reset_role(db)
+        as_role(db, "fa_maintenance")
+        db.execute(
+            "UPDATE projects SET title = NULL, purged_at = now() WHERE id = %s", (stored.id,)
+        )
+        reset_role(db)
+        as_role(db, "fa_drafter")
+        with pytest.raises(ProjectNotDraftableError):
+            repo.create_bid_draft(bid_draft(stored))
+        assert written_rows(db) == (0, 0, 0, 0)
+
+    def test_a_live_draft_from_the_laptop_blocks_a_runner_draft(
+        self, repo: Repository, db: Conn
+    ) -> None:
+        stored = project()
+        repo.upsert_project(stored)
+        reset_role(db)
+        insert_draft(db, stored.id, source="mcp")  # MCP drafts leave the disposition new
+        as_role(db, "fa_drafter")
+        with pytest.raises(DraftConflictError) as caught:
+            repo.create_bid_draft(bid_draft(stored))
+        assert type(caught.value) is DraftConflictError
+        assert repo.dispositions([stored.id]) == {stored.id: Disposition.NEW}
+        assert one(db, "SELECT count(*) FROM project_analyses") == (0,)
+
+    def test_a_draft_needs_a_positive_lifetime(self) -> None:
+        stored = project()
+        with pytest.raises(ValueError, match="ttl"):
+            NewBidDraft(
+                project_id=stored.id,
+                project_type=ProjectType.FIXED,
+                analysis=analysis(),
+                policy=bid_draft(stored).policy,
+                period_days=5,
+                text="text",
+                injection_flag=False,
+                ttl=timedelta(0),
+                trace_id="trace-1",
+            )
+
+    def test_pending_drafts_are_exactly_those_that_may_spend_a_bid(
+        self, repo: Repository, db: Conn
+    ) -> None:
+        drafts: dict[str, str] = {}
+        for offset, status in enumerate(PATHS):
+            stored = project(id=40810453 + offset)
+            repo.upsert_project(stored)
+            drafts[status] = repo.create_bid_draft(bid_draft(stored)).draft_id
+        reset_role(db)
+        for status, draft_id in drafts.items():
+            content_hash = one(
+                db, "SELECT content_hash FROM draft_revisions WHERE draft_id = %s", (draft_id,)
+            )[0]
+            if PATHS[status][:1] == ["approved"]:
+                db.execute(
+                    "INSERT INTO approvals (draft_id, rev, content_hash, telegram_user_id,"
+                    " telegram_update_id, github_run_id) VALUES (%s, 1, %s, 1, 1, 1)",
+                    (draft_id, content_hash),
+                )
+            for step in PATHS[status]:
+                db.execute("UPDATE drafts SET status = %s WHERE id = %s", (step, draft_id))
+        as_role(db, "fa_drafter")
+        # awaiting_approval, approved, submitting and submit_unknown; not submitted,
+        # failed, rejected, expired or cancelled.
+        assert repo.drafts_pending() == 4
+
+    def test_the_daily_count_includes_drafts_from_the_given_moment(
+        self, repo: Repository, db: Conn
+    ) -> None:
+        stored = project()
+        repo.upsert_project(stored)
+        repo.create_bid_draft(bid_draft(stored))
+        (now,) = one(db, "SELECT now()")
+        assert repo.drafts_created_since(now) == 1
+        assert repo.drafts_created_since(now + timedelta(microseconds=1)) == 0
+        with pytest.raises(ValueError, match="timezone"):
+            repo.drafts_created_since(now.replace(tzinfo=None))
+
+
+class TestAuditAndRuns:
+    def test_audit_details_refuse_free_text(self, repo: Repository, db: Conn) -> None:
+        with pytest.raises(ValueError, match="free text"):
+            repo.record_audit("note", details={"title": "Python scraper for product pages"})
+        with pytest.raises(ValueError, match="dict"):
+            repo.record_audit("note", details={"nested": {"a": 1}})
+        with pytest.raises(ValueError, match="event"):
+            repo.record_audit("client said hello")
+        with pytest.raises(ValueError, match="trace_id"):
+            repo.record_audit("note", trace_id="free text trace")
+        repo.record_audit("note", details={"hash": "ab" * 32, "amounts": [1, 2], "ok": True})
+        assert one(db, "SELECT count(*) FROM audit_log WHERE event = 'note'") == (1,)
+
+    def test_a_fresh_database_is_running_with_no_watermark(self, repo: Repository) -> None:
+        state = repo.runtime_state()
+        assert (state.paused, state.pause_reason, state.last_discovery_watermark) == (
+            False,
+            None,
+            None,
+        )
+
+    def test_the_watermark_only_moves_forward(self, repo: Repository) -> None:
+        later = datetime(2026, 11, 10, 12, tzinfo=UTC)
+        repo.advance_watermark(later)
+        repo.advance_watermark(later - timedelta(hours=1))
+        assert repo.runtime_state().last_discovery_watermark == later
+        repo.advance_watermark(later + timedelta(minutes=5))
+        assert repo.runtime_state().last_discovery_watermark == later + timedelta(minutes=5)
+
+    def test_a_naive_watermark_is_refused(self, repo: Repository) -> None:
+        with pytest.raises(ValueError, match="timezone"):
+            repo.advance_watermark(datetime(2026, 11, 10, 12))
+
+    def test_a_run_is_recorded_once(self, repo: Repository, db: Conn) -> None:
+        run_id = repo.start_run(RunKind.HOURLY, 42)
+        summary = RunSummary("ok", False, 20, 8, 1, 1500, "store:23514")
+        repo.finish_run(run_id, summary)
+        assert one(
+            db,
+            "SELECT kind, github_run_id, outcome, projects_seen, drafts_created, error,"
+            " finished_at IS NOT NULL FROM runs WHERE id = %s",
+            (run_id,),
+        ) == ("hourly", 42, "ok", 20, 1, "store:23514", True)
+        with pytest.raises(LookupError, match="already finished"):
+            repo.finish_run(run_id, summary)
+
+    @pytest.mark.parametrize("error", ["", "Failing row contains (acme)", "x" * 129])
+    def test_a_run_error_must_be_a_code(self, error: str) -> None:
+        with pytest.raises(ValueError, match="free text"):
+            RunSummary("failed", False, 0, 0, 0, 0, error)

@@ -151,12 +151,15 @@ def apply_policy(
     _validate_amount(suggested_amount, "suggested amount")
     bounds = price_bounds(ctx, pricing, est_hours_low)
     adjustments: list[str] = []
+    # The suggestion is logged in cents: its decimal places are unbounded, and the
+    # adjustment is stored in audit details, which hold short codes only.
+    logged = suggested_amount.quantize(CENT, rounding=ROUND_HALF_UP)
     if suggested_amount < bounds.floor:
         amount = bounds.floor
-        adjustments.append(f"raised_to_floor:{suggested_amount}->{bounds.floor}")
+        adjustments.append(f"raised_to_floor:{logged}->{bounds.floor}")
     elif suggested_amount > bounds.ceiling:
         amount = bounds.ceiling
-        adjustments.append(f"lowered_to_ceiling:{suggested_amount}->{bounds.ceiling}")
+        adjustments.append(f"lowered_to_ceiling:{logged}->{bounds.ceiling}")
     else:
         # Bounds are whole cents, so rounding a value inside them stays inside them.
         amount = suggested_amount.quantize(CENT, rounding=ROUND_HALF_UP)

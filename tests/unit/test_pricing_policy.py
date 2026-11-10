@@ -73,12 +73,17 @@ class TestApplyPolicy:
     def test_suggestion_below_floor_is_raised_and_recorded(self) -> None:
         result = apply_policy(D(80), fixed_usd(), PRICING, est_hours_low=D(4))
         assert result.amount == D("100.00")
-        assert result.adjustments == ("raised_to_floor:80->100.00",)  # raw suggestion kept
+        assert result.adjustments == ("raised_to_floor:80.00->100.00",)
 
     def test_suggestion_above_ceiling_is_lowered_and_recorded(self) -> None:
         result = apply_policy(D(900), fixed_usd(), PRICING, est_hours_low=D(4))
         assert result.amount == D("375.00")
-        assert result.adjustments == ("lowered_to_ceiling:900->375.00",)
+        assert result.adjustments == ("lowered_to_ceiling:900.00->375.00",)
+
+    def test_adjustments_stay_short_whatever_the_suggestion_precision(self) -> None:
+        # The LLM controls the digits; audit details hold codes of at most 128 chars.
+        result = apply_policy(D("1." + "1" * 120), fixed_usd(), PRICING, est_hours_low=D(4))
+        assert result.adjustments == ("raised_to_floor:1.11->100.00",)
 
     def test_amount_is_rounded_half_up_to_cents(self) -> None:
         assert apply_policy(D("150.005"), fixed_usd(), PRICING, D(4)).amount == D("150.01")

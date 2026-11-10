@@ -1,0 +1,727 @@
+"""Data access for discovery and drafting (spec sections 4.5 and 5).
+
+Every method runs on a connection the caller opened as the runner's login
+(``fa_drafter``); the grants of 0001 and the guards of 0002 decide what it may
+do, so this module never tries to enforce what the database already refuses.
+
+Every method runs in its own transaction (a savepoint when the caller already has
+one open), so one failed statement never poisons the rest of a run. Database
+errors leave as ``StoreError`` carrying only the operation, sqlstate and
+constraint name: psycopg's own message quotes the failing row, which holds client
+text that must not reach logs or ``runs.error`` (spec sections 5 and 9).
+
+Decide, submit, token and reconcile access arrive with the services that need
+them (spec delivery plan items 9 to 12).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable, Collection
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from enum import StrEnum
+from typing import Any, LiteralString, cast
+
+import psycopg
+from psycopg import errors
+
+from freelancer_agent.domain.content_hash import ApprovedContent, normalize_text
+from freelancer_agent.domain.dispositions import Disposition
+from freelancer_agent.domain.money import exact_minor, rounded_minor
+from freelancer_agent.domain.pricing_policy import PolicyResult, ProjectType
+from freelancer_agent.domain.selection import SkipReason
+from freelancer_agent.domain.transitions import DraftStatus
+from freelancer_agent.freelancer.schemas import Project
+
+Connection = psycopg.Connection[Any]
+
+LIVE_BID_INDEX = "drafts_one_live_bid_per_project_idx"
+
+# Drafts that may still spend a bid, or may already have spent one the live
+# allowance does not show yet. Counting the uncertain ones too keeps the bid
+# budget conservative: with six bids a month an overspend costs far more than a
+# skipped draft.
+BID_SPENDING_STATUSES = (
+    DraftStatus.AWAITING_APPROVAL,
+    DraftStatus.APPROVED,
+    DraftStatus.SUBMITTING,
+    DraftStatus.SUBMIT_UNKNOWN,
+)
+
+# Audit details and run errors hold codes, ids, hashes, amounts and decisions,
+# never free text (spec section 5): strings are limited to this shape.
+_CODE = re.compile(r"^[A-Za-z0-9_.:>+-]{0,128}$")
+
+
+@dataclass(frozen=True, slots=True)
+class _Failure:
+    """What may be kept of a failed operation: names and codes, never values."""
+
+    error_class: str
+    sqlstate: str | None = None
+    constraint: str | None = None
+    table: str | None = None
+    column: str | None = None
+    # Only for connection level errors without a sqlstate (a dropped connection,
+    # an SSL failure): the known phrases from CONNECTION_PHRASES found in the
+    # message, never the message itself.
+    detail: str | None = None
+
+
+class StoreError(Exception):
+    """A database operation failed; carries no row content and no chained error.
+
+    The underlying error is dropped, not only hidden, because PostgreSQL quotes
+    the failing row in its message and Python keeps it reachable through
+    ``__context__`` otherwise.
+    """
+
+    def __init__(self, operation: str, failure: _Failure) -> None:
+        super().__init__(
+            f"{operation} failed ({failure.error_class}, sqlstate {failure.sqlstate},"
+            f" constraint {failure.constraint}, table {failure.table},"
+            f" column {failure.column})" + ("" if failure.detail is None else f": {failure.detail}")
+        )
+        self.operation = operation
+        self.error_class = failure.error_class
+        self.sqlstate = failure.sqlstate
+        self.constraint = failure.constraint
+        self.table = failure.table
+        self.column = failure.column
+        self.detail = failure.detail
+
+
+class UnstorableTextError(ValueError):
+    """Model output holds characters PostgreSQL cannot store: a rejected generation."""
+
+
+class DraftConflictError(Exception):
+    """The project already has a live or sent bid draft."""
+
+
+class ProjectNotDraftableError(DraftConflictError):
+    """The project is no longer ``new``, or its currency or type differ from the draft."""
+
+
+class RunKind(StrEnum):
+    HOURLY = "hourly"
+    EVENT = "event"
+    RECONCILE = "reconcile"
+    MCP_TASK = "mcp_task"
+
+
+@dataclass(frozen=True, slots=True)
+class ClientRecord:
+    id: int
+    username: str | None
+    country: str | None
+    rating: Decimal | None
+    review_count: int | None
+    payment_verified: bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class AnalysisRecord:
+    """Triage and value analysis; worth is in minor units of the project currency."""
+
+    fit_score: int
+    skill_overlap: Decimal
+    est_hours_low: Decimal | None
+    est_hours_high: Decimal | None
+    complexity: str | None
+    worth_low_minor: int | None
+    worth_high_minor: int | None
+    budget_realism: str | None
+    competition_summary: str | None
+    red_flags: tuple[str, ...]
+    prompt_versions: str
+
+
+@dataclass(frozen=True, slots=True)
+class NewBidDraft:
+    """Everything step 11 persists for one runner bid draft."""
+
+    project_id: int
+    project_type: ProjectType
+    analysis: AnalysisRecord
+    policy: PolicyResult
+    period_days: int
+    text: str
+    injection_flag: bool
+    ttl: timedelta
+    trace_id: str
+
+    def __post_init__(self) -> None:
+        if self.ttl <= timedelta(0):
+            raise ValueError("ttl must be positive")
+
+
+@dataclass(frozen=True, slots=True)
+class CreatedDraft:
+    draft_id: str
+    analysis_id: str
+    content_hash: str
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeState:
+    paused: bool
+    pause_reason: str | None
+    last_discovery_watermark: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class RunSummary:
+    """``outcome`` and ``error`` are codes (for example ``store:23514``), never messages."""
+
+    outcome: str
+    capped: bool
+    projects_seen: int
+    projects_triaged: int
+    drafts_created: int
+    llm_cost_usd_micros: int
+    error: str | None
+
+    def __post_init__(self) -> None:
+        for name, value in (("outcome", self.outcome), ("error", self.error)):
+            if value is not None and not (value and _CODE.fullmatch(value)):
+                raise ValueError(f"{name} must be a short code, not free text")
+
+
+def _check_audit_value(value: object) -> None:
+    if value is None or isinstance(value, bool | int):
+        return
+    if isinstance(value, str):
+        if not _CODE.fullmatch(value):
+            raise ValueError("audit details may hold codes, ids and hashes, not free text")
+        return
+    if isinstance(value, list | tuple):
+        for item in cast("list[object] | tuple[object, ...]", value):
+            _check_audit_value(item)
+        return
+    raise ValueError(f"audit details may not hold {type(value).__name__} values")
+
+
+def _check_code(value: str, name: str) -> None:
+    if not value or not _CODE.fullmatch(value):
+        raise ValueError(f"{name} must be a short code, not free text")
+
+
+def _check_audit_details(details: dict[str, object]) -> None:
+    for key, value in details.items():
+        _check_audit_value(key)
+        _check_audit_value(value)
+
+
+# Connection level errors carry libpq's buffer, which may also hold a server
+# error from the same query (and server errors quote rows, in any language, with
+# or without a severity label, which psycopg strips). Filtering that text can
+# always miss a shape, so the detail is built only from these fixed phrases of
+# libpq, psycopg and the operating system: it can never contain anything else.
+CONNECTION_PHRASES = (
+    "the connection is closed",
+    "the connection is lost",
+    "connection socket closed",
+    "no connection to the server",
+    "server closed the connection unexpectedly",
+    "SSL connection has been closed unexpectedly",
+    "SSL SYSCALL error",
+    "EOF detected",
+    # OpenSSL 3 reports an abrupt close (for example by a proxy) this way.
+    "unexpected eof while reading",
+    "decryption failed or bad record mac",
+    "could not receive data from server",
+    "could not send data to server",
+    "lost synchronization with server",
+    "timeout expired",
+    # Socket error texts: the operating system's on Linux, libpq's own table on
+    # Windows (which uses these words for the Winsock codes); Broken pipe occurs
+    # only on Linux, since Winsock has no EPIPE.
+    "Connection reset by peer",
+    "Connection refused",
+    "Connection timed out",
+    "Broken pipe",
+    "Software caused connection abort",
+)
+
+
+def connection_detail(message: str) -> str | None:
+    """The known connection phrases found in ``message``, or None if there are none.
+
+    Only constants from ``CONNECTION_PHRASES`` are ever returned, so the result
+    cannot carry row data whatever the message holds; an unknown wording loses
+    the diagnostic, never leaks it.
+    """
+    found = [phrase for phrase in CONNECTION_PHRASES if phrase in message]
+    return "; ".join(found) or None
+
+
+def _require_aware(moment: datetime, name: str) -> None:
+    if moment.tzinfo is None:
+        raise ValueError(f"{name} must be timezone aware")
+
+
+def _storable(text: str | None) -> str | None:
+    """Client text PostgreSQL can store: no NUL characters and no lone surrogates.
+
+    Both arrive validly through JSON; either would make the row unstorable, so the
+    project could never be skipped or deduplicated and every run would retry it.
+    """
+    if text is None:
+        return None
+    without_nul = text.replace("\x00", "")
+    return without_nul.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+
+def _require_storable(value: str | None, name: str) -> None:
+    """Refuse model output PostgreSQL cannot store, instead of rewriting it.
+
+    The proposal text is what the owner approves by hash, so it is never altered
+    after the fact; the caller decides what to do with an unusable generation.
+    """
+    if value is not None and _storable(value) != value:
+        raise UnstorableTextError(f"{name} contains NUL or unpaired surrogate characters")
+
+
+_SKIPPED = frozenset({Disposition.SKIPPED_FILTER, Disposition.SKIPPED_LOW_FIT})
+
+
+class Repository:
+    def __init__(self, connection: Connection) -> None:
+        self._db = connection
+
+    def _run[T](self, operation: str, work: Callable[[], T]) -> T:
+        """Run ``work`` in its own savepoint and translate database failures.
+
+        The ``StoreError`` is raised after the ``try`` statement, where no exception
+        is being handled, so it carries no ``__context__``: the original error and
+        its message (which quotes the failing row) are gone, not only hidden.
+        """
+        failure: _Failure | None = None
+        try:
+            with self._db.transaction():
+                return work()
+            # Reached only if the block swallowed psycopg.Rollback, which no work
+            # raises; fail loudly rather than return nothing.
+            raise RuntimeError(f"{operation} was rolled back without a result")
+        except psycopg.Error as exc:
+            diag = exc.diag
+            if isinstance(exc, errors.UniqueViolation) and diag.constraint_name == LIVE_BID_INDEX:
+                failure = _Failure("live_bid_conflict")
+            else:
+                connection_level = exc.sqlstate is None and isinstance(
+                    exc, psycopg.OperationalError | psycopg.InterfaceError
+                )
+                failure = _Failure(
+                    type(exc).__name__,
+                    exc.sqlstate,
+                    diag.constraint_name,
+                    diag.table_name,
+                    diag.column_name,
+                    connection_detail(str(exc)) if connection_level else None,
+                )
+        except UnicodeError as exc:  # parameter adaptation; the message quotes the value
+            failure = _Failure(type(exc).__name__)
+        if failure.error_class == "live_bid_conflict":
+            raise DraftConflictError("the project already has a live bid draft")
+        raise StoreError(operation, failure)
+
+    # Discovery -------------------------------------------------------------
+
+    def upsert_project(self, project: Project, client: ClientRecord | None = None) -> None:
+        """Store or refresh a fetched project and, optionally, its client.
+
+        A refresh updates what the API reports but never the runner's decision
+        (disposition, skip reason) or when the project was first seen. A purged
+        project gets back neither its text nor its client, and its client row is
+        not written, so a refetch cannot undo a purge or an erasure.
+        """
+        params = self._project_params(project)
+
+        def work() -> None:
+            row = self._db.execute(
+                "SELECT purged_at IS NOT NULL FROM projects WHERE id = %s FOR UPDATE",
+                (project.id,),
+            ).fetchone()
+            purged = row is not None and bool(row[0])
+            client_id = None
+            if client is not None and not purged:
+                self._upsert_client(client)
+                client_id = client.id
+            self._db.execute(
+                "INSERT INTO projects (id, client_id, title, description, type,"
+                " budget_min_minor, budget_max_minor, currency, exchange_rate, skill_ids,"
+                " bid_count, bid_avg_minor, submitted_at, status)"
+                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+                " ON CONFLICT (id) DO UPDATE SET"
+                " client_id = CASE WHEN projects.purged_at IS NULL"
+                "   THEN coalesce(EXCLUDED.client_id, projects.client_id) END,"
+                " title = CASE WHEN projects.purged_at IS NULL THEN EXCLUDED.title END,"
+                " description = CASE WHEN projects.purged_at IS NULL"
+                "   THEN EXCLUDED.description END,"
+                " type = EXCLUDED.type, budget_min_minor = EXCLUDED.budget_min_minor,"
+                " budget_max_minor = EXCLUDED.budget_max_minor, currency = EXCLUDED.currency,"
+                " exchange_rate = EXCLUDED.exchange_rate, skill_ids = EXCLUDED.skill_ids,"
+                " bid_count = EXCLUDED.bid_count, bid_avg_minor = EXCLUDED.bid_avg_minor,"
+                " submitted_at = EXCLUDED.submitted_at, status = EXCLUDED.status,"
+                " fetched_at = now()",
+                (project.id, client_id, *params),
+            )
+
+        self._run("upsert project", work)
+
+    @staticmethod
+    def _project_params(project: Project) -> tuple[object, ...]:
+        """Column values after ``id`` and ``client_id``; a figure no column can hold
+        is a ``StoreError`` like any other unstorable value."""
+        budget_max = project.budget.maximum
+        bid_avg = project.bid_stats.bid_avg
+        # Failures are recorded and raised after the try statements, so the
+        # StoreError carries no chained error (the same rule as in _run).
+        problem: str | None = None
+        minors: tuple[int, int | None, int | None] = (0, None, None)
+        try:
+            minors = (
+                rounded_minor(project.budget.minimum),
+                # The API guarantees a positive maximum; one below half a cent
+                # would round to 0, which the schema refuses.
+                None if budget_max is None else max(1, rounded_minor(budget_max)),
+                None if bid_avg is None else rounded_minor(bid_avg),
+            )
+        except ValueError:
+            problem = "amount_out_of_range"
+        submitted_at = None
+        try:
+            submitted_at = datetime.fromtimestamp(project.time_submitted, UTC)
+        except (OverflowError, OSError, ValueError):  # platform dependent for huge values
+            problem = problem or "time_out_of_range"
+        if problem is not None:
+            raise StoreError("upsert project", _Failure(problem))
+        return (
+            _storable(project.title),
+            _storable(project.description),
+            project.type,
+            minors[0],
+            minors[1],
+            project.currency.code,
+            project.currency.exchange_rate,
+            [job.id for job in project.jobs],
+            project.bid_stats.bid_count,
+            minors[2],
+            submitted_at,
+            project.status,
+        )
+
+    def _upsert_client(self, client: ClientRecord) -> None:
+        self._db.execute(
+            "INSERT INTO clients (id, username, country, rating, review_count,"
+            " payment_verified, fetched_at) VALUES (%s, %s, %s, %s, %s, %s, now())"
+            " ON CONFLICT (id) DO UPDATE SET username = EXCLUDED.username,"
+            " country = EXCLUDED.country, rating = EXCLUDED.rating,"
+            " review_count = EXCLUDED.review_count,"
+            " payment_verified = EXCLUDED.payment_verified, fetched_at = now()",
+            (
+                client.id,
+                _storable(client.username),
+                client.country,
+                client.rating,
+                client.review_count,
+                client.payment_verified,
+            ),
+        )
+
+    def dispositions(self, project_ids: Collection[int]) -> dict[int, Disposition]:
+        """The stored disposition of each known project among ``project_ids``."""
+        if not project_ids:
+            return {}
+        rows = self._run(
+            "read dispositions",
+            lambda: self._db.execute(
+                "SELECT id, disposition FROM projects WHERE id = ANY(%s)", (list(project_ids),)
+            ).fetchall(),
+        )
+        return {project_id: Disposition(value) for project_id, value in rows}
+
+    def set_disposition(
+        self, project_id: int, disposition: Disposition, skip_reason: SkipReason | None = None
+    ) -> None:
+        if skip_reason is not None and disposition not in _SKIPPED:
+            raise ValueError("a skip reason belongs only to a skipped disposition")
+        updated = self._run(
+            "set disposition",
+            lambda: (
+                self._db.execute(
+                    "UPDATE projects SET disposition = %s, skip_reason = %s WHERE id = %s",
+                    (
+                        disposition.value,
+                        None if skip_reason is None else skip_reason.value,
+                        project_id,
+                    ),
+                ).rowcount
+            ),
+        )
+        if updated != 1:
+            raise LookupError(f"project {project_id} is not stored")
+
+    # Bid allowance ---------------------------------------------------------
+
+    def drafts_pending(self) -> int:
+        """Bid drafts that may still spend a bid (``BID_SPENDING_STATUSES``)."""
+        return self._count(
+            "count pending drafts",
+            "SELECT count(*) FROM drafts WHERE kind = 'bid' AND status = ANY(%s)",
+            ([status.value for status in BID_SPENDING_STATUSES],),
+        )
+
+    def drafts_created_since(self, since: datetime) -> int:
+        """Runner drafts created at or after ``since`` (the daily cap)."""
+        _require_aware(since, "since")
+        return self._count(
+            "count drafts created",
+            "SELECT count(*) FROM drafts WHERE source = 'runner' AND created_at >= %s",
+            (since,),
+        )
+
+    # Drafting --------------------------------------------------------------
+
+    def create_bid_draft(self, new: NewBidDraft) -> CreatedDraft:
+        """Persist analysis, draft, revision 1, disposition and audit together.
+
+        The project must still be ``new``, unpurged, and have the draft's currency
+        and type; the first statement checks that and locks the project row until
+        commit, so a decision or a refresh made since the runner chose it is never
+        overwritten and the stored price always matches the stored project. Creates
+        no approval tokens: those are minted only when a card is sent.
+
+        Raises, before writing anything, ``UnstorableTextError`` when the model
+        output holds NUL or unpaired surrogates (treat it as a rejected generation)
+        and ``ValueError`` for other invalid input (a caller bug); then
+        ``ProjectNotDraftableError`` or ``DraftConflictError`` when the project can
+        no longer get a runner draft, and ``StoreError`` for database failures.
+        """
+        text = normalize_text(new.text)
+        policy = new.policy
+        hours = policy.bounds.hours_used if new.project_type is ProjectType.FIXED else None
+        adjustments = list(policy.adjustments)
+        details: dict[str, object] = {
+            "rev": 1,
+            "amount_minor": exact_minor(policy.amount),
+            "currency": policy.currency,
+            "period_days": new.period_days,
+            "adjustments": adjustments,
+        }
+        _check_audit_details(details)
+        _check_code(new.trace_id, "trace_id")
+        analysis = new.analysis
+        for name, value in (
+            ("text", text),
+            ("complexity", analysis.complexity),
+            ("budget_realism", analysis.budget_realism),
+            ("competition_summary", analysis.competition_summary),
+            ("prompt_versions", analysis.prompt_versions),
+            *(("red_flags", flag) for flag in analysis.red_flags),
+        ):
+            _require_storable(value, name)
+
+        def work() -> CreatedDraft:
+            claimed = self._db.execute(
+                "UPDATE projects SET disposition = 'drafted' WHERE id = %s"
+                " AND disposition = 'new' AND purged_at IS NULL"
+                " AND currency = %s AND type = %s RETURNING id",
+                (new.project_id, policy.currency, new.project_type.value),
+            ).fetchone()
+            if claimed is None:
+                raise ProjectNotDraftableError(
+                    f"project {new.project_id} is not new, is purged, or its currency or"
+                    " type differs from the draft"
+                )
+            analysis_id = self._insert_analysis(new)
+            draft_id = self._scalar(
+                "INSERT INTO drafts (kind, project_id, source, injection_flag, expires_at)"
+                " VALUES ('bid', %s, 'runner', %s, now() + %s) RETURNING id::text",
+                (new.project_id, new.injection_flag, new.ttl),
+            )
+            content_hash = ApprovedContent(
+                kind="bid",
+                target_id=new.project_id,
+                draft_id=draft_id,
+                rev=1,
+                amount=policy.amount,
+                currency=policy.currency,
+                period_days=new.period_days,
+                text=text,
+            ).content_hash()
+            self._db.execute(
+                "INSERT INTO draft_revisions (draft_id, rev, amount_minor, currency,"
+                " period_days, text, content_hash, author, floor_minor, ceiling_minor,"
+                " exchange_rate, hours_low_clamped, policy_adjustments)"
+                " VALUES (%s, 1, %s, %s, %s, %s, %s, 'llm', %s, %s, %s, %s, %s)",
+                (
+                    draft_id,
+                    exact_minor(policy.amount),
+                    policy.currency,
+                    new.period_days,
+                    text,
+                    content_hash,
+                    exact_minor(policy.bounds.floor),
+                    exact_minor(policy.bounds.ceiling),
+                    policy.usd_per_unit,
+                    hours,
+                    json.dumps(adjustments),
+                ),
+            )
+            self._insert_audit(
+                "draft_created",
+                draft_id,
+                new.project_id,
+                new.trace_id,
+                {**details, "content_hash": content_hash},
+            )
+            return CreatedDraft(
+                draft_id=draft_id, analysis_id=analysis_id, content_hash=content_hash
+            )
+
+        return self._run("create bid draft", work)
+
+    def _insert_analysis(self, new: NewBidDraft) -> str:
+        analysis = new.analysis
+        return self._scalar(
+            "INSERT INTO project_analyses (project_id, fit_score, skill_overlap,"
+            " est_hours_low, est_hours_high, complexity, worth_low_minor, worth_high_minor,"
+            " budget_realism, competition_summary, red_flags, prompt_versions, trace_id)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id::text",
+            (
+                new.project_id,
+                analysis.fit_score,
+                analysis.skill_overlap,
+                analysis.est_hours_low,
+                analysis.est_hours_high,
+                analysis.complexity,
+                analysis.worth_low_minor,
+                analysis.worth_high_minor,
+                analysis.budget_realism,
+                analysis.competition_summary,
+                list(analysis.red_flags),
+                analysis.prompt_versions,
+                new.trace_id,
+            ),
+        )
+
+    # Audit -----------------------------------------------------------------
+
+    def record_audit(
+        self,
+        event: str,
+        *,
+        draft_id: str | None = None,
+        project_id: int | None = None,
+        trace_id: str | None = None,
+        details: dict[str, object] | None = None,
+    ) -> None:
+        """Append an audit row. The database sets the actor from the login's group.
+
+        ``event``, ``trace_id`` and ``details`` may hold codes, ids, hashes,
+        numbers and lists of them only; anything that could be free text is refused.
+        """
+        _check_code(event, "event")
+        if trace_id is not None:
+            _check_code(trace_id, "trace_id")
+        _check_audit_details(details or {})
+        self._run(
+            "record audit",
+            lambda: self._insert_audit(event, draft_id, project_id, trace_id, details or {}),
+        )
+
+    def _insert_audit(
+        self,
+        event: str,
+        draft_id: str | None,
+        project_id: int | None,
+        trace_id: str | None,
+        details: dict[str, object],
+    ) -> None:
+        self._db.execute(
+            "INSERT INTO audit_log (actor, event, draft_id, project_id, trace_id, details)"
+            " VALUES ('runner', %s, %s, %s, %s, %s)",
+            (event, draft_id, project_id, trace_id, json.dumps(details)),
+        )
+
+    # Runtime state and runs ------------------------------------------------
+
+    def runtime_state(self) -> RuntimeState:
+        row = self._run(
+            "read runtime state",
+            lambda: self._db.execute(
+                "SELECT paused, pause_reason, last_discovery_watermark FROM runtime_state"
+                " WHERE id = 1"
+            ).fetchone(),
+        )
+        if row is None:
+            raise LookupError("runtime_state has no row; run the migrations")
+        return RuntimeState(paused=row[0], pause_reason=row[1], last_discovery_watermark=row[2])
+
+    def advance_watermark(self, to: datetime) -> None:
+        """Move the discovery watermark forward; an older value is ignored."""
+        _require_aware(to, "the watermark")
+        self._run(
+            "advance watermark",
+            lambda: self._db.execute(
+                "UPDATE runtime_state SET last_discovery_watermark = %s WHERE id = 1"
+                " AND (last_discovery_watermark IS NULL OR last_discovery_watermark < %s)",
+                (to, to),
+            ),
+        )
+
+    def start_run(self, kind: RunKind, github_run_id: int | None) -> str:
+        return self._run(
+            "start run",
+            lambda: self._scalar(
+                "INSERT INTO runs (kind, github_run_id) VALUES (%s, %s) RETURNING id::text",
+                (kind.value, github_run_id),
+            ),
+        )
+
+    def finish_run(self, run_id: str, summary: RunSummary) -> None:
+        updated = self._run(
+            "finish run",
+            lambda: (
+                self._db.execute(
+                    "UPDATE runs SET finished_at = now(), outcome = %s, capped = %s,"
+                    " projects_seen = %s, projects_triaged = %s, drafts_created = %s,"
+                    " llm_cost_usd_micros = %s, error = %s WHERE id = %s AND finished_at IS NULL",
+                    (
+                        summary.outcome,
+                        summary.capped,
+                        summary.projects_seen,
+                        summary.projects_triaged,
+                        summary.drafts_created,
+                        summary.llm_cost_usd_micros,
+                        summary.error,
+                        run_id,
+                    ),
+                ).rowcount
+            ),
+        )
+        if updated != 1:
+            raise LookupError(f"run {run_id} does not exist or already finished")
+
+    # Helpers ---------------------------------------------------------------
+
+    def _count(self, operation: str, query: LiteralString, params: tuple[object, ...]) -> int:
+        value = self._run(operation, lambda: self._first(query, params))
+        if not isinstance(value, int):
+            raise TypeError(f"expected an integer count, got {type(value).__name__}")
+        return value
+
+    def _scalar(self, query: LiteralString, params: tuple[object, ...]) -> str:
+        return str(self._first(query, params))
+
+    def _first(self, query: LiteralString, params: tuple[object, ...]) -> object:
+        """First column of the one row that count(*) or INSERT ... RETURNING yields."""
+        row = self._db.execute(query, params).fetchone()
+        if row is None:
+            raise RuntimeError("the statement returned no row")
+        return row[0]
