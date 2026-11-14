@@ -26,7 +26,13 @@ from freelancer_agent.llm.policy import (
     worst_case_input_tokens,
 )
 from freelancer_agent.llm.service import CallContext, LLMService, RoleModel, Timing
-from freelancer_agent.llm.types import BudgetExceededError, LlmCallRecord, LLMUnavailableError, Role
+from freelancer_agent.llm.types import (
+    MAX_TOKEN_COUNT,
+    BudgetExceededError,
+    LlmCallRecord,
+    LLMUnavailableError,
+    Role,
+)
 from freelancer_agent.store.repository import Repository
 from tests.fixtures.anthropic_stub import Reply, StubAnthropic, api_error, message
 from tests.fixtures.postgres import as_role
@@ -125,6 +131,17 @@ class TestSuccess:
         # 1000 input tokens at 0.10 and 200 output tokens at 0.50 USD per million.
         assert (result.role, result.attempts, result.cost_usd_micros) == (Role.TRIAGE, 1, 200)
         assert logged(db) == [("triage", TRIAGE_MODEL, "ok", None, 1000, 200, 200)]
+
+    def test_the_largest_token_count_the_log_can_hold_is_recorded(
+        self, anthropic_stub: StubAnthropic, repo: Repository, db: Conn, sleeps: Sleeps
+    ) -> None:
+        anthropic_stub.reply(
+            TRIAGE_MODEL,
+            Reply(body=message(VALID, model=TRIAGE_MODEL, usage=(MAX_TOKEN_COUNT, 200))),
+        )
+        assert call(service(anthropic_stub, repo, sleeps)).fit_score == 82
+        (row,) = logged(db)
+        assert row[2:6] == ("ok", None, MAX_TOKEN_COUNT, 200)
         row = db.execute("SELECT trace_id, prompt_version, provider FROM llm_calls").fetchone()
         assert row == ("trace-1", "triage@1", "anthropic")
 
@@ -408,6 +425,9 @@ class TestNoRetry:
             Reply(raw=b"<html>gateway</html>", headers={"Content-Type": "text/html"}),
             Reply(body={}),
             Reply(body={**message(VALID, model=TRIAGE_MODEL), "usage": {"input_tokens": -5}}),
+            # Counts the integer columns of llm_calls cannot hold.
+            Reply(body=message(VALID, model=TRIAGE_MODEL, usage=(MAX_TOKEN_COUNT + 1, 200))),
+            Reply(body=message(VALID, model=TRIAGE_MODEL, usage=(1000, 10**19))),
             # Labelled JSON but not JSON: the SDK raises a plain JSONDecodeError.
             Reply(raw=b""),
             Reply(raw=b'{"id": "msg_'),
@@ -422,6 +442,8 @@ class TestNoRetry:
             "html",
             "empty_json",
             "bad_usage",
+            "input_tokens_overflow",
+            "output_tokens_overflow",
             "empty_body",
             "cut_off_json",
             "garbage_json",

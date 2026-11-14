@@ -16,6 +16,10 @@ from typing import Any, Literal, Protocol, get_args
 
 _CODE = re.compile(r"^[a-z0-9_.:-]{1,64}$")
 
+# The llm_calls token columns are PostgreSQL integers; a reply reporting more
+# cannot be recorded, so adapters treat it as unreadable.
+MAX_TOKEN_COUNT = 2**31 - 1
+
 # What one attempt came to, as stored in llm_calls.outcome.
 Outcome = Literal["ok", "schema_invalid", "transient", "refusal", "truncated", "permanent"]
 OUTCOMES: frozenset[str] = frozenset(get_args(Outcome))

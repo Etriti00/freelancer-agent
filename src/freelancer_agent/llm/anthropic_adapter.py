@@ -29,6 +29,7 @@ from anthropic.types import Message, OutputConfigParam, TextBlock
 
 from freelancer_agent.config import ConfigError, ModelConfig
 from freelancer_agent.llm.types import (
+    MAX_TOKEN_COUNT,
     Completion,
     LLMError,
     PermanentLLMError,
@@ -215,7 +216,7 @@ def _unpack(response: object) -> _Reply | None:
     except (AttributeError, TypeError):
         return None
     counts = (usage.input_tokens, usage.output_tokens)
-    if not all(type(count) is int and count >= 0 for count in counts):
+    if not all(type(count) is int and 0 <= count <= MAX_TOKEN_COUNT for count in counts):
         return None
     return reply
 
