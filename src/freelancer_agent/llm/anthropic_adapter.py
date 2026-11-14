@@ -226,18 +226,34 @@ def _read(response: object) -> Completion | LLMError:
     if reply is None:
         # Possibly billed: the request reached the provider but nothing is readable.
         return PermanentLLMError("bad_response", maybe_billed=True)
-    usage, reason, details = reply.usage, reply.reason, reply.details
+    usage = reply.usage
+    stopped = _stop_failure(reply.reason, reply.details, usage)
+    if stopped is not None:
+        return stopped
+    text = next(
+        (getattr(block, "text", None) for block in reply.blocks if isinstance(block, TextBlock)),
+        None,
+    )
+    if not isinstance(text, str):
+        return PermanentLLMError("no_text", usage)
+    return Completion(text=text, usage=usage)
+
+
+def _stop_failure(reason: object, details: object, usage: Usage) -> LLMError | None:
+    """The failure a stop reason stands for, or None for a normal end_turn.
+
+    The SDK builds messages without validating them, so the reason may hold any
+    JSON type: it is used only once it is known to be a string.
+    """
+    if reason == "end_turn":
+        return None
+    if not isinstance(reason, str):
+        return PermanentLLMError("stop:other", usage)
     if reason == "refusal":
         return RefusalError(_refusal_code(details), usage)
     if reason in _TRUNCATED:
-        return TruncatedError(str(reason), usage)
-    if reason != "end_turn":
-        part = str(reason)
-        return PermanentLLMError(f"stop:{part if _CODE_PART.fullmatch(part) else 'other'}", usage)
-    text = next((block.text for block in reply.blocks if isinstance(block, TextBlock)), None)
-    if text is None:
-        return PermanentLLMError("no_text", usage)
-    return Completion(text=text, usage=usage)
+        return TruncatedError(reason, usage)
+    return PermanentLLMError(f"stop:{reason if _CODE_PART.fullmatch(reason) else 'other'}", usage)
 
 
 def _refusal_code(details: object) -> str:

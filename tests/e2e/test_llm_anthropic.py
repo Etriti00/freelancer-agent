@@ -329,6 +329,7 @@ def stopped(reason: str, **extra: Any) -> Reply:
 
 
 REFUSAL_DETAILS = {"type": "refusal", "category": "cyber", "explanation": "x"}
+ODD_STOP_REASONS: tuple[object, ...] = ([], {"a": 1}, None, 5, "Not A Code")
 
 
 class TestNoRetry:
@@ -345,11 +346,41 @@ class TestNoRetry:
                 ("truncated", "model_context_window_exceeded", 1000, 200, 200),
             ),
             NoRetryCase(stopped("pause_turn"), ("permanent", "stop:pause_turn", 1000, 200, 200)),
+            # The SDK does not validate field types, so a stop reason or a text
+            # can be any JSON value; the reported usage is still charged.
+            *(
+                NoRetryCase(
+                    Reply(body={**message(VALID, model=TRIAGE_MODEL), "stop_reason": odd}),
+                    ("permanent", "stop:other", 1000, 200, 200),
+                )
+                for odd in ODD_STOP_REASONS
+            ),
+            NoRetryCase(
+                Reply(
+                    body={
+                        **message(VALID, model=TRIAGE_MODEL),
+                        "content": [{"type": "text", "text": {"nested": 1}}],
+                    }
+                ),
+                ("permanent", "no_text", 1000, 200, 200),
+            ),
             NoRetryCase(
                 api_error(400, "invalid_request_error"), ("permanent", "http_400", None, None, 0)
             ),
         ],
-        ids=["refusal", "max_tokens", "context_window", "pause_turn", "bad_request"],
+        ids=[
+            "refusal",
+            "max_tokens",
+            "context_window",
+            "pause_turn",
+            "stop_list",
+            "stop_object",
+            "stop_null",
+            "stop_number",
+            "stop_free_text",
+            "text_not_a_string",
+            "bad_request",
+        ],
     )
     def test_a_failure_retrying_cannot_fix_goes_straight_to_the_fallback(
         self,
