@@ -425,6 +425,10 @@ The floor values shown are examples pending the owner's decision. The `caps.bid_
 
 ```python
 class ProviderAdapter(Protocol):  # one configured model; never retries
+    # The schema in the form this provider's structured output accepts. The
+    # service calls it once per role per call and passes the result to complete.
+    def wire_schema(self, json_schema: dict[str, Any]) -> dict[str, Any]: ...
+
     def complete(self, *, system: str, user: str, json_schema: dict[str, Any]) -> Completion: ...
 
 

@@ -479,6 +479,24 @@ class TestIsolation:
             llm.complete(Role.TRIAGE, system="s", user=user, schema=Triage, context=CONTEXT)
         assert anthropic_stub.requests == []
 
+    def test_a_prompt_that_cannot_be_sent_is_refused_without_a_call_or_a_charge(
+        self, anthropic_stub: StubAnthropic, repo: Repository, db: Conn, sleeps: Sleeps
+    ) -> None:
+        # Freelancer JSON can carry an unpaired surrogate; the request body is
+        # strict UTF-8, so such text can never be sent.
+        anthropic_stub.text(TRIAGE_MODEL, VALID)
+        llm = service(anthropic_stub, repo, sleeps)
+        with pytest.raises(ValueError, match="not valid UTF-8"):
+            llm.complete(
+                Role.TRIAGE,
+                system="s",
+                user="Project" + chr(0xD800),
+                schema=Triage,
+                context=CONTEXT,
+            )
+        assert anthropic_stub.requests == []
+        assert logged(db) == []
+
     def test_a_connection_that_never_opened_is_retried_but_not_charged(
         self, repo: Repository, db: Conn, sleeps: Sleeps
     ) -> None:

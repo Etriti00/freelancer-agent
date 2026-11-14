@@ -30,7 +30,22 @@ MAX_PROMPT_BYTES = 60_000
 
 
 def utf8_size(*texts: str) -> int:
-    return sum(len(text.encode("utf-8", "surrogatepass")) for text in texts)
+    """The UTF-8 size of ``texts``; text with an unpaired surrogate is refused.
+
+    Such text cannot be sent at all (the request body is strict UTF-8), so it is
+    rejected here, before any attempt. The error is raised after the loop so it
+    chains nothing: an encoding error carries the whole text it failed on.
+    """
+    total = 0
+    encodable = True
+    for text in texts:
+        try:
+            total += len(text.encode("utf-8"))
+        except UnicodeEncodeError:
+            encodable = False
+    if not encodable:
+        raise ValueError("the prompt is not valid UTF-8 (it has an unpaired surrogate)")
+    return total
 
 
 def json_schema_for(schema: type[BaseModel]) -> dict[str, Any]:
@@ -38,8 +53,9 @@ def json_schema_for(schema: type[BaseModel]) -> dict[str, Any]:
 
     Output models also forbid extra fields themselves, and the same Pydantic
     model validates every response, so constraints a provider cannot express in
-    its structured output are still enforced. A free form mapping field
-    (``dict[str, X]``) is refused: structured output would force it empty.
+    its structured output are still enforced. A free form mapping (a ``dict``
+    field of any value type, or a model that allows extra fields) is refused:
+    structured output would force it empty.
     """
     document = schema.model_json_schema()
     _close_objects(document)
@@ -50,7 +66,9 @@ def _close_objects(node: object) -> None:
     if isinstance(node, dict):
         mapping = cast(dict[str, Any], node)
         if mapping.get("type") == "object":
-            if isinstance(mapping.get("additionalProperties"), dict):
+            # Pydantic emits a schema for dict[str, X], true for dict[str, Any], a
+            # bare dict and extra="allow", and false or nothing for closed models.
+            if mapping.get("additionalProperties", False) is not False:
                 raise ValueError("output models cannot have free form mapping fields")
             mapping["additionalProperties"] = False
         for value in mapping.values():

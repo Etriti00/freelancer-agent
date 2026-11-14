@@ -16,6 +16,7 @@ change the endpoint, add headers that replace the key, or log full prompts.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -146,9 +147,10 @@ class AnthropicAdapter:
             return TransientLLMError(code, maybe_billed=True)
         except anthropic.APIStatusError as exc:
             return _status_failure(exc)
-        except (anthropic.APIError, ValueError):
-            # A 200 whose body is not a valid message; the SDK raises a plain
-            # JSONDecodeError (a ValueError) for a body that is not JSON at all.
+        except (anthropic.APIError, json.JSONDecodeError, UnicodeDecodeError):
+            # A 200 whose body is not a valid message; for a body that is not
+            # JSON or not UTF-8 the SDK raises the plain decoding error. Only
+            # response decoding is caught: anything else is a bug and surfaces.
             return PermanentLLMError("bad_response", maybe_billed=True)
 
 

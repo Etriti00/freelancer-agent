@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from typing import Any
 
 import pytest
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -18,6 +19,7 @@ from freelancer_agent.llm.policy import (
     declared_fields,
     json_schema_for,
     retry_wait_seconds,
+    utf8_size,
     worst_case_input_tokens,
 )
 from freelancer_agent.llm.service import build_role_models
@@ -57,12 +59,31 @@ class TestJsonSchema:
         assert frozenset({"score", "items", "note"}) == KNOWN
 
     def test_free_form_mapping_fields_are_refused(self) -> None:
-        class Tags(BaseModel):
+        class Typed(BaseModel):
             model_config = ConfigDict(extra="forbid")
             tags: dict[str, int]
 
-        with pytest.raises(ValueError, match="free form mapping"):
-            json_schema_for(Tags)
+        class Untyped(BaseModel):
+            model_config = ConfigDict(extra="forbid")
+            tags: dict[str, Any]
+
+        class Bare(BaseModel):
+            model_config = ConfigDict(extra="forbid")
+            tags: dict  # type: ignore[type-arg]  # the bare form is the case under test
+
+        class Open(BaseModel):
+            model_config = ConfigDict(extra="allow")
+            score: int
+
+        for model in (Typed, Untyped, Bare, Open):
+            with pytest.raises(ValueError, match="free form mapping"):
+                json_schema_for(model)
+
+    def test_a_model_without_extra_config_is_closed_not_refused(self) -> None:
+        class Plain(BaseModel):
+            score: int
+
+        assert json_schema_for(Plain)["additionalProperties"] is False
 
 
 class TestCorrection:
@@ -152,6 +173,13 @@ class TestBackoff:
 class TestWorstCase:
     def test_bounds_tokens_by_characters_plus_overhead(self) -> None:
         assert worst_case_input_tokens("abc", "de") == 1_005
+
+    def test_text_that_cannot_be_sent_is_refused_without_carrying_it(self) -> None:
+        with pytest.raises(ValueError, match="not valid UTF-8") as caught:
+            utf8_size("fine", "client secret" + chr(0xD800))
+        # An encoding error would hold the whole text; nothing is chained.
+        assert caught.value.__context__ is None
+        assert "secret" not in str(caught.value)
 
     def test_counts_bytes_so_multibyte_text_is_not_undercounted(self) -> None:
         # One emoji is one character but four UTF-8 bytes, and may be four tokens.
