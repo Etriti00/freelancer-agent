@@ -381,8 +381,23 @@ class TestNoRetry:
             Reply(raw=b""),
             Reply(raw=b'{"id": "msg_'),
             Reply(raw=b"{not json"),
+            Reply(raw=b"\xff\xfe\x00{"),
+            # Valid JSON that json.loads refuses with other errors: a number past
+            # the integer digit limit (ValueError) and deep nesting (RecursionError).
+            Reply(raw=b'{"id":' + b"9" * 5000 + b"}"),
+            Reply(raw=b"[" * 100_000 + b"]" * 100_000),
         ],
-        ids=["html", "empty_json", "bad_usage", "empty_body", "cut_off_json", "garbage_json"],
+        ids=[
+            "html",
+            "empty_json",
+            "bad_usage",
+            "empty_body",
+            "cut_off_json",
+            "garbage_json",
+            "not_utf8",
+            "huge_number",
+            "deep_nesting",
+        ],
     )
     def test_an_unreadable_success_is_classified_and_charged(
         self,

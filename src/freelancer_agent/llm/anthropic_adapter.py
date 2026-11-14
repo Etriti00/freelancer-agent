@@ -16,7 +16,6 @@ change the endpoint, add headers that replace the key, or log full prompts.
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import re
@@ -129,9 +128,15 @@ class AnthropicAdapter:
         return outcome
 
     def _send(self, system: str, user: str, output_config: OutputConfigParam) -> Message | LLMError:
-        """The response, or the classified failure (returned, not raised)."""
+        """The response, or the classified failure (returned, not raised).
+
+        Sending and decoding are separate steps, so each catch covers one side
+        only: an error while building or sending the request is never mistaken
+        for a bad response (and charged), and nothing raised while decoding a
+        body the provider did send escapes unrecorded.
+        """
         try:
-            return self._client.messages.create(
+            raw = self._client.messages.with_raw_response.create(
                 model=self._config.model,
                 max_tokens=self._config.max_tokens,
                 system=system,
@@ -147,10 +152,13 @@ class AnthropicAdapter:
             return TransientLLMError(code, maybe_billed=True)
         except anthropic.APIStatusError as exc:
             return _status_failure(exc)
-        except (anthropic.APIError, json.JSONDecodeError, UnicodeDecodeError):
-            # A 200 whose body is not a valid message; for a body that is not
-            # JSON or not UTF-8 the SDK raises the plain decoding error. Only
-            # response decoding is caught: anything else is a bug and surfaces.
+        try:
+            return raw.parse()
+        except (anthropic.APIError, ValueError, RecursionError):
+            # A 200 whose body is not a valid message. Decoding is json.loads
+            # on the body: besides JSON and UTF-8 errors (both ValueError) it
+            # raises a plain ValueError for an oversized number and
+            # RecursionError for deep nesting.
             return PermanentLLMError("bad_response", maybe_billed=True)
 
 
