@@ -154,13 +154,50 @@ class PricingConfig(_Strict):
 
 
 Provider = Literal["anthropic", "openai", "gemini"]
+# Conservative assumptions that keep max_tokens and timeout_s consistent: a
+# reply starts within FIRST_TOKEN_ALLOWANCE_S and then streams at least
+# MIN_OUTPUT_TOKENS_PER_S, so max_tokens <= (timeout_s - allowance) * rate.
+MIN_OUTPUT_TOKENS_PER_S = 40
+FIRST_TOKEN_ALLOWANCE_S = 10
+Effort = Literal["low", "medium", "high", "xhigh", "max"]
+# Provider list prices in USD per million tokens; they drive llm_calls costs and
+# the daily spend cap, so they are copied from the provider's pricing page.
+UsdPerMillionTokens = Annotated[
+    Decimal, Field(gt=0, max_digits=8, decimal_places=4, allow_inf_nan=False)
+]
 
 
 class ModelConfig(_Strict):
     provider: Provider
     model: str = Field(min_length=1)
-    temperature: StrictNumber = Field(default=0.0, ge=0, le=2)
+    # Anthropic models reject sampling parameters (API version 2026-10-21), so
+    # temperature is for the other providers only; effort tunes Anthropic models.
+    temperature: StrictNumber | None = Field(default=None, ge=0, le=2)
+    effort: Effort | None = None
+    # Thinking counts against max_tokens, so it leaves room for both. A reply that
+    # outruns the timeout is lost yet billed, so max_tokens must be producible
+    # within timeout_s at MIN_OUTPUT_TOKENS_PER_S.
+    max_tokens: StrictCount = Field(default=2000, ge=1024, le=64000)
     timeout_s: StrictNumber = Field(default=60, gt=0, le=300)
+    input_usd_per_mtok: UsdPerMillionTokens | None = None
+    output_usd_per_mtok: UsdPerMillionTokens | None = None
+
+    @model_validator(mode="after")
+    def _provider_rules(self) -> Self:
+        if (self.input_usd_per_mtok is None) != (self.output_usd_per_mtok is None):
+            raise ValueError("set both input_usd_per_mtok and output_usd_per_mtok, or neither")
+        if self.provider == "anthropic" and self.temperature is not None:
+            raise ValueError(
+                "Anthropic models reject temperature (API version 2026-10-21); use effort"
+            )
+        producible = (self.timeout_s - FIRST_TOKEN_ALLOWANCE_S) * MIN_OUTPUT_TOKENS_PER_S
+        if self.max_tokens > producible:
+            raise ValueError(
+                f"max_tokens {self.max_tokens} cannot be produced within timeout_s "
+                f"{self.timeout_s} (assumes {FIRST_TOKEN_ALLOWANCE_S} s to the first token, "
+                f"then {MIN_OUTPUT_TOKENS_PER_S} output tokens per second)"
+            )
+        return self
 
 
 class LlmConfig(_Strict):

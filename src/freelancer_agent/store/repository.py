@@ -35,6 +35,7 @@ from freelancer_agent.domain.pricing_policy import PolicyResult, ProjectType
 from freelancer_agent.domain.selection import SkipReason
 from freelancer_agent.domain.transitions import DraftStatus
 from freelancer_agent.freelancer.schemas import Project
+from freelancer_agent.llm.types import LlmCallRecord
 
 Connection = psycopg.Connection[Any]
 
@@ -647,6 +648,44 @@ class Repository:
             "INSERT INTO audit_log (actor, event, draft_id, project_id, trace_id, details)"
             " VALUES ('runner', %s, %s, %s, %s, %s)",
             (event, draft_id, project_id, trace_id, json.dumps(details)),
+        )
+
+    # Language model calls (the llm.service CallRecorder) --------------------
+
+    def record_llm_call(self, call: LlmCallRecord) -> None:
+        """One attempt's metadata; prompts and responses are never stored."""
+        self._run(
+            "record llm call",
+            lambda: self._db.execute(
+                "INSERT INTO llm_calls (trace_id, draft_id, project_id, role, provider, model,"
+                " prompt_version, input_tokens, output_tokens, latency_ms, cost_usd_micros,"
+                " outcome, error) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                (
+                    call.trace_id,
+                    call.draft_id,
+                    call.project_id,
+                    call.role.value,
+                    call.provider,
+                    call.model,
+                    call.prompt_version,
+                    call.input_tokens,
+                    call.output_tokens,
+                    call.latency_ms,
+                    call.cost_usd_micros,
+                    call.outcome,
+                    call.error,
+                ),
+            ),
+        )
+
+    def llm_cost_since(self, since: datetime) -> int:
+        """Total recorded LLM cost in USD micros from ``since`` (the daily cap)."""
+        _require_aware(since, "since")
+        return self._count(
+            "sum llm cost",
+            "SELECT coalesce(sum(cost_usd_micros), 0)::bigint FROM llm_calls"
+            " WHERE created_at >= %s",
+            (since,),
         )
 
     # Runtime state and runs ------------------------------------------------
