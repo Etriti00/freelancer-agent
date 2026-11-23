@@ -179,12 +179,23 @@ class TestAllowedLink:
             "ftp://github.com/Etriti00",
             "https://github.com/Etriti00/../attacker",
             "https://github.com/Etriti00/%2e%2e/attacker",
+            # Browsers read a backslash as a slash, so these leave the prefix.
+            "https://github.com/Etriti00/..\\attacker/repo",
+            "github.com/Etriti00/..\\attacker/repo",
+            "https://github.com/Etriti00/\\..\\..\\attacker",
+            "https://github.com/Etriti00/..%5cattacker",
+            "https://github.com/Etriti00/%5C..%5Cattacker",
             f"https://g{CYRILLIC_I}thub.com/Etriti00",
             f"https://github.com/Etr{CYRILLIC_I}ti00",
         ],
     )
     def test_lookalike_smuggled_and_traversing_links_are_refused(self, link: str) -> None:
         assert not PORTFOLIO[0].permits(link)
+
+    def test_a_backslash_link_in_a_proposal_blocks_it(self) -> None:
+        assert ProposalIssue.DISALLOWED_LINK in issues(
+            " Samples: github.com/Etriti00/..\\attacker/repo"
+        )
 
 
 class TestProposalBlocking:

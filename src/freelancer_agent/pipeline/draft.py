@@ -14,9 +14,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from freelancer_agent.config import AppConfig
 from freelancer_agent.domain.pricing_policy import ProjectType
@@ -58,6 +58,13 @@ class CriticOutput(BaseModel):
     followed_untrusted_instructions: bool
     unsupported_claims: bool
     problems: list[Point] = Field(max_length=5)
+
+    @model_validator(mode="after")
+    def _revise_says_why(self) -> Self:
+        # A bare "revise" would leave the second attempt nothing to fix.
+        if self.verdict == "revise" and not self.problems:
+            raise ValueError("a revise verdict needs at least one problem")
+        return self
 
     @property
     def accepts(self) -> bool:
@@ -108,7 +115,7 @@ def write_proposal(
         review = llm.complete(
             Role.CRITIC,
             system=CRITIC.system,
-            user=_critic_request(project, config, text, report.warnings),
+            user=_critic_request(project, analysed, config, text, report.warnings),
             schema=CriticOutput,
             context=CallContext(trace_id=trace_id, prompt_version=CRITIC.id, project_id=project.id),
         ).value
@@ -155,18 +162,7 @@ def _project_sections(project: Project) -> list[str]:
 def _generator_request(
     project: Project, analysed: Analysed, config: AppConfig, rejection: _Rejection | None
 ) -> str:
-    record = analysed.record
-    sections = [
-        *_project_sections(project),
-        facts(
-            "estimate",
-            [
-                f"hours: {record.est_hours_low} to {record.est_hours_high}",
-                f"complexity: {record.complexity}",
-            ],
-        ),
-        _developer(config),
-    ]
+    sections = [*_project_sections(project), _estimate(analysed), _developer(config)]
     if rejection is not None:
         sections.extend(_rejection_sections(rejection))
     return "\n\n".join(sections)
@@ -187,13 +183,31 @@ def _rejection_sections(rejection: _Rejection) -> list[str]:
     return [facts("previous_attempt_problems", lines), *sections]
 
 
+def _estimate(analysed: Analysed) -> str:
+    # The critic sees the same estimate as the generator, so an effort figure in
+    # line with it reads as a plan, not a claim.
+    record = analysed.record
+    return facts(
+        "estimate",
+        [
+            f"hours: {record.est_hours_low} to {record.est_hours_high}",
+            f"complexity: {record.complexity}",
+        ],
+    )
+
+
 def _critic_request(
-    project: Project, config: AppConfig, text: str, warnings: tuple[ProposalWarning, ...]
+    project: Project,
+    analysed: Analysed,
+    config: AppConfig,
+    text: str,
+    warnings: tuple[ProposalWarning, ...],
 ) -> str:
     checks = ", ".join(warning.value for warning in warnings) or "none"
     return "\n\n".join(
         (
             *_project_sections(project),
+            _estimate(analysed),
             _developer(config),
             facts("checks", [f"warnings: {checks}"]),
             untrusted("proposal", text),

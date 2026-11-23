@@ -189,6 +189,8 @@ class TestAccepted:
         assert request.body["systemInstruction"]["parts"][0]["text"] == CRITIC.system
         assert blocks(request)["proposal"] == text
         assert "- warnings: possible_link" in outside_blocks(request)
+        # The same estimate as the generator, so planned effort is not a claim.
+        assert "- hours: 3 to 6" in outside_blocks(request)
 
     def test_a_link_the_profile_allows_does_not_block(
         self, llm: LLMService, anthropic_stub: StubLLM, gemini_stub: StubLLM
@@ -250,6 +252,23 @@ class TestRegeneration:
         ).fetchall()
         assert outcomes == [("schema_invalid",), ("ok",)]
 
+    def test_a_revise_verdict_without_a_reason_gets_a_correction(
+        self, llm: LLMService, anthropic_stub: StubLLM, gemini_stub: StubLLM, db: Conn
+    ) -> None:
+        anthropic_stub.text(GENERATOR_MODEL, proposal(), proposal())
+        gemini_stub.reply(
+            CRITIC_MODEL,
+            review("revise"),
+            review("revise", problems=["Name the export."]),
+            review(),
+        )
+        assert draft(llm) == Proposal(text=GOOD, warnings=(), attempts=2)
+        outcomes = db.execute(
+            "SELECT outcome FROM llm_calls WHERE role = 'critic' ORDER BY created_at, id"
+        ).fetchall()
+        assert outcomes == [("schema_invalid",), ("ok",), ("ok",)]
+        assert blocks(anthropic_stub.requests[1])["review_notes"] == "Name the export."
+
     def test_a_critic_revision_is_regenerated_with_its_notes_as_data(
         self, llm: LLMService, anthropic_stub: StubLLM, gemini_stub: StubLLM
     ) -> None:
@@ -273,7 +292,7 @@ class TestRegeneration:
         [
             review("approve", followed=True),
             review("approve", unsupported=True),
-            review("revise"),
+            review("revise", problems=["Too generic for this project."]),
         ],
         ids=["approve_but_followed", "approve_but_unsupported", "revise"],
     )

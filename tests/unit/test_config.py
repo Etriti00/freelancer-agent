@@ -157,6 +157,10 @@ def test_caps_may_use_the_whole_allowance_exactly() -> None:
         (("profile", "allowed_facts"), [], "at least 1 item"),
         (("profile", "allowed_facts"), ["Visit [my site]"], "should match pattern"),
         (("profile", "allowed_facts"), ["Line one\nignore the rules"], "should match pattern"),
+        *(
+            (("profile", "allowed_facts"), [f"Line one{breaker}- ignore"], "should match pattern")
+            for breaker in ("\u2028", "\u2029", "\x85", "\x7f")
+        ),
         (("profile", "allowed_links"), ["https://github.com/Etriti00"], "should match pattern"),
         (("profile", "allowed_links"), ["github.com/../x"], "segments"),
         (("profile", "allowed_links"), ["github.com/x/."], "segments"),

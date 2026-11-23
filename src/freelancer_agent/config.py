@@ -154,7 +154,16 @@ class PricingConfig(_Strict):
 
 
 # One printable line, no markup characters a model or a card could misread.
-Fact = Annotated[str, Field(min_length=3, max_length=300, pattern=r"^[^\x00-\x1f<>{}\[\]]+$")]
+Fact = Annotated[
+    str,
+    Field(
+        min_length=3,
+        max_length=300,
+        # C0 and C1 controls, DEL and the Unicode line and paragraph separators
+        # all break a line; markup brackets could pose as prompt structure.
+        pattern=r"^[^\x00-\x1f\x7f-\x9f\x{2028}\x{2029}<>{}\[\]]+$",
+    ),
+]
 # An allowed portfolio link: an ASCII host and an optional path prefix, no scheme.
 LinkSpec = Annotated[
     str, Field(pattern=r"^(?:[a-z0-9-]{1,63}\.)+[a-z]{2,24}(?:/[A-Za-z0-9._~-]{1,100}){0,5}$")

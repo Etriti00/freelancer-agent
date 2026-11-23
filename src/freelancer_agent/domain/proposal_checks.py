@@ -92,33 +92,45 @@ class AllowedLink:
         return cls(host=_canonical_host(host), path_prefix=("/" + path).rstrip("/").lower())
 
     def permits(self, link: str) -> bool:
-        candidate = link.rstrip(_TRAILING_PUNCTUATION)
-        if not candidate.isascii():
-            return False  # homographs: the raw text is what gets sent
-        if "://" not in candidate:
-            candidate = "https://" + candidate
-        try:
-            parts = urlsplit(candidate)
-            port = parts.port
-        except ValueError:
+        path = _plain_https_path(link)
+        if path is None or _canonical_host(path[0]) != self.host:
             return False
-        if parts.scheme.lower() != "https" or parts.username or parts.password or port:
-            return False
-        if _canonical_host(parts.hostname or "") != self.host:
-            return False
-        segments = unquote(parts.path).split("/")
+        segments = unquote(path[1]).split("/")
         if any(segment in (".", "..") for segment in segments):
             return False
-        path = parts.path.rstrip("/").lower()
+        prefix_path = path[1].rstrip("/").lower()
         return (
             not self.path_prefix
-            or path == self.path_prefix
-            or path.startswith(self.path_prefix + "/")
+            or prefix_path == self.path_prefix
+            or prefix_path.startswith(self.path_prefix + "/")
         )
 
     def allows_host(self, host: str) -> bool:
         """A bare host mention (no path) is fine when it is the allowed host itself."""
         return host.isascii() and _canonical_host(host) == self.host
+
+
+def _plain_https_path(link: str) -> tuple[str, str] | None:
+    """(host, path) of a plain https link as a browser would resolve it, or None.
+
+    None for anything that could lead elsewhere: non ASCII text (homographs, as
+    the raw text is what gets sent), a backslash raw or encoded (browsers read
+    it as "/", so "prefix/..\\x" leaves the prefix), another scheme, user info
+    or a port.
+    """
+    candidate = link.rstrip(_TRAILING_PUNCTUATION)
+    if not candidate.isascii() or "\\" in unquote(candidate):
+        return None
+    if "://" not in candidate:
+        candidate = "https://" + candidate
+    try:
+        parts = urlsplit(candidate)
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme.lower() != "https" or parts.username or parts.password or port:
+        return None
+    return parts.hostname or "", parts.path
 
 
 def _canonical_host(host: str) -> str:
