@@ -1,0 +1,114 @@
+"""What every adapter does the same way on the wire.
+
+Credentials are checked without echoing them; TCP keepalive keeps a long reply's
+idle connection open; a provider's environment variables are refused when they
+could redirect requests, add headers or log bodies; HTTP failures and transport
+exceptions map to the error classes the service acts on.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import re
+import socket
+from collections.abc import Collection, Mapping
+
+import httpx2
+
+from freelancer_agent.config import ConfigError
+from freelancer_agent.llm.types import LLMError, PermanentLLMError, TransientLLMError
+
+_RETRYABLE_STATUS = frozenset({408, 409, 429})
+_CODE_PART = re.compile(r"^[a-z0-9_]{1,32}$")
+
+
+def refuse_environment(
+    prefix: str, allowed: Collection[str], environ: Mapping[str, str] | None = None
+) -> None:
+    """Fail fast if an SDK would read endpoint, header or logging settings.
+
+    ``prefix`` is the SDK's variable namespace (for example ``OPENAI_``); every
+    variable in it other than ``allowed`` is refused, case insensitively.
+    """
+    names = environ if environ is not None else os.environ
+    found = sorted(
+        name for name in names if name.upper().startswith(prefix) and name.upper() not in allowed
+    )
+    if found:
+        raise ConfigError(
+            "unset these environment variables, which would redirect or log model "
+            f"requests: {', '.join(found)}"
+        )
+
+
+def checked_key(secret_name: str, api_key: str) -> str:
+    """The key without surrounding whitespace; empty or control characters are refused."""
+    key = api_key.strip()
+    if not key or any(char.isspace() or not char.isprintable() for char in key):
+        # The value is never echoed: it is a credential.
+        raise ConfigError(f"secret {secret_name!r} is malformed (empty or has control chars)")
+    return key
+
+
+def keepalive_options() -> list[tuple[int, int, int | bool]]:
+    """TCP keepalive, as the official SDKs set on their default transports."""
+    options: list[tuple[int, int, int | bool]] = [(socket.SOL_SOCKET, socket.SO_KEEPALIVE, True)]
+    for name, value in (("TCP_KEEPINTVL", 60), ("TCP_KEEPCNT", 5), ("TCP_KEEPIDLE", 60)):
+        option = getattr(socket, name, None)
+        if option is not None:
+            options.append((socket.IPPROTO_TCP, option, value))
+    return options
+
+
+def isolated_transport() -> httpx2.HTTPTransport:
+    """A transport that ignores proxy and certificate variables of the environment.
+
+    It must be passed explicitly: without one, a client mounts proxy transports
+    from the environment's proxy variables, whatever its own trust_env says.
+    """
+    return httpx2.HTTPTransport(trust_env=False, socket_options=keepalive_options())
+
+
+def transport_failure(cause: BaseException | None, *, timed_out: bool) -> TransientLLMError:
+    """The failure for an exception raised while sending, before any response.
+
+    A connection that never opened sent nothing, so it is not charged; anything
+    later may have reached the provider and been billed.
+    """
+    if isinstance(cause, httpx2.ConnectError | httpx2.ConnectTimeout):
+        return TransientLLMError("connect")
+    return TransientLLMError("timeout" if timed_out else "connection", maybe_billed=True)
+
+
+def status_failure(status: int, headers: Mapping[str, str]) -> LLMError:
+    """The failure for a non success HTTP status (headers are case insensitive)."""
+    should_retry = (headers.get("x-should-retry") or "").strip().lower()
+    retryable = status in _RETRYABLE_STATUS or status >= 500
+    # Like the Stainless SDKs: only an exact true or false overrides the status.
+    if should_retry in ("true", "false"):
+        retryable = should_retry == "true"
+    if not retryable:
+        return PermanentLLMError(f"http_{status}")
+    return TransientLLMError(f"http_{status}", retry_after_s=retry_after(headers))
+
+
+def retry_after(headers: Mapping[str, str]) -> float | None:
+    """The provider's requested wait in seconds, if it sent a usable one."""
+    for name, scale in (("retry-after-ms", 1000.0), ("retry-after", 1.0)):
+        value = headers.get(name)
+        if value is None:
+            continue
+        try:
+            seconds = float(value) / scale
+        except ValueError:
+            return None  # an HTTP date; the backoff applies instead
+        return seconds if math.isfinite(seconds) else None
+    return None
+
+
+def code_part(value: object) -> str | None:
+    """``value`` when it is safe inside an error code (short, lower case), else None."""
+    if isinstance(value, str) and _CODE_PART.fullmatch(value):
+        return value
+    return None

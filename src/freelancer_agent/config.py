@@ -160,6 +160,13 @@ Provider = Literal["anthropic", "openai", "gemini"]
 MIN_OUTPUT_TOKENS_PER_S = 40
 FIRST_TOKEN_ALLOWANCE_S = 10
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
+# The effort levels each provider's current models document: Anthropic effort,
+# OpenAI reasoning.effort (GPT-6.1 Sol), Gemini thinkingLevel (Gemini 3.8 Flash).
+EFFORTS: dict[str, frozenset[str]] = {
+    "anthropic": frozenset({"low", "medium", "high", "xhigh", "max"}),
+    "openai": frozenset({"low", "medium", "high", "xhigh", "max"}),
+    "gemini": frozenset({"low", "medium", "high"}),
+}
 # Provider list prices in USD per million tokens; they drive llm_calls costs and
 # the daily spend cap, so they are copied from the provider's pricing page.
 UsdPerMillionTokens = Annotated[
@@ -169,10 +176,12 @@ UsdPerMillionTokens = Annotated[
 
 class ModelConfig(_Strict):
     provider: Provider
-    model: str = Field(min_length=1)
-    # Anthropic models reject sampling parameters (API version 2026-10-21), so
-    # temperature is for the other providers only; effort tunes Anthropic models.
-    temperature: StrictNumber | None = Field(default=None, ge=0, le=2)
+    # A provider model id; Gemini puts it in the URL path, so it is kept to
+    # characters that need no escaping there.
+    model: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+    # Every provider's current models are tuned by effort, not sampling: Anthropic
+    # rejects temperature (API version 2026-10-21), the GPT-6 models are reasoning
+    # models, and Gemini 3.6 and newer ignore it. None uses the model's default.
     effort: Effort | None = None
     # Thinking counts against max_tokens, so it leaves room for both. A reply that
     # outruns the timeout is lost yet billed, so max_tokens must be producible
@@ -186,9 +195,10 @@ class ModelConfig(_Strict):
     def _provider_rules(self) -> Self:
         if (self.input_usd_per_mtok is None) != (self.output_usd_per_mtok is None):
             raise ValueError("set both input_usd_per_mtok and output_usd_per_mtok, or neither")
-        if self.provider == "anthropic" and self.temperature is not None:
+        if self.effort is not None and self.effort not in EFFORTS[self.provider]:
             raise ValueError(
-                "Anthropic models reject temperature (API version 2026-10-21); use effort"
+                f"{self.provider} models take effort "
+                f"{', '.join(sorted(EFFORTS[self.provider]))}, not {self.effort}"
             )
         producible = (self.timeout_s - FIRST_TOKEN_ALLOWANCE_S) * MIN_OUTPUT_TOKENS_PER_S
         if self.max_tokens > producible:

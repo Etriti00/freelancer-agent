@@ -17,24 +17,27 @@ change the endpoint, add headers that replace the key, or log full prompts.
 from __future__ import annotations
 
 import logging
-import os
-import re
-import socket
 from dataclasses import dataclass
 from typing import Any
 
 import anthropic
-import httpx2
 from anthropic.types import Message, OutputConfigParam, TextBlock
 
-from freelancer_agent.config import ConfigError, ModelConfig
+from freelancer_agent.config import ModelConfig
+from freelancer_agent.llm.transport import (
+    checked_key,
+    code_part,
+    isolated_transport,
+    refuse_environment,
+    status_failure,
+    transport_failure,
+)
 from freelancer_agent.llm.types import (
     MAX_TOKEN_COUNT,
     Completion,
     LLMError,
     PermanentLLMError,
     RefusalError,
-    TransientLLMError,
     TruncatedError,
     Usage,
 )
@@ -43,33 +46,13 @@ API_BASE_URL = "https://api.anthropic.com"
 # The SDK ignores ANTHROPIC_API_KEY when a key is passed; every other variable in
 # its namespace can change where requests go or what is logged.
 ALLOWED_ENV = frozenset({"ANTHROPIC_API_KEY"})
-_RETRYABLE_STATUS = frozenset({408, 409, 429})
 _TRUNCATED = frozenset({"max_tokens", "model_context_window_exceeded"})
-_CODE_PART = re.compile(r"^[a-z0-9_]{1,32}$")
 _QUIET_LOGGERS = ("anthropic", "httpx2", "httpcore2")
 
 
 def refuse_anthropic_environment(environ: dict[str, str] | None = None) -> None:
     """Fail fast if the SDK would pick up endpoint, header or logging settings."""
-    names = environ if environ is not None else dict(os.environ)
-    found = sorted(
-        name
-        for name in names
-        if name.upper().startswith("ANTHROPIC_") and name.upper() not in ALLOWED_ENV
-    )
-    if found:
-        raise ConfigError(
-            "unset these environment variables, which would redirect or log Anthropic "
-            f"requests: {', '.join(found)}"
-        )
-
-
-def _checked_key(api_key: str) -> str:
-    key = api_key.strip()
-    if not key or any(char.isspace() or not char.isprintable() for char in key):
-        # The value is never echoed: it is a credential.
-        raise ConfigError("secret 'anthropic_api_key' is malformed (empty or has control chars)")
-    return key
+    refuse_environment("ANTHROPIC_", ALLOWED_ENV, environ)
 
 
 class AnthropicAdapter:
@@ -82,17 +65,12 @@ class AnthropicAdapter:
             logging.getLogger(name).setLevel(logging.WARNING)
         self._config = config
         self._client = anthropic.Anthropic(
-            api_key=_checked_key(api_key),
+            api_key=checked_key("anthropic_api_key", api_key),
             base_url=base_url,
             timeout=config.timeout_s,
             max_retries=0,
-            # An explicit transport: without one the SDK mounts proxy transports
-            # from the environment's proxy variables, whatever trust_env says.
             http_client=anthropic.DefaultHttpxClient(
-                transport=httpx2.HTTPTransport(
-                    trust_env=False, socket_options=_keepalive_options()
-                ),
-                trust_env=False,
+                transport=isolated_transport(), trust_env=False
             ),
         )
 
@@ -145,14 +123,12 @@ class AnthropicAdapter:
                 output_config=output_config,
             )
         except anthropic.APIConnectionError as exc:
-            # Includes timeouts. A connection that never opened sent nothing,
-            # so it is not charged; anything later may have been billed.
-            if isinstance(exc.__cause__, httpx2.ConnectError | httpx2.ConnectTimeout):
-                return TransientLLMError("connect")
-            code = "timeout" if isinstance(exc, anthropic.APITimeoutError) else "connection"
-            return TransientLLMError(code, maybe_billed=True)
+            # Includes timeouts (APITimeoutError is a subclass).
+            return transport_failure(
+                exc.__cause__, timed_out=isinstance(exc, anthropic.APITimeoutError)
+            )
         except anthropic.APIStatusError as exc:
-            return _status_failure(exc)
+            return status_failure(exc.status_code, exc.response.headers)
         try:
             return raw.parse()
         except (anthropic.APIError, ValueError, RecursionError):
@@ -161,41 +137,6 @@ class AnthropicAdapter:
             # raises a plain ValueError for an oversized number and
             # RecursionError for deep nesting.
             return PermanentLLMError("bad_response", maybe_billed=True)
-
-
-def _keepalive_options() -> list[tuple[int, int, int | bool]]:
-    """The TCP keepalive options the SDK sets on its default transport."""
-    options: list[tuple[int, int, int | bool]] = [(socket.SOL_SOCKET, socket.SO_KEEPALIVE, True)]
-    for name, value in (("TCP_KEEPINTVL", 60), ("TCP_KEEPCNT", 5), ("TCP_KEEPIDLE", 60)):
-        option = getattr(socket, name, None)
-        if option is not None:
-            options.append((socket.IPPROTO_TCP, option, value))
-    return options
-
-
-def _status_failure(exc: anthropic.APIStatusError) -> LLMError:
-    status = exc.status_code
-    headers = exc.response.headers
-    should_retry = (headers.get("x-should-retry") or "").strip().lower()
-    retryable = status in _RETRYABLE_STATUS or status >= 500
-    # Like the SDK: only an exact true or false overrides the status code.
-    if should_retry in ("true", "false"):
-        retryable = should_retry == "true"
-    if not retryable:
-        return PermanentLLMError(f"http_{status}")
-    return TransientLLMError(f"http_{status}", retry_after_s=_retry_after(headers))
-
-
-def _retry_after(headers: Any) -> float | None:
-    for name, scale in (("retry-after-ms", 1000.0), ("retry-after", 1.0)):
-        value = headers.get(name)
-        if value is None:
-            continue
-        try:
-            return float(value) / scale
-        except ValueError:
-            return None  # an HTTP date; the backoff applies instead
-    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,11 +195,9 @@ def _stop_failure(reason: object, details: object, usage: Usage) -> LLMError | N
         return RefusalError(_refusal_code(details), usage)
     if reason in _TRUNCATED:
         return TruncatedError(reason, usage)
-    return PermanentLLMError(f"stop:{reason if _CODE_PART.fullmatch(reason) else 'other'}", usage)
+    return PermanentLLMError(f"stop:{code_part(reason) or 'other'}", usage)
 
 
 def _refusal_code(details: object) -> str:
-    category = getattr(details, "category", None)
-    if isinstance(category, str) and _CODE_PART.fullmatch(category):
-        return f"refusal:{category}"
-    return "refusal"
+    category = code_part(getattr(details, "category", None))
+    return f"refusal:{category}" if category else "refusal"

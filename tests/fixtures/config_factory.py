@@ -11,9 +11,7 @@ OWN_SKILLS = (13, 9, 500)
 
 
 def _model(provider: str = "anthropic") -> dict[str, Any]:
-    # Anthropic models take effort; the other providers take temperature.
-    tuning = {"effort": "low"} if provider == "anthropic" else {"temperature": 0.0}
-    return {"provider": provider, "model": "m", "timeout_s": 60, **tuning}
+    return {"provider": provider, "model": "m", "timeout_s": 60, "effort": "low"}
 
 
 BASE: dict[str, Any] = {
