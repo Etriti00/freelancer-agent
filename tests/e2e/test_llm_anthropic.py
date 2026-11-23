@@ -131,6 +131,8 @@ class TestSuccess:
         # 1000 input tokens at 0.10 and 200 output tokens at 0.50 USD per million.
         assert (result.role, result.attempts, result.cost_usd_micros) == (Role.TRIAGE, 1, 200)
         assert logged(db) == [("triage", TRIAGE_MODEL, "ok", None, 1000, 200, 200)]
+        row = db.execute("SELECT trace_id, prompt_version, provider FROM llm_calls").fetchone()
+        assert row == ("trace-1", "triage@1", "anthropic")
 
     def test_the_largest_token_count_the_log_can_hold_is_recorded(
         self, anthropic_stub: StubAnthropic, repo: Repository, db: Conn, sleeps: Sleeps
@@ -142,8 +144,6 @@ class TestSuccess:
         assert call(service(anthropic_stub, repo, sleeps)).fit_score == 82
         (row,) = logged(db)
         assert row[2:6] == ("ok", None, MAX_TOKEN_COUNT, 200)
-        row = db.execute("SELECT trace_id, prompt_version, provider FROM llm_calls").fetchone()
-        assert row == ("trace-1", "triage@1", "anthropic")
 
     def test_the_request_uses_structured_output_and_effort_never_temperature(
         self, anthropic_stub: StubAnthropic, repo: Repository, sleeps: Sleeps
