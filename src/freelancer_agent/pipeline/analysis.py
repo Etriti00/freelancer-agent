@@ -34,16 +34,21 @@ from freelancer_agent.freelancer.mapping import pricing_context
 from freelancer_agent.freelancer.schemas import Project
 from freelancer_agent.llm.service import CallContext, LLMService
 from freelancer_agent.llm.types import Role
-from freelancer_agent.prompts import clip, facts, load, untrusted
+from freelancer_agent.prompts import clip, facts, load, sendable, untrusted
 from freelancer_agent.store.repository import AnalysisRecord
 
 TRIAGE = load("triage", 1)
 VALUE = load("value", 1)
-# Characters of client text per call: triage reads a summary, the value analysis
-# the whole post (both far below the service's prompt size limit).
-TRIAGE_DESCRIPTION_CHARS = 4_000
-VALUE_DESCRIPTION_CHARS = 16_000
-TITLE_CHARS = 300
+# UTF-8 bytes of client text per call: triage reads a summary, the value analysis
+# up to about 40,000 bytes of the post. With the system rules, the facts and a
+# schema correction, a request stays below the service's MAX_PROMPT_BYTES (a test
+# checks the worst case), so no post can make a call impossible.
+TRIAGE_DESCRIPTION_BYTES = 12_000
+VALUE_DESCRIPTION_BYTES = 40_000
+TITLE_BYTES = 1_000
+# Skill names come from Freelancer's catalogue; each is bounded anyway.
+SKILL_NAME_CHARS = 60
+MAX_SKILLS_LISTED = 30
 
 Point = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 Sentences = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=600)]
@@ -121,8 +126,8 @@ def triage(llm: LLMService, project: Project, config: AppConfig, *, trace_id: st
     user = "\n\n".join(
         (
             facts("facts", [*_project_lines(project), _skills_line(project, own)]),
-            untrusted("project_title", clip(project.title, TITLE_CHARS)),
-            untrusted("project_description", clip(project.description, TRIAGE_DESCRIPTION_CHARS)),
+            untrusted("project_title", clip(project.title, TITLE_BYTES)),
+            untrusted("project_description", clip(project.description, TRIAGE_DESCRIPTION_BYTES)),
         )
     )
     output = llm.complete(
@@ -157,8 +162,8 @@ def analyse(
     user = "\n\n".join(
         (
             facts("facts", [*_project_lines(project), _competition(project)]),
-            untrusted("project_title", clip(project.title, TITLE_CHARS)),
-            untrusted("project_description", clip(project.description, VALUE_DESCRIPTION_CHARS)),
+            untrusted("project_title", clip(project.title, TITLE_BYTES)),
+            untrusted("project_description", clip(project.description, VALUE_DESCRIPTION_BYTES)),
         )
     )
     value = llm.complete(
@@ -211,12 +216,18 @@ def _project_lines(project: Project) -> list[str]:
 
 
 def _skills_line(project: Project, own: frozenset[int]) -> str:
-    matched = [job.name for job in project.jobs if job.id in own]
-    missing = [job.name for job in project.jobs if job.id not in own]
+    jobs = project.jobs[:MAX_SKILLS_LISTED]
+    matched = [_skill(job.name) for job in jobs if job.id in own]
+    missing = [_skill(job.name) for job in jobs if job.id not in own]
     return (
         f"required skills the developer has: {', '.join(matched) or 'none'}; "
         f"required skills the developer lacks: {', '.join(missing) or 'none'}"
     )
+
+
+def _skill(name: str) -> str:
+    # One line of at most SKILL_NAME_CHARS: a catalogue name never needs more.
+    return " ".join(sendable(name).split())[:SKILL_NAME_CHARS]
 
 
 def _competition(project: Project) -> str:

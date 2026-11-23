@@ -20,13 +20,14 @@ from freelancer_agent.domain.pricing_policy import ProjectType
 from freelancer_agent.domain.selection import SkipReason
 from freelancer_agent.freelancer.schemas import Project
 from freelancer_agent.llm.anthropic_adapter import AnthropicAdapter
+from freelancer_agent.llm.policy import MAX_PROMPT_BYTES
 from freelancer_agent.llm.service import LLMService, RoleModel
 from freelancer_agent.llm.types import Role
 from freelancer_agent.pipeline.analysis import (
     TRIAGE,
-    TRIAGE_DESCRIPTION_CHARS,
+    TRIAGE_DESCRIPTION_BYTES,
     VALUE,
-    VALUE_DESCRIPTION_CHARS,
+    VALUE_DESCRIPTION_BYTES,
     Analysed,
     Skipped,
     Triaged,
@@ -180,14 +181,14 @@ class TestTriage:
         # An unpaired surrogate (possible in API JSON) cannot be sent as UTF-8.
         triaged(llm, anthropic_stub, project(description="Scrape " + chr(0xD800) + " pages"))
         (request,) = anthropic_stub.requests
-        assert "�" in blocks(request)["project_description"]
+        assert blocks(request)["project_description"] == "Scrape � pages"
 
     def test_a_long_description_is_cut_and_marked(
         self, llm: LLMService, anthropic_stub: StubLLM
     ) -> None:
-        triaged(llm, anthropic_stub, project(description="x" * (TRIAGE_DESCRIPTION_CHARS + 50)))
+        triaged(llm, anthropic_stub, project(description="x" * (TRIAGE_DESCRIPTION_BYTES + 50)))
         body = blocks(anthropic_stub.requests[0])["project_description"]
-        assert body == "x" * TRIAGE_DESCRIPTION_CHARS + "\n[truncated]"
+        assert body == "x" * TRIAGE_DESCRIPTION_BYTES + "\n[truncated]"
 
     def test_a_project_without_a_description_gets_an_empty_block(
         self, llm: LLMService, anthropic_stub: StubLLM
@@ -228,13 +229,13 @@ class TestAnalyse:
     def test_the_analysis_sees_the_whole_post_and_the_market(
         self, llm: LLMService, anthropic_stub: StubLLM
     ) -> None:
-        item = project(description="y" * (VALUE_DESCRIPTION_CHARS - 1))
+        item = project(description="y" * (VALUE_DESCRIPTION_BYTES - 1))
         first = triaged(llm, anthropic_stub, item)
         anthropic_stub.text(ANALYST_MODEL, value_reply())
         analyse(llm, item, first, CONFIG, trace_id="trace-1")
         (request,) = anthropic_stub.requests_for(ANALYST_MODEL)
         assert request.body["system"] == VALUE.system
-        assert blocks(request)["project_description"] == "y" * (VALUE_DESCRIPTION_CHARS - 1)
+        assert blocks(request)["project_description"] == "y" * (VALUE_DESCRIPTION_BYTES - 1)
         assert "competing bids: 3, average bid 1050.0 INR" in outside_blocks(request)
 
     @pytest.mark.parametrize(
@@ -318,6 +319,34 @@ class TestAnalyse:
             "SELECT outcome FROM llm_calls WHERE role = 'analyst' ORDER BY created_at, id"
         ).fetchall()
         assert outcomes == [("schema_invalid",), ("ok",)]
+
+    @pytest.mark.parametrize(
+        "filler",
+        [chr(0x1F600), chr(0xD800), "中"],
+        ids=["four_byte_emoji", "unpaired_surrogate", "three_byte_cjk"],
+    )
+    def test_no_post_is_too_large_to_analyse_even_with_a_correction(
+        self, llm: LLMService, anthropic_stub: StubLLM, filler: str
+    ) -> None:
+        # The longest title and post in the widest characters, the most skills
+        # with long names, then a schema correction appended to the request: the
+        # service's byte limit must never be reached, or the post would block
+        # its own analysis (and an unguarded runner) every hour.
+        item = project(
+            title=filler * 5_000,
+            description=filler * 100_000,
+            jobs=[{"id": 1000 + n, "name": "Skill " + "n" * 200} for n in range(100)],
+        )
+        anthropic_stub.text(TRIAGE_MODEL, triage_reply())
+        first = triage(llm, item, CONFIG, trace_id="trace-1")
+        anthropic_stub.text(ANALYST_MODEL, value_reply(hours=(9, 3)), value_reply())
+        assert isinstance(analyse(llm, item, first, CONFIG, trace_id="trace-1"), Analysed)
+        correction = anthropic_stub.requests_for(ANALYST_MODEL)[-1]
+        size = len(correction.body["system"].encode()) + len(user_text(correction).encode())
+        assert size < MAX_PROMPT_BYTES
+        description = blocks(correction)["project_description"]
+        assert description.endswith("\n[truncated]")
+        assert len(description.encode()) <= VALUE_DESCRIPTION_BYTES + len("\n[truncated]")
 
     def test_a_triage_of_another_project_is_refused(
         self, llm: LLMService, anthropic_stub: StubLLM

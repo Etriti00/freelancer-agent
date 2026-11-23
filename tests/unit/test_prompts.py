@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Iterator
+from importlib import resources
 
 import pytest
 
 from freelancer_agent import prompts
 from freelancer_agent.pipeline.analysis import TriageOutput, ValueOutput
-from freelancer_agent.prompts import clip, facts, load, untrusted
+from freelancer_agent.prompts import clip, facts, load, sendable, untrusted
 
 BLOCK = re.compile(
     r'^<untrusted source="note" id="([0-9a-f]{16})">\n(.*)\n</untrusted id="\1">$', re.S
@@ -31,6 +33,25 @@ class TestLoad:
     ) -> None:
         with pytest.raises(ValueError, match="lowercase letters"):
             load(name, version)
+
+    def test_a_shipped_version_is_never_edited_in_place(self) -> None:
+        # Evaluation baselines and llm_calls rows name a prompt by its version, so
+        # a version's text is fixed once it ships: change the text by adding a new
+        # file (name.v2.md) and pin it here. Line endings are normalised so a
+        # Windows checkout hashes the same as CI.
+        pinned = {
+            "triage.v1.md": "f240805758e1645c9ab8546b1843062d21c5f2220f6db6d49329e6a5c8adea74",
+            "value.v1.md": "ff41bfc5ecc6e673b77c30d1930419559c9df2fa7328cadf9d49166fc621c51f",
+        }
+        package = resources.files("freelancer_agent.prompts")
+        shipped = {
+            entry.name: hashlib.sha256(
+                entry.read_text(encoding="utf-8").replace("\r\n", "\n").encode("utf-8")
+            ).hexdigest()
+            for entry in package.iterdir()
+            if entry.name.endswith(".md")
+        }
+        assert shipped == pinned
 
     def test_a_missing_version_fails_loudly(self) -> None:
         with pytest.raises(FileNotFoundError):
@@ -68,16 +89,31 @@ class TestSections:
         assert 'id="bbbbbbbbbbbbbbbb"' in block
         assert 'id="aaaaaaaaaaaaaaaa"' not in block
 
-    def test_unpaired_surrogates_become_replacement_characters(self) -> None:
-        block = untrusted("note", "a" + chr(0xDC00) + "b")
-        block.encode("utf-8")  # sendable
-        assert "�" in block
+    def test_each_unpaired_surrogate_becomes_one_replacement_character(self) -> None:
+        text = "a" + chr(0xDC00) + "b" + chr(0xD800) * 3
+        assert sendable(text) == "a�b���"
+        match = BLOCK.fullmatch(untrusted("note", text))
+        assert match is not None
+        assert match[2] == "a�b���"
 
     @pytest.mark.parametrize(
         ("text", "limit", "expected"),
-        [(None, 5, ""), ("", 5, ""), ("abcde", 5, "abcde"), ("abcdef", 5, "abcde\n[truncated]")],
+        [
+            (None, 5, ""),
+            ("", 5, ""),
+            ("abcde", 5, "abcde"),
+            ("abcdef", 5, "abcde\n[truncated]"),
+            # Bytes, not characters: two 4 byte emoji fit in 8 bytes, not in 7.
+            ("\U0001f600\U0001f600", 8, "\U0001f600\U0001f600"),
+            ("\U0001f600\U0001f600", 7, "\U0001f600\n[truncated]"),
+            # A cut never splits a character.
+            ("a中", 2, "a\n[truncated]"),
+            # A surrogate counts as the 3 byte character it is sent as.
+            (chr(0xD800) * 2, 6, "��"),
+            (chr(0xD800) * 2, 5, "�\n[truncated]"),
+        ],
     )
-    def test_clip(self, text: str | None, limit: int, expected: str) -> None:
+    def test_clip_limits_utf8_bytes(self, text: str | None, limit: int, expected: str) -> None:
         assert clip(text, limit) == expected
 
 
