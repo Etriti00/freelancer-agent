@@ -10,9 +10,9 @@ which the model validates the same way. Depth is tuned with ``reasoning.effort``
 
 As with Anthropic, the SDK's retries are off and the client depends only on its
 arguments: an explicit base URL and key, no proxy or certificate settings from
-the environment, and a refusal to start while any other ``OPENAI_*`` variable is
-set (the SDK reads those to change the endpoint, add organization, project or
-custom headers, or log requests).
+the environment, no redirects followed, and a refusal to start while any other
+``OPENAI_*`` variable is set (the SDK reads those to change the endpoint, add
+organization, project or custom headers, or log requests).
 """
 
 from __future__ import annotations
@@ -142,7 +142,11 @@ class OpenAIAdapter:
             base_url=base_url,
             timeout=config.timeout_s,
             max_retries=0,
-            http_client=openai.DefaultHttpx2Client(transport=isolated_transport(), trust_env=False),
+            # Redirects are never followed (the SDK default follows them): the
+            # prompt would go to the other host and its reply pass as the model's.
+            http_client=openai.DefaultHttpx2Client(
+                transport=isolated_transport(), trust_env=False, follow_redirects=False
+            ),
         )
 
     @property

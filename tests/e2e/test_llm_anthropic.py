@@ -340,6 +340,13 @@ class TestNoRetry:
             NoRetryCase(
                 api_error(400, "invalid_request_error"), ("permanent", "http_400", None, None, 0)
             ),
+            # Never followed: the prompt would go to the other host, and its reply
+            # would be taken as the model's. Port 9 is dead, so following would
+            # show up as a connection failure instead.
+            NoRetryCase(
+                Reply(status=307, headers={"Location": "http://127.0.0.1:9/v1/messages"}, raw=b""),
+                ("permanent", "http_307", None, None, 0),
+            ),
         ],
         ids=[
             "refusal",
@@ -353,6 +360,7 @@ class TestNoRetry:
             "stop_free_text",
             "text_not_a_string",
             "bad_request",
+            "redirect",
         ],
     )
     def test_a_failure_retrying_cannot_fix_goes_straight_to_the_fallback(

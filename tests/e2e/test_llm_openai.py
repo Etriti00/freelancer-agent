@@ -248,6 +248,13 @@ class TestNoRetry:
             NoRetryCase(
                 openai_error(401, "authentication_error"), ("permanent", "http_401", None, None, 0)
             ),
+            # Never followed: the prompt would go to the other host, and its reply
+            # would be taken as the model's. Port 9 is dead, so following would
+            # show up as a connection failure instead.
+            NoRetryCase(
+                Reply(status=307, headers={"Location": "http://127.0.0.1:9/v1/responses"}, raw=b""),
+                ("permanent", "http_307", None, None, 0),
+            ),
         ],
         ids=[
             "max_output_tokens",
@@ -262,6 +269,7 @@ class TestNoRetry:
             "text_not_a_string",
             "bad_request",
             "bad_key",
+            "redirect",
         ],
     )
     def test_a_failure_retrying_cannot_fix_goes_straight_to_the_fallback(

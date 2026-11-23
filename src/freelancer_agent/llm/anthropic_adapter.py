@@ -9,7 +9,8 @@ parameters are never sent (API version 2026-10-21 rejects them); depth is tuned
 with ``effort``.
 
 The client depends on nothing but its arguments: an explicit base URL and key,
-no proxy or certificate settings from the environment, and a refusal to start
+no proxy or certificate settings from the environment, no redirects followed,
+and a refusal to start
 while any other ``ANTHROPIC_*`` variable is set, because the SDK reads those to
 change the endpoint, add headers that replace the key, or log full prompts.
 """
@@ -69,8 +70,10 @@ class AnthropicAdapter:
             base_url=base_url,
             timeout=config.timeout_s,
             max_retries=0,
+            # Redirects are never followed (the SDK default follows them): the
+            # prompt would go to the other host and its reply pass as the model's.
             http_client=anthropic.DefaultHttpxClient(
-                transport=isolated_transport(), trust_env=False
+                transport=isolated_transport(), trust_env=False, follow_redirects=False
             ),
         )
 
