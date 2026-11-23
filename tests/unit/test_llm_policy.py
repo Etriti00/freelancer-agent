@@ -220,9 +220,39 @@ def record(**changes: object) -> LlmCallRecord:
 
 
 class TestModelConfig:
-    def test_anthropic_models_refuse_temperature(self) -> None:
-        with pytest.raises(ValidationError, match="use effort"):
-            ModelConfig(provider="anthropic", model="m", temperature=0.2)
+    @pytest.mark.parametrize("provider", ["anthropic", "openai", "gemini"])
+    def test_no_provider_takes_temperature(self, provider: str) -> None:
+        # Every current model is tuned by effort; sampling parameters are refused.
+        with pytest.raises(ValidationError, match="temperature"):
+            ModelConfig.model_validate({"provider": provider, "model": "m", "temperature": 0.2})
+
+    @pytest.mark.parametrize(
+        ("provider", "accepted", "refused"),
+        [
+            ("anthropic", ["low", "medium", "high", "xhigh", "max"], []),
+            ("openai", ["low", "medium", "high", "xhigh", "max"], []),
+            ("gemini", ["low", "medium", "high"], ["xhigh", "max"]),
+        ],
+    )
+    def test_effort_is_limited_to_the_levels_the_provider_documents(
+        self, provider: str, accepted: list[str], refused: list[str]
+    ) -> None:
+        for effort in accepted:
+            ModelConfig.model_validate({"provider": provider, "model": "m", "effort": effort})
+        for effort in refused:
+            with pytest.raises(ValidationError, match=f"not {effort}"):
+                ModelConfig.model_validate({"provider": provider, "model": "m", "effort": effort})
+
+    @pytest.mark.parametrize(
+        "model", ["", "-leading-dash", "models/x", "a b", "x:generateContent", "x?key=1", "m" * 101]
+    )
+    def test_a_model_id_is_safe_in_a_url_path(self, model: str) -> None:
+        with pytest.raises(ValidationError, match="model"):
+            ModelConfig(provider="gemini", model=model)
+
+    @pytest.mark.parametrize("model", ["gemini-3.8-flash", "gpt-6.1-sol", "claude_x.1", "m" * 100])
+    def test_real_model_ids_are_accepted(self, model: str) -> None:
+        assert ModelConfig(provider="gemini", model=model).model == model
 
     def test_prices_come_in_pairs(self) -> None:
         with pytest.raises(ValidationError, match="neither"):
@@ -247,7 +277,7 @@ PRICED = {"input_usd_per_mtok": 1, "output_usd_per_mtok": 2}
 class TestBuildRoleModels:
     def test_builds_only_the_requested_roles(self) -> None:
         llm = llm_config(triage={"provider": "anthropic", "model": "claude-haiku-5-5", **PRICED})
-        # The critic is gemini (not available yet); it is not requested, so not needed.
+        # The critic (gemini) is not requested, so its key is not needed.
         built = build_role_models(
             llm, [Role.TRIAGE, Role.FALLBACK], secrets=[FakeSecrets(anthropic_api_key="k")]
         )
@@ -260,12 +290,25 @@ class TestBuildRoleModels:
                 llm_config(), [Role.TRIAGE], secrets=[FakeSecrets(anthropic_api_key="k")]
             )
 
-    def test_other_providers_are_not_available_yet(self) -> None:
-        llm = llm_config(critic={"provider": "gemini", "model": "g", **PRICED})
-        with pytest.raises(ConfigError, match="not available yet"):
-            build_role_models(llm, [Role.CRITIC], secrets=[FakeSecrets(anthropic_api_key="k")])
+    def test_each_provider_gets_its_own_adapter_and_key(self) -> None:
+        llm = llm_config(
+            triage={"provider": "anthropic", "model": "claude-haiku-5-5", **PRICED},
+            critic={"provider": "gemini", "model": "gemini-3.8-flash", **PRICED},
+            fallback={"provider": "openai", "model": "gpt-6.1-sol", **PRICED},
+        )
+        keys = FakeSecrets(anthropic_api_key="a", gemini_api_key="g", openai_api_key="o")
+        built = build_role_models(llm, [Role.TRIAGE, Role.CRITIC, Role.FALLBACK], secrets=[keys])
+        assert {role: model.adapter.provider for role, model in built.items()} == {
+            Role.TRIAGE: "anthropic",
+            Role.CRITIC: "gemini",
+            Role.FALLBACK: "openai",
+        }
 
-    def test_the_api_key_is_required(self) -> None:
-        llm = llm_config(triage={"provider": "anthropic", "model": "m", **PRICED})
-        with pytest.raises(ConfigError, match="anthropic_api_key"):
-            build_role_models(llm, [Role.TRIAGE], secrets=[FakeSecrets()])
+    @pytest.mark.parametrize("provider", ["anthropic", "openai", "gemini"])
+    def test_the_providers_api_key_is_required(self, provider: str) -> None:
+        llm = llm_config(triage={"provider": provider, "model": "m", **PRICED})
+        # Another provider's key does not stand in for it.
+        others = {f"{name}_api_key": "k" for name in ("anthropic", "openai", "gemini")}
+        del others[f"{provider}_api_key"]
+        with pytest.raises(ConfigError, match=f"{provider}_api_key"):
+            build_role_models(llm, [Role.TRIAGE], secrets=[FakeSecrets(**others)])

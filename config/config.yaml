@@ -44,9 +44,13 @@ pricing:
   max_over_budget_ratio: 1.5
   owner_below_floor: refuse
 
-# Anthropic models take effort, not temperature. Prices are USD per million
-# tokens from the provider's pricing page (checked 2026-11-10) and drive the
-# daily spend cap.
+# Every model is tuned by effort (Anthropic effort, OpenAI reasoning.effort,
+# Gemini thinkingLevel); sampling parameters are not sent. Thinking counts
+# against max_tokens. Prices are USD per million tokens from each provider's
+# pricing page (Anthropic checked 2026-11-10, OpenAI and Gemini 2026-11-23) and
+# drive the daily spend cap. Gemini 3.8 Flash is $0.75/$3.75 until 2026-12-31;
+# the $1.50/$7.50 standard rate from 2027-01-01 is used so the cap never
+# undercounts.
 llm:
   triage:
     { provider: anthropic, model: claude-haiku-5-5, effort: low, max_tokens: 2000,
@@ -57,5 +61,9 @@ llm:
   generator:
     { provider: anthropic, model: claude-sonnet-5-5, effort: medium, max_tokens: 6000,
       timeout_s: 180, input_usd_per_mtok: 2.00, output_usd_per_mtok: 10.00 }
-  critic:    { provider: gemini,    model: gemini-3.8-flash,  temperature: 0.0, timeout_s: 60 }
-  fallback:  { provider: openai,    model: gpt-6.1-sol,       temperature: 0.4, timeout_s: 60 }
+  critic:
+    { provider: gemini, model: gemini-3.8-flash, effort: medium, max_tokens: 6000,
+      timeout_s: 180, input_usd_per_mtok: 1.50, output_usd_per_mtok: 7.50 }
+  fallback:
+    { provider: openai, model: gpt-6.1-sol, effort: low, max_tokens: 6000,
+      timeout_s: 180, input_usd_per_mtok: 2.00, output_usd_per_mtok: 10.00 }

@@ -27,9 +27,7 @@ REPO_CONFIG = Path(__file__).resolve().parents[2] / "config" / "config.yaml"
 
 
 def _model(provider: str = "anthropic") -> dict[str, Any]:
-    # Anthropic models take effort; the other providers take temperature.
-    tuning = {"effort": "low"} if provider == "anthropic" else {"temperature": 0.0}
-    return {"provider": provider, "model": "m", "timeout_s": 60, **tuning}
+    return {"provider": provider, "model": "m", "timeout_s": 60, "effort": "low"}
 
 
 VALID: dict[str, Any] = {
@@ -152,7 +150,7 @@ def test_caps_may_use_the_whole_allowance_exactly() -> None:
         (("pricing", "min_hourly_rate_usd"), "12.345", "decimal places"),
         (("pricing", "owner_below_floor"), "allow", "'refuse' or 'confirm'"),
         (("llm", "critic"), _model("mistral"), "anthropic"),
-        (("llm", "critic"), {**_model(), "model": "   "}, "at least 1 character"),
+        (("llm", "critic"), {**_model(), "model": "   "}, "should match pattern"),
     ],
 )
 def test_invalid_config_is_rejected(path: tuple[str, ...], value: object, message: str) -> None:

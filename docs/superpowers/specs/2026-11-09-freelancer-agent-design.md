@@ -155,7 +155,8 @@ freelancer-agent/
 │   ├── domain/            # pure: models, transitions, content_hash, pricing_policy,
 │   │                      #   fit_scoring, proposal_checks, injection_heuristics, timeparse
 │   ├── freelancer/        # client.py (allowlist), schemas.py, rate_limit.py
-│   ├── llm/               # base.py, wrapper.py, anthropic.py, openai.py, gemini.py, factory.py
+│   ├── llm/               # types.py, policy.py, service.py (wrapper and factory), transport.py,
+│   │                      #   anthropic_adapter.py, openai_adapter.py, gemini_adapter.py
 │   ├── prompts/           # triage.v1.md, value.v1.md, proposal.v1.md, critic.v1.md, prompts.py
 │   ├── pipeline/          # discover.py, triage.py, analyse.py, draft.py (persists drafts, never tokens),
 │   │                      #   cards.py (mints tokens, sends cards), submit.py, reconcile.py
@@ -403,16 +404,19 @@ pricing:
   owner_above_ceiling: refuse      # refuse | confirm
 mcp:                               # laptop config only
   freelancer_read_credential: none # none | scoped | accepted_risk (ADR 0004)
-llm:                               # Anthropic roles take effort; temperature is rejected by
-                                   # the API (version 2026-10-21) and refused at startup
+llm:                               # every role takes effort (Anthropic effort, OpenAI
+                                   # reasoning.effort, Gemini thinkingLevel: low, medium, high);
+                                   # temperature is refused at startup for every provider
   triage:    { provider: anthropic, model: claude-haiku-5-5,  effort: low,    max_tokens: 2000,
                timeout_s: 60, input_usd_per_mtok: 0.10, output_usd_per_mtok: 0.50 }
   analyst:   { provider: anthropic, model: claude-sonnet-5-5, effort: medium, max_tokens: 6000,
                timeout_s: 180, input_usd_per_mtok: 2.00, output_usd_per_mtok: 10.00 }
   generator: { provider: anthropic, model: claude-sonnet-5-5, effort: medium, max_tokens: 6000,
                timeout_s: 180, input_usd_per_mtok: 2.00, output_usd_per_mtok: 10.00 }
-  critic:    { provider: gemini,    model: gemini-3.8-flash,  temperature: 0.0, timeout_s: 60 }
-  fallback:  { provider: openai,    model: gpt-6.1-sol,       temperature: 0.4, timeout_s: 60 }
+  critic:    { provider: gemini,    model: gemini-3.8-flash,  effort: medium, max_tokens: 6000,
+               timeout_s: 180, input_usd_per_mtok: 1.50, output_usd_per_mtok: 7.50 }
+  fallback:  { provider: openai,    model: gpt-6.1-sol,       effort: low,    max_tokens: 6000,
+               timeout_s: 180, input_usd_per_mtok: 2.00, output_usd_per_mtok: 10.00 }
   # Every role that is called needs both prices (USD per million tokens): they price
   # each llm_calls row and drive daily_llm_budget_usd. max_tokens defaults to 2000
   # (thinking included) and must fit the timeout: max_tokens <= (timeout_s - 10) * 40,
@@ -440,6 +444,8 @@ class LLMService:  # the only entry point callers use
 
 build_role_models(llm_config, roles)  # builds only the roles a caller needs
 ```
+
+Adapters: Anthropic (Messages API through the `anthropic` SDK, `output_config.format` with the SDK's `transform_schema`), OpenAI (Responses API through the `openai` SDK, strict `json_schema` text format with every property required, `store: false`), and Gemini (the `generateContent` REST method called directly over httpx2 with `responseJsonSchema` and `store: false`; ADR 0003 records why not the SDK). Each refuses or ignores environment settings that could redirect requests or log bodies, ignores proxy and CA variables, and sends no sampling parameters. Gemini thinking tokens count as output, as they are billed.
 
 Roles are `triage`, `analyst`, `generator`, `critic`, `fallback`. The service checks the daily spend before every attempt, makes up to 3 attempts with exponential backoff and equal jitter on 429, 5xx and timeouts (honouring `retry-after` up to 60 seconds and `x-should-retry`; a timeout is retried at most once because it may already be billed), gives one schema correction that names only declared fields and error types, falls back to the `fallback` role on any other failure, and writes an `llm_calls` row per attempt. Refused, truncated and lost replies are priced (lost ones at a worst case estimate) so nothing escapes the cap. System plus user text is at most 60,000 UTF-8 bytes; since a token covers at least one byte, that bounds the input tokens of an attempt (and the worst case estimate counts bytes for the same reason). No role receives tools. The cap is checked, not reserved, so a day can end at most one attempt over it; the runner's workflow therefore uses a concurrency group with `cancel-in-progress: false` so two runs never spend in parallel.
 
@@ -638,17 +644,17 @@ Follows the owner's testing rules: E2E first, mocks only at the network boundary
 
 ### 11.1 Cost estimate (assumptions, prices are config and must be updated from provider pages)
 
-List prices checked on the Anthropic pricing page on 2026-11-10 (the values in `config.yaml`): Claude Haiku 5.5 0.10 USD in and 0.50 USD out per million tokens (prompts up to 100,000 tokens; above that five times as much, which the service's prompt size limit of 60,000 UTF-8 bytes keeps out of reach, as a token covers at least one byte); Claude Sonnet 5.5 2 USD in and 10 USD out. Gemini flash class 0.3 in and 2.5 out is still a planning assumption until its adapter lands. Output tokens include adaptive thinking, so the output estimates below allow for it.
+List prices checked on the Anthropic pricing page on 2026-11-10 (the values in `config.yaml`): Claude Haiku 5.5 0.10 USD in and 0.50 USD out per million tokens (prompts up to 100,000 tokens; above that five times as much, which the service's prompt size limit of 60,000 UTF-8 bytes keeps out of reach, as a token covers at least one byte); Claude Sonnet 5.5 2 USD in and 10 USD out. Checked on the OpenAI and Gemini pricing pages on 2026-11-23: GPT-6.1 Sol 2 USD in and 10 USD out (prompts up to 272,000 tokens); Gemini 3.8 Flash 0.75 in and 3.75 out until 2026-12-31, then 1.50 in and 7.50 out, and the config already uses the later rate so the cap never undercounts. Output tokens include thinking for all three providers, so the output estimates below allow for it.
 
 | Step | Per unit tokens | Units per active run | Cost per run |
 |---|---|---|---|
 | Triage (Haiku 5.5, effort low), truncated description | 1.5k in, 300 out | 12 | about 0.004 USD |
 | Value analysis + price (Sonnet 5.5, effort medium) | 4k in, 2k out | 1 to 2 | about 0.028 USD each |
 | Proposal draft (Sonnet 5.5, effort medium) | 3k in, 1.5k out | 1 to 2 | about 0.021 USD each |
-| Critic (flash class) | 2k in, 250 out | 1 to 2 | about 0.003 USD each |
-| Total | | | about 0.004 USD on a run with no draft, about 0.11 USD with two drafts |
+| Critic (Gemini 3.8 Flash, thinking medium) | 2k in, 1.25k out | 1 to 2 | about 0.012 USD each |
+| Total | | | about 0.004 USD on a run with no draft, about 0.13 USD with two drafts |
 
-With 16 active hours per day and the 4 drafts per day cap: roughly 16 x 0.004 for triage plus 4 x 0.052 for drafts, about 0.27 USD per day, about 8 USD per month; worst case bounded by `daily_llm_budget_usd` (2 USD per UTC day, so at most about 60 USD, and at most one attempt over the cap per day because the cap is checked before each attempt, not reserved). Infrastructure: Cloudflare Worker free tier, managed Postgres free tier, healthchecks free tier [VERIFY each].
+With 16 active hours per day and the 4 drafts per day cap: roughly 16 x 0.004 for triage plus 4 x 0.061 for drafts, about 0.31 USD per day, about 9 USD per month; worst case bounded by `daily_llm_budget_usd` (2 USD per UTC day, so at most about 60 USD, and at most one attempt over the cap per day because the cap is checked before each attempt, not reserved). Infrastructure: Cloudflare Worker free tier, managed Postgres free tier, healthchecks free tier [VERIFY each].
 
 **GitHub Actions minutes.** The free private repository allowance is 2000 minutes per month [VERIFY plan]; the paid GitHub Pro plan is believed to include 3000 [VERIFY]. Each job bills at least one whole minute, Linux runners only, and all workflows in the repository draw on the same pool. Assumptions, stated so Etrit can change them: 30 days; 16 active hours so 16 hourly runs per day; 20 Telegram events per day, each one running a `decide` job (a tap or a ForceReply reply is one event, so an edited draft costs three events: the Change price tap, the reply, and the final Approve tap); 7 submit jobs per day (4 approved bids at the `max_drafts_per_day` cap plus about 3 re dispatches from reconcile, MCP, or `/resume`); 4 `mcp-dispatch.yml task=send_cards` runs per day; 8 `eval.yml` runs per month at 6 minutes; 20 PR pushes per month running `ci.yml` at about 12 job minutes each (parallel jobs bill separately).
 

@@ -14,6 +14,12 @@ Define a `ProviderAdapter` protocol (one configured model; `wire_schema(json_sch
 
 No role is given tools. Differences from the social engagement design: sync API (workload is sequential), roles for triage and analyst, and cost caps enforced before each call.
 
+## Amendment (2026-11-23): Gemini over REST, effort everywhere
+
+* **Gemini is called over REST, not through `google-genai`.** Reading the SDK (2.34) showed that, even with an explicit key and `vertexai=False`, its client reads `GOOGLE_GEMINI_BASE_URL` (endpoint), `GOOGLE_GENAI_USE_VERTEXAI` and `GOOGLE_GENAI_USE_ENTERPRISE` (backend), `GOOGLE_GENAI_HTTP_CLIENT` (HTTP library), and `SSL_CERT_FILE` and `SSL_CERT_DIR` (trust store). It also follows redirects, which would carry the key header to the redirect target, and puts raw response bodies in its exception text. Its `generate_content` sends and parses in one call, so a request that never left could not be told apart from an unreadable reply that was billed. The adapter instead sends one POST to the documented `v1beta/models/{model}:generateContent` method. The URL and key header are explicit, the transport is isolated, and redirects are off. The reply is validated with strict Pydantic models. The wire field names were taken from the SDK's own request converter, and the E2E suite pins the request body. This also drops google-auth, requests, websockets and tenacity from the dependency tree. Anthropic and OpenAI keep their official SDKs, which share one generator and isolate cleanly through an explicit httpx2 client.
+* **Every provider is tuned by effort.** Temperature is gone from the config. Anthropic rejects it (API version 2026-10-21), GPT-6 models are reasoning models tuned by `reasoning.effort`, and Gemini 3.6 and newer ignore sampling parameters, with Google asking callers to remove them. Effort maps to Anthropic `effort`, OpenAI `reasoning.effort`, and Gemini `thinkingConfig.thinkingLevel`, which accepts only low, medium and high. Config validation enforces each provider's documented levels.
+* **No provider stores the exchange.** OpenAI and Gemini requests send `store: false`.
+
 ## Alternatives considered
 
 * **A multi provider library (for example LiteLLM).** Rejected: extra dependency layer over three official SDKs and a past yanked release incident on another project.
@@ -23,6 +29,6 @@ No role is given tools. Differences from the social engagement design: sync API 
 ## Consequences
 
 * Swapping models per role is a config change, measured by the eval suite.
-* Three SDKs to maintain; adapter E2E tests with stub servers catch format drift.
+* Two SDKs and one REST client to maintain; adapter E2E tests with stub servers pin each wire format, so drift shows up as a failing test or a classified error, never as silent misuse.
 * Provider structured output guarantees differ, so every response is validated by the same Pydantic model.
 * Prices per model live in config and drive the spend cap.

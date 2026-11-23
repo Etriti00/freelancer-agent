@@ -23,10 +23,13 @@ from freelancer_agent.config import (
     DEFAULT_SECRET_SOURCES,
     ConfigError,
     LlmConfig,
+    ModelConfig,
+    Provider,
+    SecretName,
     SecretSource,
     require_secret,
 )
-from freelancer_agent.llm.anthropic_adapter import API_BASE_URL, AnthropicAdapter
+from freelancer_agent.llm import anthropic_adapter, gemini_adapter, openai_adapter
 from freelancer_agent.llm.policy import (
     MAX_ATTEMPTS,
     MAX_PROMPT_BYTES,
@@ -269,14 +272,30 @@ class LLMService:
         )
 
 
+_KEYS: Mapping[Provider, SecretName] = {
+    "anthropic": "anthropic_api_key",
+    "openai": "openai_api_key",
+    "gemini": "gemini_api_key",
+}
+BASE_URLS: Mapping[Provider, str] = {
+    "anthropic": anthropic_adapter.API_BASE_URL,
+    "openai": openai_adapter.API_BASE_URL,
+    "gemini": gemini_adapter.API_BASE_URL,
+}
+
+
 def build_role_models(
     llm: LlmConfig,
     roles: Iterable[Role],
     *,
     secrets: Sequence[SecretSource] = DEFAULT_SECRET_SOURCES,
-    anthropic_base_url: str = API_BASE_URL,
+    base_urls: Mapping[Provider, str] = BASE_URLS,
 ) -> dict[Role, RoleModel]:
-    """Models for the requested roles only, so an unused role's provider is not needed."""
+    """Models for the requested roles only, so an unused role's provider is not needed.
+
+    ``base_urls`` exists for tests (local stub servers); the runner uses the
+    providers' public endpoints.
+    """
     built: dict[Role, RoleModel] = {}
     for role in roles:
         config = getattr(llm, role.value)
@@ -284,9 +303,19 @@ def build_role_models(
             continue
         if config.input_usd_per_mtok is None or config.output_usd_per_mtok is None:
             raise ConfigError(f"llm.{role.value} needs prices: the daily spend cap depends on them")
-        if config.provider != "anthropic":
-            raise ConfigError(f"llm.{role.value}: provider {config.provider} is not available yet")
-        api_key = require_secret("anthropic_api_key", secrets).get_secret_value()
-        adapter = AnthropicAdapter(config, api_key=api_key, base_url=anthropic_base_url)
+        adapter = _adapter(config, secrets, base_urls[config.provider])
         built[role] = RoleModel(adapter, config.input_usd_per_mtok, config.output_usd_per_mtok)
     return built
+
+
+def _adapter(
+    config: ModelConfig, secrets: Sequence[SecretSource], base_url: str
+) -> ProviderAdapter:
+    api_key = require_secret(_KEYS[config.provider], secrets).get_secret_value()
+    match config.provider:
+        case "anthropic":
+            return anthropic_adapter.AnthropicAdapter(config, api_key=api_key, base_url=base_url)
+        case "openai":
+            return openai_adapter.OpenAIAdapter(config, api_key=api_key, base_url=base_url)
+        case "gemini":
+            return gemini_adapter.GeminiAdapter(config, api_key=api_key, base_url=base_url)
