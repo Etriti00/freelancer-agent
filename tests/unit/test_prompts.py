@@ -17,7 +17,9 @@ BLOCK = re.compile(
 
 
 class TestLoad:
-    @pytest.mark.parametrize(("name", "version"), [("triage", 1), ("value", 1)])
+    @pytest.mark.parametrize(
+        ("name", "version"), [("triage", 1), ("value", 1), ("proposal", 1), ("critic", 1)]
+    )
     def test_shipped_prompts_load_with_their_id(self, name: str, version: int) -> None:
         prompt = load(name, version)
         assert prompt.id == f"{name}@{version}"
@@ -40,6 +42,8 @@ class TestLoad:
         # file (name.v2.md) and pin it here. Line endings are normalised so a
         # Windows checkout hashes the same as CI.
         pinned = {
+            "critic.v1.md": "44814248a98eef9b37c43614cc59cc04773361eba6a03e10cdcc1af5291b266a",
+            "proposal.v1.md": "2839556b470fb3b0b8e5abe9b0d863f1fc23a6b67c695a8431c2ac97ccec6526",
             "triage.v1.md": "43e7c1df168ceb5dcb459c273a25bab831a5d39bc73b0b5be3982817f916b97d",
             "value.v1.md": "42c1679857ad88b59e0e4b81b3c7c6a8770d5c2f30b0cc3af6a6945125abb896",
         }
@@ -91,10 +95,10 @@ class TestSections:
 
     def test_each_unpaired_surrogate_becomes_one_replacement_character(self) -> None:
         text = "a" + chr(0xDC00) + "b" + chr(0xD800) * 3
-        assert sendable(text) == "a�b���"
+        assert sendable(text) == "a\ufffdb\ufffd\ufffd\ufffd"
         match = BLOCK.fullmatch(untrusted("note", text))
         assert match is not None
-        assert match[2] == "a�b���"
+        assert match[2] == "a\ufffdb\ufffd\ufffd\ufffd"
 
     @pytest.mark.parametrize(
         ("text", "limit", "expected"),
@@ -107,10 +111,10 @@ class TestSections:
             ("\U0001f600\U0001f600", 8, "\U0001f600\U0001f600"),
             ("\U0001f600\U0001f600", 7, "\U0001f600\n[truncated]"),
             # A cut never splits a character.
-            ("a中", 2, "a\n[truncated]"),
+            ("a\u4e2d", 2, "a\n[truncated]"),
             # A surrogate counts as the 3 byte character it is sent as.
-            (chr(0xD800) * 2, 6, "��"),
-            (chr(0xD800) * 2, 5, "�\n[truncated]"),
+            (chr(0xD800) * 2, 6, "\ufffd\ufffd"),
+            (chr(0xD800) * 2, 5, "\ufffd\n[truncated]"),
         ],
     )
     def test_clip_limits_utf8_bytes(self, text: str | None, limit: int, expected: str) -> None:

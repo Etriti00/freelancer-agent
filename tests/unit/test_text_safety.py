@@ -303,6 +303,14 @@ class TestProposalBlocking:
         over = at_limit[:-1] + GRINNING_FACE  # same character count, one more unit
         assert check_proposal(over, PORTFOLIO).issues == (ProposalIssue.TOO_LONG,)
 
+    @pytest.mark.parametrize("surrogate", [chr(0xD800), chr(0xDFFF), chr(0xDC00) * 5_000])
+    def test_an_unpaired_surrogate_blocks_instead_of_crashing(self, surrogate: str) -> None:
+        # Model output can carry one through a JSON escape such as "\ud800"; such
+        # text cannot be sent or stored, so it is a hidden character issue.
+        assert check_proposal(GOOD + surrogate, PORTFOLIO).issues == (
+            ProposalIssue.HIDDEN_CHARACTERS,
+        )
+
     def test_short_and_empty_proposals_are_blocked(self) -> None:
         assert check_proposal("I can do it.", PORTFOLIO).issues == (ProposalIssue.TOO_SHORT,)
         assert check_proposal("   ", PORTFOLIO).issues == (ProposalIssue.EMPTY,)

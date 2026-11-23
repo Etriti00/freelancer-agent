@@ -19,7 +19,7 @@ _FILE = re.compile(r"^(?P<name>[a-z_]{1,32})\.v(?P<version>[1-9][0-9]{0,3})\.md$
 _LABEL = re.compile(r"^[a-z_]{1,32}$")
 _NONCE_BYTES = 8
 _SURROGATE = re.compile("[\ud800-\udfff]")
-REPLACEMENT = "�"
+REPLACEMENT = "\ufffd"
 TRUNCATED = "\n[truncated]"
 
 

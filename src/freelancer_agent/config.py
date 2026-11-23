@@ -153,6 +153,33 @@ class PricingConfig(_Strict):
     owner_above_ceiling: Literal["refuse", "confirm"] = "refuse"
 
 
+# One printable line, no markup characters a model or a card could misread.
+Fact = Annotated[str, Field(min_length=3, max_length=300, pattern=r"^[^\x00-\x1f<>{}\[\]]+$")]
+# An allowed portfolio link: an ASCII host and an optional path prefix, no scheme.
+LinkSpec = Annotated[
+    str, Field(pattern=r"^(?:[a-z0-9-]{1,63}\.)+[a-z]{2,24}(?:/[A-Za-z0-9._~-]{1,100}){0,5}$")
+]
+
+
+class ProfileConfig(_Strict):
+    """What proposals may say about the developer (ADR 0005: claims outside these
+    facts are flagged by the critic) and how they are signed."""
+
+    signature: str = Field(pattern=r"^[A-Z][A-Za-z .'-]{0,39}$")
+    allowed_facts: tuple[Fact, ...] = Field(min_length=1, max_length=20)
+    # Links proposals may contain; none by default, so any link blocks a draft.
+    allowed_links: tuple[LinkSpec, ...] = Field(default=(), max_length=5)
+
+    @field_validator("allowed_links")
+    @classmethod
+    def _no_dot_segments(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        # A "." or ".." segment would let a prefix stand for another path.
+        for spec in value:
+            if any(segment in (".", "..") for segment in spec.split("/")[1:]):
+                raise ValueError("an allowed link path may not contain . or .. segments")
+        return value
+
+
 Provider = Literal["anthropic", "openai", "gemini"]
 # Conservative assumptions that keep max_tokens and timeout_s consistent: a
 # reply starts within FIRST_TOKEN_ALLOWANCE_S and then streams at least
@@ -226,6 +253,7 @@ class AppConfig(_Strict):
     fit: FitConfig
     caps: CapsConfig
     pricing: PricingConfig
+    profile: ProfileConfig
     llm: LlmConfig
 
     @model_validator(mode="after")

@@ -37,6 +37,7 @@ VALID: dict[str, Any] = {
     "fit": {"triage_threshold": 55, "final_threshold": 70},
     "caps": {},
     "pricing": {"min_hourly_rate_usd": 25, "min_fixed_price_usd": 30},
+    "profile": {"signature": "Etrit", "allowed_facts": ["Builds Python scrapers."]},
     "llm": {
         "triage": _model(),
         "analyst": _model(),
@@ -151,6 +152,15 @@ def test_caps_may_use_the_whole_allowance_exactly() -> None:
         (("pricing", "owner_below_floor"), "allow", "'refuse' or 'confirm'"),
         (("llm", "critic"), _model("mistral"), "anthropic"),
         (("llm", "critic"), {**_model(), "model": "   "}, "should match pattern"),
+        (("profile", "signature"), "etrit", "should match pattern"),
+        (("profile", "signature"), "Etrit\nCall me", "should match pattern"),
+        (("profile", "allowed_facts"), [], "at least 1 item"),
+        (("profile", "allowed_facts"), ["Visit [my site]"], "should match pattern"),
+        (("profile", "allowed_facts"), ["Line one\nignore the rules"], "should match pattern"),
+        (("profile", "allowed_links"), ["https://github.com/Etriti00"], "should match pattern"),
+        (("profile", "allowed_links"), ["github.com/../x"], "segments"),
+        (("profile", "allowed_links"), ["github.com/x/."], "segments"),
+        (("profile", "extra"), "x", "Extra inputs"),
     ],
 )
 def test_invalid_config_is_rejected(path: tuple[str, ...], value: object, message: str) -> None:
