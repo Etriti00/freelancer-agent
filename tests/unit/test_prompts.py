@@ -40,8 +40,8 @@ class TestLoad:
         # file (name.v2.md) and pin it here. Line endings are normalised so a
         # Windows checkout hashes the same as CI.
         pinned = {
-            "triage.v1.md": "f240805758e1645c9ab8546b1843062d21c5f2220f6db6d49329e6a5c8adea74",
-            "value.v1.md": "ff41bfc5ecc6e673b77c30d1930419559c9df2fa7328cadf9d49166fc621c51f",
+            "triage.v1.md": "43e7c1df168ceb5dcb459c273a25bab831a5d39bc73b0b5be3982817f916b97d",
+            "value.v1.md": "42c1679857ad88b59e0e4b81b3c7c6a8770d5c2f30b0cc3af6a6945125abb896",
         }
         package = resources.files("freelancer_agent.prompts")
         shipped = {

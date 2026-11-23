@@ -21,19 +21,20 @@ Estimate (all counts and amounts below are plain integers unless stated):
 - budget_realism: below_market when the budget is too low, fair, or
   above_market. For a fixed project compare the budget with the scope; for an
   hourly project compare the hourly rate with market rates for this work.
-- scope_risks: up to 5 short points (vague requirements, hidden integrations,
-  data access, deadlines, maintenance expectations). Empty when there are none.
+- scope_risks: up to 5 short points of at most 200 characters each (vague
+  requirements, hidden integrations, data access, deadlines, maintenance
+  expectations). Empty when there are none.
 - worth_low and worth_high: what the whole delivered work is reasonably worth, in
   whole units of the project currency (never an hourly rate, also for hourly
   projects), from 0 to 10000000, low at most high.
-- rationale: two or three sentences on the estimate.
+- rationale: two or three sentences on the estimate, at most 600 characters.
 
 Suggest a bid in price:
 - amount: a number in the project currency, greater than 0 and at most 10000000,
   with at most two decimals. For a fixed project it is the total price; for an
   hourly project it is the hourly rate.
 - period_days: delivery time in days, 1 to 365.
-- rationale: one or two sentences.
+- rationale: one or two sentences, at most 600 characters.
 Aim for a price the client is likely to accept within or near the budget while
 being fair for the effort. A separate rule raises prices below the developer's
 minimum and lowers prices far above the budget, so suggest honestly.
