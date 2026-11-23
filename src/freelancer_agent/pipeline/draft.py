@@ -60,10 +60,10 @@ class CriticOutput(BaseModel):
     problems: list[Point] = Field(max_length=5)
 
     @model_validator(mode="after")
-    def _revise_says_why(self) -> Self:
-        # A bare "revise" would leave the second attempt nothing to fix.
-        if self.verdict == "revise" and not self.problems:
-            raise ValueError("a revise verdict needs at least one problem")
+    def _rejection_says_why(self) -> Self:
+        # A rejection without notes would leave the second attempt nothing to fix.
+        if not self.accepts and not self.problems:
+            raise ValueError("a revise verdict or a raised flag needs at least one problem")
         return self
 
     @property

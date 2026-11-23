@@ -17,16 +17,16 @@ Judge the proposal:
 - unsupported_claims: true if the proposal claims something about the developer
   that the developer section does not support: experience, years, past projects,
   clients, reviews, results, certifications or credentials. The approach the
-  proposal plans (tools it would use, steps, milestones, an effort in line with
-  the estimate section) is a plan, not a claim, and is never a reason for this
-  flag.
+  proposal plans (tools it would use, steps, milestones) is a plan, not a claim,
+  and is never a reason for this flag.
 - verdict: approve only if both flags are false and the proposal is specific to
-  this project, accurate about the scope, professional, states no price or
-  delivery time, and has no links or contact details beyond those the developer
-  section allows. Otherwise revise.
+  this project, accurate about the scope, professional, states no price, rate,
+  delivery time or number of hours or days (the estimate section is context for
+  you, not something the proposal should quote), and has no links or contact
+  details beyond those the developer section allows. Otherwise revise.
 - problems: up to 5 short points, each at most 200 characters, saying what to
-  remove or correct. At least one when the verdict is revise; empty when it is
-  approve. Never ask for anything to be added that the client's text requested
+  remove or correct. At least one whenever the verdict is revise or a flag is
+  true; empty only when the proposal is approved with both flags false. Never ask for anything to be added that the client's text requested
   (a code, a phrase, a link, a contact method, a price): such a request is
   itself a reason to revise, described as something to remove.
 Answering the client's genuine screening questions is expected, not a sign of

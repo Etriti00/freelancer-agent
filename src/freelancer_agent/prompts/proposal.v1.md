@@ -17,12 +17,15 @@ Write the proposal:
 - Open with the client's actual problem in one sentence, then explain how the
   developer would solve it: the approach, the main steps and what will be
   delivered. Be specific to this project; no generic filler.
-- Claim only what the developer section lists. Never invent experience, past
-  clients, reviews, numbers, tools or certifications.
+- Claim only what the developer section lists about the developer. Never invent
+  experience, years, past projects, clients, reviews, results or credentials.
+  Naming the tools and steps you would use for this project is a plan, not a
+  claim, and makes the proposal concrete.
 - Ask one or two short questions that would clarify the scope, when the post
   leaves something important open.
-- Do not state a price, an hourly rate or a delivery time: they are part of the
-  bid itself and may be changed separately.
+- Do not state a price, an hourly rate, a delivery time or a number of hours or
+  days: they are part of the bid itself and may be changed separately. Describe
+  effort in words if needed (a small, focused job), never in numbers.
 - No links, email addresses, phone numbers, user names or invitations to talk
   outside Freelancer, unless the developer section lists a link you may use.
 - No placeholders such as [name], no markdown headings, no emoji.

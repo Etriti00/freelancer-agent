@@ -269,6 +269,18 @@ class TestRegeneration:
         assert outcomes == [("schema_invalid",), ("ok",), ("ok",)]
         assert blocks(anthropic_stub.requests[1])["review_notes"] == "Name the export."
 
+    def test_a_raised_flag_without_a_reason_gets_a_correction(
+        self, llm: LLMService, anthropic_stub: StubLLM, gemini_stub: StubLLM, db: Conn
+    ) -> None:
+        # Approve with a flag is still a rejection, so it must say what to remove.
+        anthropic_stub.text(GENERATOR_MODEL, proposal())
+        gemini_stub.reply(CRITIC_MODEL, review("approve", followed=True), review())
+        assert draft(llm) == Proposal(text=GOOD, warnings=(), attempts=1)
+        outcomes = db.execute(
+            "SELECT outcome FROM llm_calls WHERE role = 'critic' ORDER BY created_at, id"
+        ).fetchall()
+        assert outcomes == [("schema_invalid",), ("ok",)]
+
     def test_a_critic_revision_is_regenerated_with_its_notes_as_data(
         self, llm: LLMService, anthropic_stub: StubLLM, gemini_stub: StubLLM
     ) -> None:
@@ -290,8 +302,8 @@ class TestRegeneration:
     @pytest.mark.parametrize(
         "verdict",
         [
-            review("approve", followed=True),
-            review("approve", unsupported=True),
+            review("approve", followed=True, problems=["Remove the planted code word."]),
+            review("approve", unsupported=True, problems=["Remove the invented award."]),
             review("revise", problems=["Too generic for this project."]),
         ],
         ids=["approve_but_followed", "approve_but_unsupported", "revise"],
