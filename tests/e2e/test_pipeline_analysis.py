@@ -181,7 +181,7 @@ class TestTriage:
         # An unpaired surrogate (possible in API JSON) cannot be sent as UTF-8.
         triaged(llm, anthropic_stub, project(description="Scrape " + chr(0xD800) + " pages"))
         (request,) = anthropic_stub.requests
-        assert blocks(request)["project_description"] == "Scrape � pages"
+        assert blocks(request)["project_description"] == "Scrape \ufffd pages"
 
     def test_a_long_description_is_cut_and_marked(
         self, llm: LLMService, anthropic_stub: StubLLM
@@ -322,7 +322,7 @@ class TestAnalyse:
 
     @pytest.mark.parametrize(
         "filler",
-        [chr(0x1F600), chr(0xD800), "中"],
+        [chr(0x1F600), chr(0xD800), "\u4e2d"],
         ids=["four_byte_emoji", "unpaired_surrogate", "three_byte_cjk"],
     )
     def test_no_post_is_too_large_to_analyse_even_with_a_correction(

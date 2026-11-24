@@ -44,6 +44,20 @@ pricing:
   max_over_budget_ratio: 1.5
   owner_below_floor: refuse
 
+# What proposals may claim about the developer. The critic flags any claim
+# outside these facts. No links by default: a link in a proposal blocks it.
+# Owner: review and extend these (spec section 12, question 12).
+profile:
+  signature: Etrit
+  allowed_facts:
+    - "Software engineer with more than 7 years of professional experience."
+    - "BSc in Computer Science and Engineering (software engineering), UBT College."
+    - "Builds Python automation, web scrapers, APIs and integrations."
+    - "Builds AI integrations, chatbots and autonomous agents with human approval steps."
+    - "Builds full stack web apps with TypeScript, Node.js and Next.js."
+    - "Uses Docker, CI/CD and automated tests in every delivery."
+    - "Works remotely, communicates in English, and delivers in small reviewed steps."
+
 # Every model is tuned by effort (Anthropic effort, OpenAI reasoning.effort,
 # Gemini thinkingLevel); sampling parameters are not sent. Thinking counts
 # against max_tokens. Prices are USD per million tokens from each provider's

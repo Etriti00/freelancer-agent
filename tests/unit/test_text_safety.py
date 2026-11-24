@@ -179,12 +179,23 @@ class TestAllowedLink:
             "ftp://github.com/Etriti00",
             "https://github.com/Etriti00/../attacker",
             "https://github.com/Etriti00/%2e%2e/attacker",
+            # Browsers read a backslash as a slash, so these leave the prefix.
+            "https://github.com/Etriti00/..\\attacker/repo",
+            "github.com/Etriti00/..\\attacker/repo",
+            "https://github.com/Etriti00/\\..\\..\\attacker",
+            "https://github.com/Etriti00/..%5cattacker",
+            "https://github.com/Etriti00/%5C..%5Cattacker",
             f"https://g{CYRILLIC_I}thub.com/Etriti00",
             f"https://github.com/Etr{CYRILLIC_I}ti00",
         ],
     )
     def test_lookalike_smuggled_and_traversing_links_are_refused(self, link: str) -> None:
         assert not PORTFOLIO[0].permits(link)
+
+    def test_a_backslash_link_in_a_proposal_blocks_it(self) -> None:
+        assert ProposalIssue.DISALLOWED_LINK in issues(
+            " Samples: github.com/Etriti00/..\\attacker/repo"
+        )
 
 
 class TestProposalBlocking:
@@ -302,6 +313,14 @@ class TestProposalBlocking:
         assert check_proposal(at_limit, PORTFOLIO).issues == ()
         over = at_limit[:-1] + GRINNING_FACE  # same character count, one more unit
         assert check_proposal(over, PORTFOLIO).issues == (ProposalIssue.TOO_LONG,)
+
+    @pytest.mark.parametrize("surrogate", [chr(0xD800), chr(0xDFFF), chr(0xDC00) * 5_000])
+    def test_an_unpaired_surrogate_blocks_instead_of_crashing(self, surrogate: str) -> None:
+        # Model output can carry one through a JSON escape such as "\ud800"; such
+        # text cannot be sent or stored, so it is a hidden character issue.
+        assert check_proposal(GOOD + surrogate, PORTFOLIO).issues == (
+            ProposalIssue.HIDDEN_CHARACTERS,
+        )
 
     def test_short_and_empty_proposals_are_blocked(self) -> None:
         assert check_proposal("I can do it.", PORTFOLIO).issues == (ProposalIssue.TOO_SHORT,)

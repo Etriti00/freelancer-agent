@@ -43,6 +43,7 @@ PLACEHOLDER = re.compile(
     r"|\b(?:TODO|TBD|FIXME)[ \t]{0,3}:"
 )
 _TRAILING_PUNCTUATION = ".,;:!?)]}'\""
+_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 class ProposalIssue(StrEnum):
@@ -91,33 +92,45 @@ class AllowedLink:
         return cls(host=_canonical_host(host), path_prefix=("/" + path).rstrip("/").lower())
 
     def permits(self, link: str) -> bool:
-        candidate = link.rstrip(_TRAILING_PUNCTUATION)
-        if not candidate.isascii():
-            return False  # homographs: the raw text is what gets sent
-        if "://" not in candidate:
-            candidate = "https://" + candidate
-        try:
-            parts = urlsplit(candidate)
-            port = parts.port
-        except ValueError:
+        path = _plain_https_path(link)
+        if path is None or _canonical_host(path[0]) != self.host:
             return False
-        if parts.scheme.lower() != "https" or parts.username or parts.password or port:
-            return False
-        if _canonical_host(parts.hostname or "") != self.host:
-            return False
-        segments = unquote(parts.path).split("/")
+        segments = unquote(path[1]).split("/")
         if any(segment in (".", "..") for segment in segments):
             return False
-        path = parts.path.rstrip("/").lower()
+        prefix_path = path[1].rstrip("/").lower()
         return (
             not self.path_prefix
-            or path == self.path_prefix
-            or path.startswith(self.path_prefix + "/")
+            or prefix_path == self.path_prefix
+            or prefix_path.startswith(self.path_prefix + "/")
         )
 
     def allows_host(self, host: str) -> bool:
         """A bare host mention (no path) is fine when it is the allowed host itself."""
         return host.isascii() and _canonical_host(host) == self.host
+
+
+def _plain_https_path(link: str) -> tuple[str, str] | None:
+    """(host, path) of a plain https link as a browser would resolve it, or None.
+
+    None for anything that could lead elsewhere: non ASCII text (homographs, as
+    the raw text is what gets sent), a backslash raw or encoded (browsers read
+    it as "/", so "prefix/..\\x" leaves the prefix), another scheme, user info
+    or a port.
+    """
+    candidate = link.rstrip(_TRAILING_PUNCTUATION)
+    if not candidate.isascii() or "\\" in unquote(candidate):
+        return None
+    if "://" not in candidate:
+        candidate = "https://" + candidate
+    try:
+        parts = urlsplit(candidate)
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme.lower() != "https" or parts.username or parts.password or port:
+        return None
+    return parts.hostname or "", parts.path
 
 
 def _canonical_host(host: str) -> str:
@@ -126,11 +139,9 @@ def _canonical_host(host: str) -> str:
 
 def check_proposal(text: str, allowed_links: tuple[AllowedLink, ...] = ()) -> ProposalReport:
     """Blocking issues and card warnings, each in a stable order."""
-    if not text.strip():
-        return ProposalReport((ProposalIssue.EMPTY,), ())
-    if utf16_length(text) > MAX_PROPOSAL_UNITS:
-        # Stop here: oversized text is rejected anyway and scanning it costs time.
-        return ProposalReport((ProposalIssue.TOO_LONG,), ())
+    unscannable = _unscannable(text)
+    if unscannable is not None:
+        return ProposalReport((unscannable,), ())
     visible = visible_nfkc(text)
     wording = fold_for_wording(visible)
     issues: list[ProposalIssue] = []
@@ -157,6 +168,20 @@ def check_proposal(text: str, allowed_links: tuple[AllowedLink, ...] = ()) -> Pr
     if _reveals_contact(wording):
         warnings.append(ProposalWarning.OBFUSCATED_CONTACT)
     return ProposalReport(tuple(issues), tuple(warnings))
+
+
+def _unscannable(text: str) -> ProposalIssue | None:
+    """The one issue that makes scanning pointless, checked before anything else."""
+    if not text.strip():
+        return ProposalIssue.EMPTY
+    if _SURROGATE.search(text):
+        # An unpaired surrogate (model output can carry one through a JSON
+        # escape) cannot be encoded, sent or stored; stop before measuring.
+        return ProposalIssue.HIDDEN_CHARACTERS
+    if utf16_length(text) > MAX_PROPOSAL_UNITS:
+        # Oversized text is rejected anyway and scanning it costs time.
+        return ProposalIssue.TOO_LONG
+    return None
 
 
 def _mention_allowed(mention: str, allowed_links: tuple[AllowedLink, ...]) -> bool:

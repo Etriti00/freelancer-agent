@@ -39,6 +39,8 @@ class SkipReason(StrEnum):
     BUDGET_BELOW_MIN = "budget_below_min"
     BUDGET_ABOVE_MAX = "budget_above_max"
     FLOOR_ABOVE_CEILING = "floor_above_ceiling"
+    # Both proposal attempts were blocked by the checks or rejected by the critic.
+    PROPOSAL_REJECTED = "proposal_rejected"
 
 
 @dataclass(frozen=True, slots=True)

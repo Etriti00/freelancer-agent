@@ -125,7 +125,7 @@ def triage(llm: LLMService, project: Project, config: AppConfig, *, trace_id: st
     overlap = skill_overlap(required, own)
     user = "\n\n".join(
         (
-            facts("facts", [*_project_lines(project), _skills_line(project, own)]),
+            facts("facts", [*project_lines(project), _skills_line(project, own)]),
             untrusted("project_title", clip(project.title, TITLE_BYTES)),
             untrusted("project_description", clip(project.description, TRIAGE_DESCRIPTION_BYTES)),
         )
@@ -161,7 +161,7 @@ def analyse(
     ctx = pricing_context(project)
     user = "\n\n".join(
         (
-            facts("facts", [*_project_lines(project), _competition(project)]),
+            facts("facts", [*project_lines(project), _competition(project)]),
             untrusted("project_title", clip(project.title, TITLE_BYTES)),
             untrusted("project_description", clip(project.description, VALUE_DESCRIPTION_BYTES)),
         )
@@ -204,7 +204,8 @@ def analyse(
     )
 
 
-def _project_lines(project: Project) -> list[str]:
+def project_lines(project: Project) -> list[str]:
+    """Facts about the project that code computed: type, currency and budget."""
     budget = project.budget
     kind = "an hourly rate" if project.type == ProjectType.HOURLY else "a fixed price"
     maximum = "no maximum" if budget.maximum is None else f"{budget.maximum}"
