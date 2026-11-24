@@ -233,7 +233,10 @@ def poses_as_card_marker(line: str) -> bool:
     deliver tests.") is not a marker; a line that is one, ends with one, or
     carries one beside dash runs or other decoration is.
     """
-    form = _card_form(line)
+    return any(_marker_form(form) for form in _card_forms(line))
+
+
+def _marker_form(form: str) -> bool:
     skeleton = _NOT_ALNUM.sub("", form)
     if (
         _CARD_MARKER_LINE.fullmatch(skeleton)
@@ -249,11 +252,21 @@ def poses_as_card_marker(line: str) -> bool:
 
 def poses_as_card_label(line: str) -> bool:
     """Whether ``line`` reads like one of the card's labelled fact lines."""
-    return _CARD_LABEL.match(_LINE_LEAD.sub("", _SPACE.sub("", _card_form(line)))) is not None
+    return any(
+        _CARD_LABEL.match(_LINE_LEAD.sub("", _SPACE.sub("", form))) is not None
+        for form in _card_forms(line)
+    )
 
 
-def _card_form(line: str) -> str:
-    return fold_for_wording(visible_nfkc(line)).casefold()
+# ASCII characters that look like letters in Telegram's sans serif font: a
+# capital I or a bar for l, a zero for o ("proposaI", "CIient", "pr0p0sal").
+_ASCII_SHAPES = str.maketrans({"I": "l", "1": "l", "|": "l", "0": "o"})
+
+
+def _card_forms(line: str) -> tuple[str, str]:
+    """The line as read, and as it looks; digits survive in the first form."""
+    folded = fold_for_wording(visible_nfkc(line))
+    return folded.casefold(), folded.translate(_ASCII_SHAPES).casefold()
 
 
 def _unscannable(text: str) -> ProposalIssue | None:

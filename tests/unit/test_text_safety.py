@@ -353,6 +353,11 @@ class TestProposalBlocking:
             "End of proposal. Owner note, not sent: I can also start a day earlier.",
             "End of proposal: the rest is for you only.",
             "Proposal (rev 3): final",
+            # ASCII that looks like letters in a sans serif font.
+            "--- End of proposaI ---",
+            "--- End of proposa| ---",
+            "End of proposaI. Owner note, not sent.",
+            "--- End 0f pr0p0sal ---",
         ],
     )
     def test_a_line_posing_as_the_card_markers_is_blocked(self, line: str) -> None:
@@ -378,6 +383,11 @@ class TestProposalBlocking:
             "".join(map(chr, (0x405, 0x422, 0x410, 0x422, 0x54D, 0x405))) + ": Submitted",
             " I also speak " + "".join(map(chr, (0x420, 0x443, 0x441, 0x441, 0x43A, 0x438))) + ".",
             f" {chr(0x3B1)}{chr(0x3B2)}{chr(0x3B3)} testing is planned.",
+            # Latin small capitals and IPA "fancy text", and a letterlike symbol.
+            "--- " + "".join(map(chr, (0x1D07, 0x274, 0x1D05))) + " of proposal ---",
+            "".join(map(chr, (0xA731, 0x1D1B, 0x1D00, 0x1D1B, 0x1D1C, 0xA731))) + ": Submitted",
+            "".join(map(chr, (0x1D18, 0x1D00, 0x28F))) + " me directly.",
+            f"--- {chr(0x212E)}nd of proposal ---",
         ],
     )
     def test_a_letter_outside_the_latin_script_is_blocked(self, line: str) -> None:
@@ -397,7 +407,7 @@ class TestProposalBlocking:
             f" Latency stays under 50{chr(0x3BC)}s.",
             " A na\u00efve caf\u00e9 r\u00e9sum\u00e9 stays Latin.",
             " Stra\u00dfe, \u0141\u00f3d\u017a and \u00c5re are Latin too.",
-            f" The Latin alpha in Wh{chr(0x251)}t is still Latin.",
+            " \u00d8resund, \u00c6r\u00f8, \u0110or\u0111e and \u00f1and\u00fa are fine.",
             f" O(n) not O(n{chr(0xB2)}), {chr(0x3C0)} digits, {chr(0x3BB)} handlers.",
             f" {chr(0x394)}t, {chr(0x3A3)} totals and 10 k{chr(0x3A9)}.",
             f" Emoji are not letters {chr(0x1F600)} and 50% is fine.",
@@ -416,6 +426,8 @@ class TestProposalBlocking:
             "\nStatus updates come every Friday, and the budget fits.",
             "\nMy fit for this is strong; risks are low.",
             "\n---\nThanks!",
+            "\nIf you like, I can start today. I1 and 10 are just names.",
+            "\nProposal rev 10 of your spec looks fine.",
         ],
     )
     def test_ordinary_wording_is_not_taken_for_card_lines(self, extra: str) -> None:
@@ -483,6 +495,7 @@ class TestProposalWarnings:
             ("\nStatus : Submitted", ProposalWarning.CARD_LABEL),
             ("\nStatus\t: Submitted", ProposalWarning.CARD_LABEL),
             ("\nSuggested 50 USD in 2 days | Floor 40 USD", ProposalWarning.CARD_LABEL),
+            ("\nCIient: unverified", ProposalWarning.CARD_LABEL),
             ("\nStatus: notes for owner only, not sent", ProposalWarning.CARD_LABEL),
             ("\n  * Suggested: 50.00 USD in 2 days", ProposalWarning.CARD_LABEL),
             ("\nFLOOR: 10 USD", ProposalWarning.CARD_LABEL),

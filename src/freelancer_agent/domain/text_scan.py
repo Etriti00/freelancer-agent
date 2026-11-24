@@ -392,24 +392,42 @@ def _nfkc_capped(text: str) -> str:
 # (the micro sign becomes mu under NFKC, as in 50 micro s), pi, lambda, Delta,
 # Sigma, Omega.
 _TECHNICAL_LETTERS = frozenset(chr(code) for code in (0x3BC, 0x3C0, 0x3BB, 0x394, 0x3A3, 0x3A9))
+# European letters with no decomposition that names and places need.
+_PLAIN_EUROPEAN = frozenset(
+    chr(code)
+    for code in (
+        *(0xDF, 0x1E9E, 0x141, 0x142, 0xD8, 0xF8, 0xC6, 0xE6, 0x152, 0x153),
+        *(0x110, 0x111, 0xD0, 0xF0, 0xDE, 0xFE, 0x126, 0x127),
+    )
+)
+# Letterlike symbols such as the estimated sign stand in for letters but are not
+# letters, so NFKC keeps them and the letter test alone would not see them.
+_LETTERLIKE = range(0x2100, 0x2150)
 
 
 def has_non_latin_letter(visible: str) -> bool:
-    """Whether the text has a letter outside the Latin script.
+    """Whether the text has a letter beyond plain Latin, or a letterlike symbol.
 
-    Proposals are written in English (prompts/proposal), so a letter from
-    another script has no use there, while look alikes from Greek, Cyrillic,
-    Armenian, Cherokee and others can spell card markers, labels and contact
-    wording that the word checks would not see. Judging every letter, not each
-    word, catches words spelled wholly in look alikes too.
+    Proposals are written in English (prompts/proposal), so other letters have
+    no use there, while look alikes (Greek, Cyrillic, Armenian, Cherokee, and
+    Latin small capitals and IPA "fancy text") can spell card markers, labels
+    and contact wording that the word checks would not see. Allowed: ASCII
+    letters, letters whose NFKD form starts with one (accented letters in
+    names), a few European letters with no decomposition, and the technical
+    Greek set. Judging every letter catches whole words of look alikes too.
     """
-    return any(
-        char.isalpha()
-        and not char.isascii()
-        and char not in _TECHNICAL_LETTERS
-        and not unicodedata.name(char, "").startswith("LATIN ")
-        for char in visible
-    )
+    return any(_beyond_plain_latin(char) for char in visible)
+
+
+def _beyond_plain_latin(char: str) -> bool:
+    if char.isascii() or char in _TECHNICAL_LETTERS or char in _PLAIN_EUROPEAN:
+        return False
+    if ord(char) in _LETTERLIKE:
+        return True
+    if not char.isalpha():
+        return False
+    base = unicodedata.normalize("NFKD", char)[:1]
+    return not (base.isascii() and base.isalpha())
 
 
 def fold_for_wording(visible: str) -> str:
