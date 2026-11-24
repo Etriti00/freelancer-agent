@@ -9,8 +9,10 @@ every injection signal and check warning (both are fixed sets of codes). Each
 line starts with those facts; only the text that clients or models wrote
 (title, client name and country, risks, price rationale) is cut, with an
 ellipsis, to share whatever room the proposal leaves. The proposal is shown in
-full between fixed opening and closing markers, so its last lines cannot pose
-as card notes: the owner approves exactly the text that will be sent.
+full between fixed opening and closing markers, and a proposal with a line
+posing as either marker is refused (and blocked earlier by the proposal
+checks), so its last lines cannot pose as card notes: the owner approves
+exactly the text that will be sent.
 """
 
 from __future__ import annotations
@@ -19,7 +21,12 @@ from dataclasses import dataclass
 from decimal import Decimal
 from enum import StrEnum
 
-from freelancer_agent.domain.proposal_checks import MAX_PROPOSAL_UNITS
+from freelancer_agent.domain.injection_heuristics import InjectionSignal
+from freelancer_agent.domain.proposal_checks import (
+    MAX_PROPOSAL_UNITS,
+    ProposalWarning,
+    poses_as_card_marker,
+)
 from freelancer_agent.domain.text_scan import utf16_length
 
 MAX_MESSAGE_UNITS = 4096
@@ -97,8 +104,8 @@ class CardView:
     floor: Decimal
     adjusted: bool
     risks: tuple[str, ...]
-    injection_signals: tuple[str, ...]
-    warnings: tuple[str, ...]
+    injection_signals: tuple[InjectionSignal, ...]
+    warnings: tuple[ProposalWarning, ...]
     price_rationale: str
     rev: int
     text: str
@@ -144,11 +151,14 @@ def clip_units(text: str, units: int) -> str:
 def render(view: CardView, tokens: dict[Action, str] | None) -> Card:
     """The card text and buttons; ``tokens`` None renders a card without buttons.
 
-    Raises ``ValueError`` for a proposal over the cap or a callback over 64
-    bytes (both prevented upstream; a card must never be cut silently).
+    Raises ``ValueError`` for a proposal over the cap, a proposal line posing as
+    a card marker, or a callback over 64 bytes (all prevented upstream by the
+    proposal checks; a card must never be cut or framed wrongly in silence).
     """
     if utf16_length(view.text) > MAX_PROPOSAL_UNITS:
         raise ValueError("the proposal is longer than a card can show")
+    if any(poses_as_card_marker(line) for line in view.text.splitlines()):
+        raise ValueError("the proposal contains a line posing as a card marker")
     lines = _lines(view)
     opening = f"--- Proposal (rev {view.rev}) ---"
     fixed = [line.facts for line in lines] + [opening, view.text, END_MARKER]
@@ -205,9 +215,11 @@ def _client_line(client: ClientView | None) -> _Line:
     return _Line(prefix, f"{name} | {country}", _CLIENT)
 
 
-def _codes(label: str, codes: tuple[str, ...]) -> str:
-    # Codes come from fixed sets, so the full list always fits and is never cut.
-    return f"{label}: none" if not codes else f"{label} ({len(codes)}): {', '.join(codes)}"
+def _codes(label: str, codes: tuple[StrEnum, ...]) -> str:
+    # Codes come from fixed enums, so the full list always fits and is never cut.
+    if not codes:
+        return f"{label}: none"
+    return f"{label} ({len(codes)}): {', '.join(code.value for code in codes)}"
 
 
 def _worth(view: CardView) -> str:

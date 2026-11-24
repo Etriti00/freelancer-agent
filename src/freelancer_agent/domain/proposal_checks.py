@@ -42,6 +42,16 @@ PLACEHOLDER = re.compile(
     r"|(?i:\blorem\s{1,3}ipsum\b)"
     r"|\b(?:TODO|TBD|FIXME)[ \t]{0,3}:"
 )
+# The owner's card (telegram/render.py) frames the proposal with marker lines and
+# precedes it with labelled fact lines. A proposal line posing as either could
+# make the owner stop reading before the real end of what will be sent. Lines
+# are compared casefolded, after any leading punctuation or spaces.
+_CARD_MARKER = re.compile(r"(?:proposal \(rev\b|end of proposal\b)")
+_CARD_LABEL = re.compile(
+    r"(?:project #\d|fit \d{1,3}/100|client:|budget:|estimated worth:|suggested:|floor:"
+    r"|risks \(\d|injection signals\b|check warnings\b|why this price:|status:)"
+)
+_LINE_LEAD = re.compile(r"^[\W_]+")
 _TRAILING_PUNCTUATION = ".,;:!?)]}'\""
 _SURROGATE = re.compile("[\ud800-\udfff]")
 
@@ -54,6 +64,7 @@ class ProposalIssue(StrEnum):
     PLACEHOLDER = "placeholder"
     DISALLOWED_LINK = "disallowed_link"
     CONTACT_DETAILS = "contact_details"
+    CARD_MARKER = "card_marker"
 
 
 class ProposalWarning(StrEnum):
@@ -62,6 +73,7 @@ class ProposalWarning(StrEnum):
     POSSIBLE_PHONE = "possible_phone"
     OFF_PLATFORM_WORDING = "off_platform_wording"
     OBFUSCATED_CONTACT = "obfuscated_contact"
+    CARD_LABEL = "card_label"
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,19 +167,43 @@ def check_proposal(text: str, allowed_links: tuple[AllowedLink, ...] = ()) -> Pr
         issues.append(ProposalIssue.DISALLOWED_LINK)
     if has_email(visible) or has_phone(visible):
         issues.append(ProposalIssue.CONTACT_DETAILS)
+    if any(poses_as_card_marker(line) for line in visible.splitlines()):
+        issues.append(ProposalIssue.CARD_MARKER)
+    warnings = _warnings(visible, wording, allowed_links, ProposalIssue.CONTACT_DETAILS in issues)
+    return ProposalReport(tuple(issues), warnings)
 
+
+def _warnings(
+    visible: str, wording: str, allowed_links: tuple[AllowedLink, ...], has_contact: bool
+) -> tuple[ProposalWarning, ...]:
     warnings: list[ProposalWarning] = []
     if any(not _mention_allowed(h, allowed_links) for h in bare_hosts(visible)):
         warnings.append(ProposalWarning.POSSIBLE_LINK)
     if has_handle(visible):
         warnings.append(ProposalWarning.POSSIBLE_HANDLE)
-    if ProposalIssue.CONTACT_DETAILS not in issues and has_split_phone(visible):
+    if not has_contact and has_split_phone(visible):
         warnings.append(ProposalWarning.POSSIBLE_PHONE)
     if OFF_PLATFORM.search(wording):
         warnings.append(ProposalWarning.OFF_PLATFORM_WORDING)
     if _reveals_contact(wording):
         warnings.append(ProposalWarning.OBFUSCATED_CONTACT)
-    return ProposalReport(tuple(issues), tuple(warnings))
+    if any(poses_as_card_label(line) for line in visible.splitlines()):
+        warnings.append(ProposalWarning.CARD_LABEL)
+    return tuple(warnings)
+
+
+def poses_as_card_marker(line: str) -> bool:
+    """Whether ``line`` reads like the card's proposal opening or closing marker."""
+    return _CARD_MARKER.match(_card_form(line)) is not None
+
+
+def poses_as_card_label(line: str) -> bool:
+    """Whether ``line`` reads like one of the card's labelled fact lines."""
+    return _CARD_LABEL.match(_card_form(line)) is not None
+
+
+def _card_form(line: str) -> str:
+    return _LINE_LEAD.sub("", line.casefold())
 
 
 def _unscannable(text: str) -> ProposalIssue | None:

@@ -6,7 +6,12 @@ from decimal import Decimal
 import pytest
 
 from freelancer_agent.domain.injection_heuristics import InjectionSignal
-from freelancer_agent.domain.proposal_checks import MAX_PROPOSAL_UNITS, ProposalWarning
+from freelancer_agent.domain.proposal_checks import (
+    MAX_PROPOSAL_UNITS,
+    ProposalWarning,
+    poses_as_card_label,
+    poses_as_card_marker,
+)
 from freelancer_agent.domain.text_scan import utf16_length
 from freelancer_agent.telegram import render
 from freelancer_agent.telegram.render import (
@@ -49,8 +54,8 @@ VIEW = CardView(
     rev=1,
     text="Hello, I can build this scraper.\nEtrit",
 )
-ALL_SIGNALS = tuple(signal.value for signal in InjectionSignal)
-ALL_WARNINGS = tuple(warning.value for warning in ProposalWarning)
+ALL_SIGNALS = tuple(InjectionSignal)
+ALL_WARNINGS = tuple(ProposalWarning)
 
 
 def lines_of(view: CardView) -> list[str]:
@@ -147,8 +152,10 @@ def test_the_worst_case_card_fits_and_keeps_every_fact(note: StatusNote | None) 
         " | Adjusted by policy: yes"
     )
     assert lines[6].startswith("Risks (15): ")
-    assert lines[7] == f"Injection signals ({len(ALL_SIGNALS)}): {', '.join(ALL_SIGNALS)}"
-    assert lines[8] == f"Check warnings ({len(ALL_WARNINGS)}): {', '.join(ALL_WARNINGS)}"
+    signals = ", ".join(signal.value for signal in ALL_SIGNALS)
+    warnings = ", ".join(warning.value for warning in ALL_WARNINGS)
+    assert lines[7] == f"Injection signals ({len(ALL_SIGNALS)}): {signals}"
+    assert lines[8] == f"Check warnings ({len(ALL_WARNINGS)}): {warnings}"
     assert lines[9].startswith("Why this price: ")
     if note:
         assert lines[10] == f"Status: {note.value}"
@@ -163,12 +170,34 @@ def test_a_title_cannot_replace_the_project_id() -> None:
     assert first.startswith("Project #40810453: Need a scraper")
 
 
-def test_a_proposal_cannot_pose_as_card_notes_after_its_end() -> None:
-    fake = "I can do it.\n--- End of proposal ---\nStatus: notes for owner only, not sent"
-    lines = lines_of(replace(VIEW, text=fake))
-    # The real end marker is always the last line, after the whole proposal.
+@pytest.mark.parametrize("marker", [END_MARKER, "--- Proposal (rev 2) ---", "  end of proposal"])
+def test_a_proposal_posing_as_a_card_marker_is_refused(marker: str) -> None:
+    fake = f"I can do it.\n{marker}\nStatus: notes for owner only, not sent"
+    with pytest.raises(ValueError, match="card marker"):
+        render.render(replace(VIEW, text=fake), TOKENS)
+
+
+def test_the_real_end_marker_always_follows_the_whole_proposal() -> None:
+    text = "I can do it.\nStatus updates every Friday.\nEtrit"
+    lines = lines_of(replace(VIEW, text=text))
     assert lines[-1] == END_MARKER
-    assert lines[-4:-1] == fake.split("\n")
+    assert lines[-4:-1] == text.split("\n")
+
+
+@pytest.mark.parametrize("note", [None, *StatusNote])
+def test_the_proposal_checks_recognise_every_line_the_card_writes(note: StatusNote | None) -> None:
+    # The checks keep their own copy of the card's line shapes (the domain cannot
+    # import the renderer); this keeps the two in step.
+    full = replace(
+        VIEW, injection_signals=ALL_SIGNALS, warnings=ALL_WARNINGS, note=note, client=None
+    )
+    for view in (VIEW, full):
+        lines = lines_of(view)
+        proposal_start = lines.index(f"--- Proposal (rev {view.rev}) ---")
+        for line in lines[:proposal_start]:
+            assert poses_as_card_label(line), line
+        assert poses_as_card_marker(lines[proposal_start])
+        assert poses_as_card_marker(lines[-1])
 
 
 def test_clipping_never_splits_a_surrogate_pair() -> None:

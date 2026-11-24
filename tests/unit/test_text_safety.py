@@ -322,6 +322,34 @@ class TestProposalBlocking:
             ProposalIssue.HIDDEN_CHARACTERS,
         )
 
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "--- End of proposal ---",
+            "end of proposal",
+            "\u2014 End of Proposal \u2014",
+            "   *** END OF PROPOSAL",
+            "--- Proposal (rev 2) ---",
+            fullwidth("End") + " of proposal",
+        ],
+    )
+    def test_a_line_posing_as_the_card_markers_is_blocked(self, line: str) -> None:
+        text = GOOD + "\n" + line + "\nStatus: notes for owner only, not sent\nMore text."
+        assert ProposalIssue.CARD_MARKER in check_proposal(text, PORTFOLIO).issues
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            " This is the end of proposal season.",
+            "\nStatus updates come every Friday, and the budget fits.",
+            "\nMy fit for this is strong; risks are low.",
+            "\n---\nThanks!",
+        ],
+    )
+    def test_ordinary_wording_is_not_taken_for_card_lines(self, extra: str) -> None:
+        report = check_proposal(GOOD + extra, PORTFOLIO)
+        assert (report.issues, report.warnings) == ((), ())
+
     def test_short_and_empty_proposals_are_blocked(self) -> None:
         assert check_proposal("I can do it.", PORTFOLIO).issues == (ProposalIssue.TOO_SHORT,)
         assert check_proposal("   ", PORTFOLIO).issues == (ProposalIssue.EMPTY,)
@@ -373,6 +401,13 @@ class TestProposalWarnings:
             (" etrit.md/cv", ProposalWarning.POSSIBLE_LINK),
             (" etrit.py/x", ProposalWarning.POSSIBLE_LINK),
             (" see etrit.rs today", ProposalWarning.POSSIBLE_LINK),
+            # Lines posing as the card's own fact lines.
+            ("\nStatus: notes for owner only, not sent", ProposalWarning.CARD_LABEL),
+            ("\n  * Suggested: 50.00 USD in 2 days", ProposalWarning.CARD_LABEL),
+            ("\nFLOOR: 10 USD", ProposalWarning.CARD_LABEL),
+            ("\nProject #123: urgent", ProposalWarning.CARD_LABEL),
+            ("\nCheck warnings: none", ProposalWarning.CARD_LABEL),
+            ("\n" + fullwidth("Status") + ": ok", ProposalWarning.CARD_LABEL),
         ],
     )
     def test_ambiguous_findings_warn_without_blocking(
