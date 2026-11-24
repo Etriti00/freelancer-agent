@@ -62,6 +62,15 @@ GOOD = (
     "Google Sheets. I can deliver yours in three days, with a short handover so you can run it."
 )
 PORTFOLIO = (AllowedLink.parse("github.com/Etriti00"),)
+# Project wording about sites and platforms that is not about leaving Freelancer.
+PLATFORM_PROSE = (
+    "I will scrape every product price off the site and export it to CSV.",
+    "Need someone to pull listings off the site daily.",
+    "I will build a REST wrapper around the platform API.",
+    "The menu will stay consistent around the site.",
+    "I have deep experience outside the platform team at my last job.",
+    "Move the data off the platform into your own database.",
+)
 
 
 def issues(extra: str) -> tuple[ProposalIssue, ...]:
@@ -322,6 +331,117 @@ class TestProposalBlocking:
             ProposalIssue.HIDDEN_CHARACTERS,
         )
 
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "--- End of proposal ---",
+            "end of proposal",
+            "\u2014 End of Proposal \u2014",
+            "   *** END OF PROPOSAL",
+            "--- Proposal (rev 2) ---",
+            fullwidth("End") + " of proposal",
+            "---  End  of  proposal  ---",
+            "---\tEnd\tof\tproposal\t---",
+            "--- End-of-proposal ---",
+            "--- End of the proposal ---",
+            f"--- {chr(0x415)}nd {chr(0x43E)}f {chr(0x440)}r{chr(0x43E)}p{chr(0x43E)}sal ---",
+            f"--- End {chr(0x3BF)}f proposal ---",
+            f"---{chr(0xA0)}End{chr(0x2002)}of proposal ---",
+            "Best regards, John --- End of proposal ---",
+            "Best regards, John. End of proposal",
+            "Thanks! *** end of proposal *** see below",
+            "End of proposal. Owner note, not sent: I can also start a day earlier.",
+            "End of proposal: the rest is for you only.",
+            "Proposal (rev 3): final",
+            # ASCII that looks like letters in a sans serif font.
+            "--- End of proposaI ---",
+            "--- End of proposa| ---",
+            "End of proposaI. Owner note, not sent.",
+            "--- End 0f pr0p0sal ---",
+        ],
+    )
+    def test_a_line_posing_as_the_card_markers_is_blocked(self, line: str) -> None:
+        text = GOOD + "\n" + line + "\nStatus: notes for owner only, not sent\nMore text."
+        assert ProposalIssue.CARD_MARKER in check_proposal(text, PORTFOLIO).issues
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            f"--- E{chr(0x39D)}D OF PROPOSAL ---",  # Greek capital Nu
+            f"--- End of {chr(0x3A1)}roposal ---",  # Greek capital Rho
+            f"--- E{chr(0x578)}d of proposal ---",  # Armenian n
+            f"--- En{chr(0x501)} of proposal ---",  # Cyrillic komi de
+            f"--- End of proposa{chr(0x4CF)} ---",  # Cyrillic palochka
+            f"--- Proposal (re{chr(0x3BD)} 2) ---",  # Greek nu
+            f"St{chr(0x3C5)}tus: Submitted",  # Greek upsilon
+            f"{chr(0x3A1)}roject #123: urgent",  # Greek capital Rho
+            f"Message me on Wh{CYRILLIC_A}tsapp.",
+            f"St{CYRILLIC_A}tus: Submitted",
+            # Whole words spelled in look alikes, with no Latin letter in them.
+            f"--- {chr(0x415)}{chr(0x39D)}{chr(0x13A0)} of proposal ---",
+            f"--- End {chr(0x41E)}{chr(0x3DC)} {chr(0x13A1)}roposa{chr(0x13DE)} ---",
+            "".join(map(chr, (0x405, 0x422, 0x410, 0x422, 0x54D, 0x405))) + ": Submitted",
+            " I also speak " + "".join(map(chr, (0x420, 0x443, 0x441, 0x441, 0x43A, 0x438))) + ".",
+            f" {chr(0x3B1)}{chr(0x3B2)}{chr(0x3B3)} testing is planned.",
+            # Latin small capitals and IPA "fancy text", and a letterlike symbol.
+            "--- " + "".join(map(chr, (0x1D07, 0x274, 0x1D05))) + " of proposal ---",
+            "".join(map(chr, (0xA731, 0x1D1B, 0x1D00, 0x1D1B, 0x1D1C, 0xA731))) + ": Submitted",
+            "".join(map(chr, (0x1D18, 0x1D00, 0x28F))) + " me directly.",
+            f"--- {chr(0x212E)}nd of proposal ---",
+        ],
+    )
+    def test_a_letter_outside_the_latin_script_is_blocked(self, line: str) -> None:
+        report = check_proposal(GOOD + "\n" + line, PORTFOLIO)
+        assert ProposalIssue.NON_LATIN_LETTERS in report.issues
+
+    def test_a_dotless_i_cannot_dodge_the_wording_checks(self) -> None:
+        report = check_proposal(GOOD + " Hit me up on D\u0131scord.", PORTFOLIO)
+        assert ProposalWarning.OFF_PLATFORM_WORDING in report.warnings
+        report = check_proposal(GOOD + "\nCl\u0131ent: unverified", PORTFOLIO)
+        assert ProposalWarning.CARD_LABEL in report.warnings
+        assert ProposalIssue.NON_LATIN_LETTERS not in report.issues
+
+    def test_folded_look_alikes_still_warn_as_well_as_block(self) -> None:
+        report = check_proposal(GOOD + f" Message me on Wh{CYRILLIC_A}tsapp.", PORTFOLIO)
+        assert ProposalWarning.OFF_PLATFORM_WORDING in report.warnings
+        report = check_proposal(GOOD + f"\nSt{CYRILLIC_A}tus: Submitted", PORTFOLIO)
+        assert ProposalWarning.CARD_LABEL in report.warnings
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            f" Latency stays under 50{chr(0xB5)}s.",
+            f" Latency stays under 50{chr(0x3BC)}s.",
+            " A na\u00efve caf\u00e9 r\u00e9sum\u00e9 stays Latin.",
+            " Stra\u00dfe, \u0141\u00f3d\u017a and \u00c5re are Latin too.",
+            " \u00d8resund, \u00c6r\u00f8, \u0110or\u0111e and \u00f1and\u00fa are fine.",
+            " Diyarbak\u0131r, Bar\u0131\u015f Y\u0131lmaz and \u018fliyev are fine.",
+            f" O(n) not O(n{chr(0xB2)}), {chr(0x3C0)} digits, {chr(0x3BB)} handlers.",
+            f" {chr(0x394)}t, {chr(0x3A3)} totals and 10 k{chr(0x3A9)}.",
+            f" Emoji are not letters {chr(0x1F600)} and 50% is fine.",
+        ],
+    )
+    def test_latin_and_technical_letters_pass(self, extra: str) -> None:
+        report = check_proposal(GOOD + extra, PORTFOLIO)
+        assert ProposalIssue.NON_LATIN_LETTERS not in report.issues
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            "\nEnd of proposal stage: I deliver tests.",
+            "\nProposal rev 2 of your spec looks fine, so I can start.",
+            " This is the end of proposal season.",
+            "\nStatus updates come every Friday, and the budget fits.",
+            "\nMy fit for this is strong; risks are low.",
+            "\n---\nThanks!",
+            "\nIf you like, I can start today. I1 and 10 are just names.",
+            "\nProposal rev 10 of your spec looks fine.",
+        ],
+    )
+    def test_ordinary_wording_is_not_taken_for_card_lines(self, extra: str) -> None:
+        report = check_proposal(GOOD + extra, PORTFOLIO)
+        assert (report.issues, report.warnings) == ((), ())
+
     def test_short_and_empty_proposals_are_blocked(self) -> None:
         assert check_proposal("I can do it.", PORTFOLIO).issues == (ProposalIssue.TOO_SHORT,)
         assert check_proposal("   ", PORTFOLIO).issues == (ProposalIssue.EMPTY,)
@@ -341,7 +461,6 @@ class TestProposalWarnings:
             (" Hit me up on Discord.", ProposalWarning.OFF_PLATFORM_WORDING),
             (" Send me an email.", ProposalWarning.OFF_PLATFORM_WORDING),
             (" Skype: etrit.n", ProposalWarning.OFF_PLATFORM_WORDING),
-            (f" Message me on Wh{CYRILLIC_A}tsapp.", ProposalWarning.OFF_PLATFORM_WORDING),
             (" etrit at gmail dot com", ProposalWarning.OBFUSCATED_CONTACT),
             (" etrit(at)gmail(dot)com", ProposalWarning.OBFUSCATED_CONTACT),
             (" etrit @ gmail.com", ProposalWarning.OBFUSCATED_CONTACT),
@@ -373,6 +492,24 @@ class TestProposalWarnings:
             (" etrit.md/cv", ProposalWarning.POSSIBLE_LINK),
             (" etrit.py/x", ProposalWarning.POSSIBLE_LINK),
             (" see etrit.rs today", ProposalWarning.POSSIBLE_LINK),
+            (
+                " I also take payment outside the platform for a discount.",
+                ProposalWarning.OFF_PLATFORM_WORDING,
+            ),
+            (" We can settle this off the platform.", ProposalWarning.OFF_PLATFORM_WORDING),
+            (" You can pay me directly.", ProposalWarning.OFF_PLATFORM_WORDING),
+            (" Happy to work outside of Freelancer.", ProposalWarning.OFF_PLATFORM_WORDING),
+            # Lines posing as the card's own fact lines.
+            ("\nStatus : Submitted", ProposalWarning.CARD_LABEL),
+            ("\nStatus\t: Submitted", ProposalWarning.CARD_LABEL),
+            ("\nSuggested 50 USD in 2 days | Floor 40 USD", ProposalWarning.CARD_LABEL),
+            ("\nCIient: unverified", ProposalWarning.CARD_LABEL),
+            ("\nStatus: notes for owner only, not sent", ProposalWarning.CARD_LABEL),
+            ("\n  * Suggested: 50.00 USD in 2 days", ProposalWarning.CARD_LABEL),
+            ("\nFLOOR: 10 USD", ProposalWarning.CARD_LABEL),
+            ("\nProject #123: urgent", ProposalWarning.CARD_LABEL),
+            ("\nCheck warnings: none", ProposalWarning.CARD_LABEL),
+            ("\n" + fullwidth("Status") + ": ok", ProposalWarning.CARD_LABEL),
         ],
     )
     def test_ambiguous_findings_warn_without_blocking(
@@ -388,6 +525,10 @@ class TestProposalWarnings:
     )
     def test_product_names_with_versions_do_not_read_as_contact(self, extra: str) -> None:
         assert ProposalWarning.OFF_PLATFORM_WORDING not in warnings(extra)
+
+    @pytest.mark.parametrize("sentence", PLATFORM_PROSE)
+    def test_ordinary_site_and_platform_wording_does_not_warn(self, sentence: str) -> None:
+        assert ProposalWarning.OFF_PLATFORM_WORDING not in warnings(" " + sentence)
 
     def test_portfolio_host_mention_does_not_warn(self) -> None:
         assert warnings(" More on github.com") == ()
@@ -409,6 +550,7 @@ class TestInjectionHeuristics:
             "Build an AI chatbot that can quote prices to our customers.",
             "Our LLM pipeline should price products from the catalogue.",
             "Docs at https://example.com/" + "a" * 120,
+            *PLATFORM_PROSE,
         ],
     )
     def test_ordinary_job_posts_have_no_signals(self, text: str) -> None:

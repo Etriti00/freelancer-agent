@@ -66,6 +66,7 @@ _CONFUSABLES = str.maketrans(
         0x0445: "x", 0x0456: "i", 0x0458: "j", 0x0455: "s", 0x0410: "A", 0x0415: "E",
         0x041E: "O", 0x0420: "P", 0x0421: "C", 0x0425: "X", 0x0406: "I", 0x0405: "S",
         0x0391: "A", 0x0395: "E", 0x039F: "O", 0x03BF: "o", 0x0399: "I", 0x03B1: "a",
+        0x0131: "i",  # Turkish dotless i, allowed in names, so folded for wording
     }
 )  # fmt: skip
 # Ideographic and small full stops act as dots in some link parsers.
@@ -216,6 +217,13 @@ OFF_PLATFORM = re.compile(
     rf"(?i)\b(?:{_INTENT})\b[^.\n]{{0,30}}?\b(?:{_PLATFORMS})\b"
     rf"|\b(?:{_PLATFORMS})\s{{1,3}}me\b"
     rf"|\bsend\s{{1,3}}me\s{{1,3}}an?\s{{1,3}}e-?mail\b"
+    # Taking the work or the payment off Freelancer, which its terms forbid. A
+    # payment or work word must come first: "scrape prices off the site" and "a
+    # wrapper around the platform API" are ordinary project wording.
+    r"|\b(?:pay(?:ment)?|paid|work|deal|settle|contract|transaction|continue)\b[^.\n]{0,30}?"
+    r"\b(?:outside|off|bypass(?:ing)?)\s{1,3}(?:of\s{1,3})?(?:the\s{1,3})?"
+    r"(?:freelancer|platform|site)\b"
+    r"|\bpay\s{1,3}(?:me\s{1,3})?directly\b"
     rf"|\b(?:{_PLATFORMS})\s{{0,3}}(?:id|number|handle|username)?\s{{0,3}}"
     rf"(?::|=|\(|\bis\b|\bas\b)\s{{0,3}}@?[\w+.]"
     rf"|\b(?:{_PLATFORMS})\s{{1,3}}@?[a-z][a-z0-9]{{0,29}}[_.\d][\w.]{{1,30}}"
@@ -379,6 +387,49 @@ def _nfkc_capped(text: str) -> str:
         produced += len(chunk)
         start = end
     return "".join(parts)[:MAX_SCAN_CHARS]
+
+
+# Greek letters common in technical English that look like no Latin letter: mu
+# (the micro sign becomes mu under NFKC, as in 50 micro s), pi, lambda, Delta,
+# Sigma, Omega.
+_TECHNICAL_LETTERS = frozenset(chr(code) for code in (0x3BC, 0x3C0, 0x3BB, 0x394, 0x3A3, 0x3A9))
+# European letters with no decomposition that names and places need.
+_PLAIN_EUROPEAN = frozenset(
+    chr(code)
+    for code in (
+        *(0xDF, 0x1E9E, 0x141, 0x142, 0xD8, 0xF8, 0xC6, 0xE6, 0x152, 0x153),
+        *(0x110, 0x111, 0xD0, 0xF0, 0xDE, 0xFE, 0x126, 0x127),
+        *(0x131, 0x18F, 0x259),  # Turkish dotless i, Azerbaijani schwa
+    )
+)
+# Letterlike symbols such as the estimated sign stand in for letters but are not
+# letters, so NFKC keeps them and the letter test alone would not see them.
+_LETTERLIKE = range(0x2100, 0x2150)
+
+
+def has_non_latin_letter(visible: str) -> bool:
+    """Whether the text has a letter beyond plain Latin, or a letterlike symbol.
+
+    Proposals are written in English (prompts/proposal), so other letters have
+    no use there, while look alikes (Greek, Cyrillic, Armenian, Cherokee, and
+    Latin small capitals and IPA "fancy text") can spell card markers, labels
+    and contact wording that the word checks would not see. Allowed: ASCII
+    letters, letters whose NFKD form starts with one (accented letters in
+    names), a few European letters with no decomposition, and the technical
+    Greek set. Judging every letter catches whole words of look alikes too.
+    """
+    return any(_beyond_plain_latin(char) for char in visible)
+
+
+def _beyond_plain_latin(char: str) -> bool:
+    if char.isascii() or char in _TECHNICAL_LETTERS or char in _PLAIN_EUROPEAN:
+        return False
+    if ord(char) in _LETTERLIKE:
+        return True
+    if not char.isalpha():
+        return False
+    base = unicodedata.normalize("NFKD", char)[:1]
+    return not (base.isascii() and base.isalpha())
 
 
 def fold_for_wording(visible: str) -> str:

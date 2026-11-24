@@ -10,6 +10,7 @@ every character and the critic model judges them too (ADR 0005).
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from enum import StrEnum
 from urllib.parse import unquote, urlsplit
@@ -23,6 +24,7 @@ from freelancer_agent.domain.text_scan import (
     has_email,
     has_handle,
     has_invisible,
+    has_non_latin_letter,
     has_phone,
     has_split_phone,
     utf16_length,
@@ -42,6 +44,36 @@ PLACEHOLDER = re.compile(
     r"|(?i:\blorem\s{1,3}ipsum\b)"
     r"|\b(?:TODO|TBD|FIXME)[ \t]{0,3}:"
 )
+# The owner's card (telegram/render.py) frames the proposal with marker lines and
+# precedes it with labelled fact lines. A proposal line posing as either could
+# make the owner stop reading before the real end of what will be sent. Lines
+# are compared as skeletons: NFKC, look alikes folded, casefolded, and for
+# markers only letters and digits kept, so spacing and dashes do not dodge the
+# match. Look alikes the fold misses are blocked separately: any letter outside
+# the Latin script is its own issue. Paraphrases ("End of bid") cannot be caught
+# by words; the real end marker always being the card's last line covers those.
+_MARKER_WORDS = r"(?:end(?:of)?(?:the|my|this)?proposal|proposalrev\d{1,9})"
+# The whole line is a marker, or it ends with one ("Best regards --- End of
+# proposal ---"), or it carries one beside decoration such as a dash run, or it
+# opens with one (below).
+_CARD_MARKER_LINE = re.compile(rf"{_MARKER_WORDS}")
+_CARD_MARKER_END = re.compile(rf"{_MARKER_WORDS}$")
+_DECORATION = re.compile(r"[^\w\s]{2,}")
+# Or the line opens with a marker closed by punctuation ("End of proposal. Owner
+# note"); "End of proposal stage:" and "Proposal rev 2 of your spec" go on with
+# a word and pass. Matched on the folded, casefolded line, not the skeleton.
+_CARD_MARKER_START = re.compile(
+    r"^[\W_]*(?:end[\W_]*(?:of[\W_]*)?(?:(?:the|my|this)[\W_]*)?proposal"
+    r"|proposal[\W_]*rev[\W_]*\d{1,9})[^\S\n]*(?:[^\w\s]|$)"
+)
+_CARD_LABEL = re.compile(
+    r"(?:project#\d|fit\d{1,3}/100|risks\(\d|(?:injectionsignals|checkwarnings)[:(]"
+    r"|(?:client|budget|estimatedworth|whythisprice|status|suggested|floor)[:=]"
+    r"|(?:suggested|floor)\d)"
+)
+_NOT_ALNUM = re.compile(r"[\W_]+")
+_LINE_LEAD = re.compile(r"^[\W_]+")
+_SPACE = re.compile(r"\s+")
 _TRAILING_PUNCTUATION = ".,;:!?)]}'\""
 _SURROGATE = re.compile("[\ud800-\udfff]")
 
@@ -54,6 +86,8 @@ class ProposalIssue(StrEnum):
     PLACEHOLDER = "placeholder"
     DISALLOWED_LINK = "disallowed_link"
     CONTACT_DETAILS = "contact_details"
+    CARD_MARKER = "card_marker"
+    NON_LATIN_LETTERS = "non_latin_letters"
 
 
 class ProposalWarning(StrEnum):
@@ -62,6 +96,7 @@ class ProposalWarning(StrEnum):
     POSSIBLE_PHONE = "possible_phone"
     OFF_PLATFORM_WORDING = "off_platform_wording"
     OBFUSCATED_CONTACT = "obfuscated_contact"
+    CARD_LABEL = "card_label"
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,19 +190,86 @@ def check_proposal(text: str, allowed_links: tuple[AllowedLink, ...] = ()) -> Pr
         issues.append(ProposalIssue.DISALLOWED_LINK)
     if has_email(visible) or has_phone(visible):
         issues.append(ProposalIssue.CONTACT_DETAILS)
+    if has_card_marker(visible):
+        issues.append(ProposalIssue.CARD_MARKER)
+    if has_non_latin_letter(visible):
+        issues.append(ProposalIssue.NON_LATIN_LETTERS)
+    warnings = _warnings(visible, wording, allowed_links, ProposalIssue.CONTACT_DETAILS in issues)
+    return ProposalReport(tuple(issues), warnings)
 
+
+def _warnings(
+    visible: str, wording: str, allowed_links: tuple[AllowedLink, ...], has_contact: bool
+) -> tuple[ProposalWarning, ...]:
     warnings: list[ProposalWarning] = []
     if any(not _mention_allowed(h, allowed_links) for h in bare_hosts(visible)):
         warnings.append(ProposalWarning.POSSIBLE_LINK)
     if has_handle(visible):
         warnings.append(ProposalWarning.POSSIBLE_HANDLE)
-    if ProposalIssue.CONTACT_DETAILS not in issues and has_split_phone(visible):
+    if not has_contact and has_split_phone(visible):
         warnings.append(ProposalWarning.POSSIBLE_PHONE)
     if OFF_PLATFORM.search(wording):
         warnings.append(ProposalWarning.OFF_PLATFORM_WORDING)
     if _reveals_contact(wording):
         warnings.append(ProposalWarning.OBFUSCATED_CONTACT)
-    return ProposalReport(tuple(issues), tuple(warnings))
+    if any(poses_as_card_label(line) for line in visible.splitlines()):
+        warnings.append(ProposalWarning.CARD_LABEL)
+    return tuple(warnings)
+
+
+def has_card_marker(text: str) -> bool:
+    """Whether any line of ``text`` reads like a card marker (raw or visible text)."""
+    return any(poses_as_card_marker(line) for line in visible_nfkc(text).splitlines())
+
+
+def could_forge_card_frame(text: str) -> bool:
+    """The renderer's backstop: a marker line, or look alikes that could hide one."""
+    return has_card_marker(text) or has_non_latin_letter(visible_nfkc(text))
+
+
+def poses_as_card_marker(line: str) -> bool:
+    """Whether ``line`` reads like the card's proposal opening or closing marker.
+
+    Ordinary wording that merely contains the words ("End of proposal stage: I
+    deliver tests.") is not a marker; a line that is one, ends with one, opens
+    with one closed by punctuation or the end of the line, or carries one beside
+    dash runs or other decoration is. Each test runs on the line as read and as
+    it looks (ASCII shapes read as letters).
+    """
+    return any(_marker_form(form) for form in _card_forms(line))
+
+
+def _marker_form(form: str) -> bool:
+    skeleton = _NOT_ALNUM.sub("", form)
+    if (
+        _CARD_MARKER_LINE.fullmatch(skeleton)
+        or _CARD_MARKER_END.search(skeleton)
+        or _CARD_MARKER_START.match(form)
+    ):
+        return True
+    decorated = _DECORATION.search(form) is not None or any(
+        unicodedata.category(char) == "Pd" for char in form
+    )
+    return decorated and _CARD_MARKER_LINE.search(skeleton) is not None
+
+
+def poses_as_card_label(line: str) -> bool:
+    """Whether ``line`` reads like one of the card's labelled fact lines."""
+    return any(
+        _CARD_LABEL.match(_LINE_LEAD.sub("", _SPACE.sub("", form))) is not None
+        for form in _card_forms(line)
+    )
+
+
+# ASCII characters that look like letters in Telegram's sans serif font: a
+# capital I or a bar for l, a zero for o ("proposaI", "CIient", "pr0p0sal").
+_ASCII_SHAPES = str.maketrans({"I": "l", "1": "l", "|": "l", "0": "o"})
+
+
+def _card_forms(line: str) -> tuple[str, str]:
+    """The line as read, and as it looks; digits survive in the first form."""
+    folded = fold_for_wording(visible_nfkc(line))
+    return folded.casefold(), folded.translate(_ASCII_SHAPES).casefold()
 
 
 def _unscannable(text: str) -> ProposalIssue | None:
