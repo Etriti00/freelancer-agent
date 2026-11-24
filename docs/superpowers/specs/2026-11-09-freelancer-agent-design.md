@@ -283,7 +283,7 @@ Reply drafts (`kind = reply`) use the same flow and the same `submit` job; only 
 
 ### 4.6 Telegram card
 
-Plain text with HTML escaping (all untrusted content escaped, link previews off):
+Plain text with no `parse_mode` (so no client or model text can become markup and nothing needs escaping), link previews off, every client or model line flattened to one line and cut with an ellipsis to its budget (`telegram/render.py`). Checked against the Bot API docs (version 10.5, 2026-11-22) during PR 9: `text` is "1-4096 characters after entities parsing", `callback_data` is "1-64 bytes", requests are `https://api.telegram.org/bot<token>/METHOD` with JSON bodies, errors carry `error_code` and optionally `parameters.retry_after`; the docs do not say the 4096 limit is UTF-16 (only entity offsets are), so counting UTF-16 units is the stricter reading and is kept. An edit that removes buttons sends an explicitly empty inline keyboard.
 
 ```text
 Project: <title> (#<id>)   Fit 82/100   Competition: 14 bids, avg 310 USD
