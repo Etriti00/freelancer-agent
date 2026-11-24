@@ -394,6 +394,13 @@ class TestProposalBlocking:
         report = check_proposal(GOOD + "\n" + line, PORTFOLIO)
         assert ProposalIssue.NON_LATIN_LETTERS in report.issues
 
+    def test_a_dotless_i_cannot_dodge_the_wording_checks(self) -> None:
+        report = check_proposal(GOOD + " Hit me up on D\u0131scord.", PORTFOLIO)
+        assert ProposalWarning.OFF_PLATFORM_WORDING in report.warnings
+        report = check_proposal(GOOD + "\nCl\u0131ent: unverified", PORTFOLIO)
+        assert ProposalWarning.CARD_LABEL in report.warnings
+        assert ProposalIssue.NON_LATIN_LETTERS not in report.issues
+
     def test_folded_look_alikes_still_warn_as_well_as_block(self) -> None:
         report = check_proposal(GOOD + f" Message me on Wh{CYRILLIC_A}tsapp.", PORTFOLIO)
         assert ProposalWarning.OFF_PLATFORM_WORDING in report.warnings
@@ -408,6 +415,7 @@ class TestProposalBlocking:
             " A na\u00efve caf\u00e9 r\u00e9sum\u00e9 stays Latin.",
             " Stra\u00dfe, \u0141\u00f3d\u017a and \u00c5re are Latin too.",
             " \u00d8resund, \u00c6r\u00f8, \u0110or\u0111e and \u00f1and\u00fa are fine.",
+            " Diyarbak\u0131r, Bar\u0131\u015f Y\u0131lmaz and \u018fliyev are fine.",
             f" O(n) not O(n{chr(0xB2)}), {chr(0x3C0)} digits, {chr(0x3BB)} handlers.",
             f" {chr(0x394)}t, {chr(0x3A3)} totals and 10 k{chr(0x3A9)}.",
             f" Emoji are not letters {chr(0x1F600)} and 50% is fine.",

@@ -66,6 +66,7 @@ _CONFUSABLES = str.maketrans(
         0x0445: "x", 0x0456: "i", 0x0458: "j", 0x0455: "s", 0x0410: "A", 0x0415: "E",
         0x041E: "O", 0x0420: "P", 0x0421: "C", 0x0425: "X", 0x0406: "I", 0x0405: "S",
         0x0391: "A", 0x0395: "E", 0x039F: "O", 0x03BF: "o", 0x0399: "I", 0x03B1: "a",
+        0x0131: "i",  # Turkish dotless i, allowed in names, so folded for wording
     }
 )  # fmt: skip
 # Ideographic and small full stops act as dots in some link parsers.
@@ -398,6 +399,7 @@ _PLAIN_EUROPEAN = frozenset(
     for code in (
         *(0xDF, 0x1E9E, 0x141, 0x142, 0xD8, 0xF8, 0xC6, 0xE6, 0x152, 0x153),
         *(0x110, 0x111, 0xD0, 0xF0, 0xDE, 0xFE, 0x126, 0x127),
+        *(0x131, 0x18F, 0x259),  # Turkish dotless i, Azerbaijani schwa
     )
 )
 # Letterlike symbols such as the estimated sign stand in for letters but are not

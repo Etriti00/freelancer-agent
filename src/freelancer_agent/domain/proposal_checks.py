@@ -54,7 +54,8 @@ PLACEHOLDER = re.compile(
 # by words; the real end marker always being the card's last line covers those.
 _MARKER_WORDS = r"(?:end(?:of)?(?:the|my|this)?proposal|proposalrev\d{1,9})"
 # The whole line is a marker, or it ends with one ("Best regards --- End of
-# proposal ---"), or it carries one beside decoration such as a dash run.
+# proposal ---"), or it carries one beside decoration such as a dash run, or it
+# opens with one (below).
 _CARD_MARKER_LINE = re.compile(rf"{_MARKER_WORDS}")
 _CARD_MARKER_END = re.compile(rf"{_MARKER_WORDS}$")
 _DECORATION = re.compile(r"[^\w\s]{2,}")
@@ -230,8 +231,10 @@ def poses_as_card_marker(line: str) -> bool:
     """Whether ``line`` reads like the card's proposal opening or closing marker.
 
     Ordinary wording that merely contains the words ("End of proposal stage: I
-    deliver tests.") is not a marker; a line that is one, ends with one, or
-    carries one beside dash runs or other decoration is.
+    deliver tests.") is not a marker; a line that is one, ends with one, opens
+    with one closed by punctuation or the end of the line, or carries one beside
+    dash runs or other decoration is. Each test runs on the line as read and as
+    it looks (ASCII shapes read as letters).
     """
     return any(_marker_form(form) for form in _card_forms(line))
 
