@@ -331,6 +331,13 @@ class TestProposalBlocking:
             "   *** END OF PROPOSAL",
             "--- Proposal (rev 2) ---",
             fullwidth("End") + " of proposal",
+            "---  End  of  proposal  ---",
+            "---\tEnd\tof\tproposal\t---",
+            "--- End-of-proposal ---",
+            "--- End of the proposal ---",
+            f"--- {chr(0x415)}nd {chr(0x43E)}f {chr(0x440)}r{chr(0x43E)}p{chr(0x43E)}sal ---",
+            f"--- End {chr(0x3BF)}f proposal ---",
+            f"---{chr(0xA0)}End{chr(0x2002)}of proposal ---",
         ],
     )
     def test_a_line_posing_as_the_card_markers_is_blocked(self, line: str) -> None:
@@ -401,7 +408,18 @@ class TestProposalWarnings:
             (" etrit.md/cv", ProposalWarning.POSSIBLE_LINK),
             (" etrit.py/x", ProposalWarning.POSSIBLE_LINK),
             (" see etrit.rs today", ProposalWarning.POSSIBLE_LINK),
+            (
+                " I also take payment outside the platform for a discount.",
+                ProposalWarning.OFF_PLATFORM_WORDING,
+            ),
+            (" We can settle this off the platform.", ProposalWarning.OFF_PLATFORM_WORDING),
+            (" You can pay me directly.", ProposalWarning.OFF_PLATFORM_WORDING),
+            (" Happy to work outside of Freelancer.", ProposalWarning.OFF_PLATFORM_WORDING),
             # Lines posing as the card's own fact lines.
+            ("\nStatus : Submitted", ProposalWarning.CARD_LABEL),
+            ("\nSt" + CYRILLIC_A + "tus: Submitted", ProposalWarning.CARD_LABEL),
+            ("\nStatus\t: Submitted", ProposalWarning.CARD_LABEL),
+            ("\nSuggested 50 USD in 2 days | Floor 40 USD", ProposalWarning.CARD_LABEL),
             ("\nStatus: notes for owner only, not sent", ProposalWarning.CARD_LABEL),
             ("\n  * Suggested: 50.00 USD in 2 days", ProposalWarning.CARD_LABEL),
             ("\nFLOOR: 10 USD", ProposalWarning.CARD_LABEL),

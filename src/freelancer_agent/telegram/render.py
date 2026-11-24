@@ -25,7 +25,7 @@ from freelancer_agent.domain.injection_heuristics import InjectionSignal
 from freelancer_agent.domain.proposal_checks import (
     MAX_PROPOSAL_UNITS,
     ProposalWarning,
-    poses_as_card_marker,
+    has_card_marker,
 )
 from freelancer_agent.domain.text_scan import utf16_length
 
@@ -157,7 +157,7 @@ def render(view: CardView, tokens: dict[Action, str] | None) -> Card:
     """
     if utf16_length(view.text) > MAX_PROPOSAL_UNITS:
         raise ValueError("the proposal is longer than a card can show")
-    if any(poses_as_card_marker(line) for line in view.text.splitlines()):
+    if has_card_marker(view.text):
         raise ValueError("the proposal contains a line posing as a card marker")
     lines = _lines(view)
     opening = f"--- Proposal (rev {view.rev}) ---"

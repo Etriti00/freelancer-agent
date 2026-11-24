@@ -216,6 +216,10 @@ OFF_PLATFORM = re.compile(
     rf"(?i)\b(?:{_INTENT})\b[^.\n]{{0,30}}?\b(?:{_PLATFORMS})\b"
     rf"|\b(?:{_PLATFORMS})\s{{1,3}}me\b"
     rf"|\bsend\s{{1,3}}me\s{{1,3}}an?\s{{1,3}}e-?mail\b"
+    # Taking the work or the payment off Freelancer, which its terms forbid.
+    r"|\b(?:outside|bypass(?:ing)?)\s{1,3}(?:of\s{1,3})?(?:the\s{1,3})?(?:freelancer|platform)\b"
+    r"|\b(?:off|around)\s{1,3}the\s{1,3}(?:freelancer|platform|site)\b"
+    r"|\bpay\s{1,3}(?:me\s{1,3})?directly\b"
     rf"|\b(?:{_PLATFORMS})\s{{0,3}}(?:id|number|handle|username)?\s{{0,3}}"
     rf"(?::|=|\(|\bis\b|\bas\b)\s{{0,3}}@?[\w+.]"
     rf"|\b(?:{_PLATFORMS})\s{{1,3}}@?[a-z][a-z0-9]{{0,29}}[_.\d][\w.]{{1,30}}"

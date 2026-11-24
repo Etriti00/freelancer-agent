@@ -45,13 +45,19 @@ PLACEHOLDER = re.compile(
 # The owner's card (telegram/render.py) frames the proposal with marker lines and
 # precedes it with labelled fact lines. A proposal line posing as either could
 # make the owner stop reading before the real end of what will be sent. Lines
-# are compared casefolded, after any leading punctuation or spaces.
-_CARD_MARKER = re.compile(r"(?:proposal \(rev\b|end of proposal\b)")
+# are compared as skeletons: NFKC, look alikes folded, casefolded, and for
+# markers only letters and digits kept, so spacing, dashes and homoglyphs do not
+# dodge the match. Paraphrases ("End of bid") cannot be caught by words; the real
+# end marker always being the card's last line covers those.
+_CARD_MARKER = re.compile(r"(?:end(?:of)?(?:the|my|this)?proposal|proposalrev\d)")
 _CARD_LABEL = re.compile(
-    r"(?:project #\d|fit \d{1,3}/100|client:|budget:|estimated worth:|suggested:|floor:"
-    r"|risks \(\d|injection signals\b|check warnings\b|why this price:|status:)"
+    r"(?:project#\d|fit\d{1,3}/100|risks\(\d|(?:injectionsignals|checkwarnings)[:(]"
+    r"|(?:client|budget|estimatedworth|whythisprice|status|suggested|floor)[:=]"
+    r"|(?:suggested|floor)\d)"
 )
+_NOT_ALNUM = re.compile(r"[\W_]+")
 _LINE_LEAD = re.compile(r"^[\W_]+")
+_SPACE = re.compile(r"\s+")
 _TRAILING_PUNCTUATION = ".,;:!?)]}'\""
 _SURROGATE = re.compile("[\ud800-\udfff]")
 
@@ -167,7 +173,7 @@ def check_proposal(text: str, allowed_links: tuple[AllowedLink, ...] = ()) -> Pr
         issues.append(ProposalIssue.DISALLOWED_LINK)
     if has_email(visible) or has_phone(visible):
         issues.append(ProposalIssue.CONTACT_DETAILS)
-    if any(poses_as_card_marker(line) for line in visible.splitlines()):
+    if has_card_marker(visible):
         issues.append(ProposalIssue.CARD_MARKER)
     warnings = _warnings(visible, wording, allowed_links, ProposalIssue.CONTACT_DETAILS in issues)
     return ProposalReport(tuple(issues), warnings)
@@ -192,18 +198,23 @@ def _warnings(
     return tuple(warnings)
 
 
+def has_card_marker(text: str) -> bool:
+    """Whether any line of ``text`` reads like a card marker (raw or visible text)."""
+    return any(poses_as_card_marker(line) for line in visible_nfkc(text).splitlines())
+
+
 def poses_as_card_marker(line: str) -> bool:
     """Whether ``line`` reads like the card's proposal opening or closing marker."""
-    return _CARD_MARKER.match(_card_form(line)) is not None
+    return _CARD_MARKER.match(_NOT_ALNUM.sub("", _card_form(line))) is not None
 
 
 def poses_as_card_label(line: str) -> bool:
     """Whether ``line`` reads like one of the card's labelled fact lines."""
-    return _CARD_LABEL.match(_card_form(line)) is not None
+    return _CARD_LABEL.match(_LINE_LEAD.sub("", _SPACE.sub("", _card_form(line)))) is not None
 
 
 def _card_form(line: str) -> str:
-    return _LINE_LEAD.sub("", line.casefold())
+    return fold_for_wording(visible_nfkc(line)).casefold()
 
 
 def _unscannable(text: str) -> ProposalIssue | None:
