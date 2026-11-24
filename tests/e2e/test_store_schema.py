@@ -573,11 +573,116 @@ class TestConstraints:
             "INSERT INTO runs (kind) VALUES ('weekly')",
             "INSERT INTO clients (id, country, fetched_at) VALUES (1, 'de', now())",
             "INSERT INTO runtime_state (id) VALUES (2)",
+            "INSERT INTO project_analyses (project_id, fit_score, skill_overlap,"
+            " prompt_versions, trace_id, price_rationale) VALUES (4242, 80, 0.5, 'v1', 't', '')",
+            "INSERT INTO project_analyses (project_id, fit_score, skill_overlap,"
+            " prompt_versions, trace_id, price_rationale)"
+            " VALUES (4242, 80, 0.5, 'v1', 't', repeat('x', 1001))",
         ],
     )
     def test_enumerations_and_ranges_are_enforced(self, db: Conn, query: LiteralString) -> None:
         insert_project(db)
         fails(db, query, (), errors.CheckViolation)
+
+    def test_the_runner_stores_a_price_rationale_and_the_laptop_cannot(self, db: Conn) -> None:
+        insert_project(db)
+        add = (
+            "INSERT INTO project_analyses (project_id, fit_score, skill_overlap,"
+            " prompt_versions, trace_id, price_rationale)"
+            " VALUES (4242, 80, 0.5, 'v1', 't', 'Fair for the scope.')"
+        )
+        as_role(db, "fa_drafter")
+        db.execute(add)
+        reset_role(db)
+        as_role(db, "fa_mcp")
+        fails(db, add, (), errors.InsufficientPrivilege)
+
+    def test_only_the_runner_names_the_analysis_behind_a_draft(self, db: Conn) -> None:
+        insert_project(db)
+        analysis = db.execute(
+            "INSERT INTO project_analyses (project_id, fit_score, skill_overlap,"
+            " prompt_versions, trace_id) VALUES (4242, 80, 0.5, 'v1', 't') RETURNING id"
+        ).fetchone()
+        assert analysis is not None
+        add = (
+            "INSERT INTO drafts (kind, project_id, source, expires_at, analysis_id)"
+            " VALUES ('bid', 4242, %s, now() + interval '1 day', %s) RETURNING id"
+        )
+        as_role(db, "fa_mcp")
+        fails(db, add, ("mcp", analysis[0]), errors.InsufficientPrivilege)
+        reset_role(db)
+        as_role(db, "fa_drafter")
+        row = db.execute(add, ("runner", analysis[0])).fetchone()
+        assert row is not None
+        for role in ("fa_drafter", "fa_approver", "fa_mcp"):
+            reset_role(db)
+            as_role(db, role)
+            fails(
+                db,
+                "UPDATE drafts SET analysis_id = NULL WHERE id = %s",
+                (row[0],),
+                errors.InsufficientPrivilege,
+            )
+
+    def test_purging_an_analysis_leaves_its_draft_without_one(self, db: Conn) -> None:
+        insert_project(db)
+        analysis = db.execute(
+            "INSERT INTO project_analyses (project_id, fit_score, skill_overlap,"
+            " prompt_versions, trace_id) VALUES (4242, 80, 0.5, 'v1', 't') RETURNING id"
+        ).fetchone()
+        assert analysis is not None
+        draft = db.execute(
+            "INSERT INTO drafts (kind, project_id, source, expires_at, analysis_id)"
+            " VALUES ('bid', 4242, 'runner', now() + interval '1 day', %s) RETURNING id",
+            (analysis[0],),
+        ).fetchone()
+        assert draft is not None
+        db.execute("UPDATE drafts SET status = 'rejected' WHERE id = %s", (draft[0],))
+        as_role(db, "fa_maintenance")
+        db.execute("DELETE FROM project_analyses WHERE id = %s", (analysis[0],))
+        reset_role(db)
+        row = db.execute(
+            "SELECT analysis_id, project_id FROM drafts WHERE id = %s", (draft[0],)
+        ).fetchone()
+        assert row == (None, 4242)
+
+    def test_a_draft_names_only_an_existing_analysis(self, db: Conn) -> None:
+        insert_project(db)
+        fails(
+            db,
+            "INSERT INTO drafts (kind, project_id, source, expires_at, analysis_id)"
+            " VALUES ('bid', 4242, 'runner', now(), '01900000-0000-7000-8000-000000000000')",
+            (),
+            errors.ForeignKeyViolation,
+        )
+
+    def test_a_reply_draft_names_no_analysis(self, db: Conn) -> None:
+        as_role(db, "fa_drafter")
+        fails(
+            db,
+            "INSERT INTO drafts (kind, thread_id, source, expires_at, analysis_id)"
+            " VALUES ('reply', 99, 'runner', now() + interval '1 day',"
+            " '01900000-0000-7000-8000-000000000000')",
+            (),
+            errors.CheckViolation,
+        )
+
+    def test_a_draft_names_only_an_analysis_of_its_own_project(self, db: Conn) -> None:
+        insert_project(db)
+        insert_project(db, 4343)
+        other = db.execute(
+            "INSERT INTO project_analyses (project_id, fit_score, skill_overlap,"
+            " prompt_versions, trace_id) VALUES (4343, 80, 0.5, 'v1', 't') RETURNING id"
+        ).fetchone()
+        assert other is not None
+        as_role(db, "fa_drafter")
+        fails(
+            db,
+            "INSERT INTO drafts (kind, project_id, source, expires_at, analysis_id)"
+            " VALUES ('bid', 4242, 'runner', now() + interval '1 day', %s)",
+            (other[0],),
+            errors.ForeignKeyViolation,
+        )
 
 
 class TestDefaults:
