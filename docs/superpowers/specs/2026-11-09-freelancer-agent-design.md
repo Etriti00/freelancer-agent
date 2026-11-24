@@ -286,18 +286,26 @@ Reply drafts (`kind = reply`) use the same flow and the same `submit` job; only 
 Plain text with no `parse_mode` (so no client or model text can become markup and nothing needs escaping), link previews off, every client or model line flattened to one line and cut with an ellipsis to its budget (`telegram/render.py`). Checked against the Bot API docs (version 10.5, 2026-11-22) during PR 9: `text` is "1-4096 characters after entities parsing", `callback_data` is "1-64 bytes", requests are `https://api.telegram.org/bot<token>/METHOD` with JSON bodies, errors carry `error_code` and optionally `parameters.retry_after`; the docs do not say the 4096 limit is UTF-16 (only entity offsets are), so counting UTF-16 units is the stricter reading and is kept. An edit that removes buttons sends an explicitly empty inline keyboard.
 
 ```text
-Project: <title> (#<id>)   Fit 82/100   Competition: 14 bids, avg 310 USD
-Client: <name> | <country> | rating 4.9 (23) | payment verified
-Budget: 250 to 500 USD (fixed)   Estimated worth: 380 to 520 USD (12 to 18 h)
-Suggested: 450 USD in 7 days   Floor: 300 USD   [adjusted up by policy: no]
-Risks: <2 bullets>   Injection signals: none
+Project #<id>: <title>
+Fit 82/100 | Competition: 14 bids, avg 310.00 USD
+Client: rating 4.9 (23) | payment verified | <name> | <country>
+Budget: 250.00 to 500.00 USD (fixed)
+Estimated worth: 380.00 to 520.00 USD (12 to 18 h)
+Suggested: 450.00 USD in 7 days | Floor: 300.00 USD | Adjusted by policy: no
+Risks (2): <risk>; <risk>
+Injection signals: none
+Check warnings (1): possible_link
 Why this price: <2 sentences>
+Status: <note, only on an edited card>
 --- Proposal (rev 1) ---
 <full text>
-[Approve] [Change price] [Edit text] [Reject]
+--- End of proposal ---
+[Approve]
+[Change price] [Edit text]
+[Reject]
 ```
 
-Telegram rejects `sendMessage` and `editMessageText` text over 4096 characters (counted after entity parsing). The Bot API documents characters; the design assumes this may be counted in UTF-16 code units, where a character outside the Basic Multilingual Plane (an emoji) counts twice, and measures every bound that way. The renderer therefore computes lengths as UTF-16 code units (`len(s.encode("utf-16-le")) // 2`). The header (including the status note line, see below) is truncated to at most 800 UTF-16 code units (title and list items are cut with an ellipsis, never in the middle of a surrogate pair), and the proposal text is capped at 3200 UTF-16 code units everywhere (LLM output checks, owner edit validation, MCP `propose_bid`, `ApprovedContent`, and a database CHECK on the same measure), so emoji are allowed and a card is at most about 4000 units. Status notes added when a card is edited ("Submitted", "Project closed", "You already bid", "No bids left, reserve kept", "This draft changed", "Expired") are fixed strings of at most 40 units; the renderer reserves 80 units of the 800 header budget for the note line and truncates the other header lines to the remaining 720, so a note never pushes a card over the cap. A unit test on the renderer asserts the bound in UTF-16 units for worst case input including escaping, emoji in the title and client name, and every status note; a journey test sends a maximum length draft. If a later change needs longer proposals, the fallback design is a separate proposal message carrying rev and hash with the buttons on the last message.
+Telegram rejects `sendMessage` and `editMessageText` text over 4096 characters (counted after entity parsing). The Bot API documents characters; the design assumes this may be counted in UTF-16 code units, where a character outside the Basic Multilingual Plane (an emoji) counts twice, and measures every bound that way. The renderer therefore computes lengths as UTF-16 code units (`len(s.encode("utf-16-le")) // 2`). Every line starts with what code knows (ids, amounts, counts, flags, the status note, and every injection signal and check warning, which are fixed sets of codes), and that part is never cut. Only the text that clients or models wrote (title, client name and country, risks, price rationale) is cut, with an ellipsis and never inside a surrogate pair, flattened to one line so it cannot forge card lines; those four values share whatever room the proposal leaves (at least 12 units each), so a short proposal leaves more room for them. The proposal text is capped at 3200 UTF-16 code units everywhere (LLM output checks, owner edit validation, MCP `propose_bid`, `ApprovedContent`, and a database CHECK on the same measure) and is always shown in full between fixed opening and closing markers, so its last lines cannot pose as card notes. Status notes ("Submitted", "Project closed", "You already bid", "No bids left, reserve kept", "This draft changed", "Expired", "Rejected") are fixed strings. A unit test on the renderer asserts, for every status note, that the worst case input (the longest and widest client and model text with line breaks, the largest stored numbers, every signal and warning, a maximum length emoji proposal) stays within 4096 units with every fact line intact; a journey test sends a maximum length draft. If a later change needs longer proposals, the fallback design is a separate proposal message carrying rev and hash with the buttons on the last message.
 
 Buttons carry `callback_data = "t:" + token` (about 24 bytes, under Telegram's 64 byte limit). Tokens are opaque 128 bit random values; only their SHA 256 is stored.
 
@@ -557,7 +565,7 @@ Assets: Freelancer account (bids sent in the owner's name, reputation), tokens, 
 * **Content hash binding.** `content_hash = sha256(canonical_json({v, kind, target_id (project_id or thread_id), draft_id, rev, amount, currency, period_days, text}))`, where `text` is the exact stored string (normalized once to NFC with `\n` line endings when the revision is written) and `amount` is in whole cents (`domain/content_hash.py`). The submit job loads the revision `approvals.rev`, recomputes the hash from it, and compares with the approval before calling Freelancer. Revision rows are immutable, and revisions and `current_rev` are frozen once a draft leaves `awaiting_approval`.
 * **Least privilege credentials.** Only the listed endpoints are callable; no money endpoints. GitHub environments `approver` (Telegram token, approver DB role) and `runner` (Freelancer, LLM keys, Telegram token, drafter DB role). The Worker holds none of them. Use a sandbox token for development and CI smoke tests.
 * **Prompt injection** (ADR 0005): labelled data sections with per call random delimiters, instructions stating that data is never authority, no tools for any runner LLM call, schema constrained outputs, deterministic output checks in two tiers per ADR 0005 item 3 (blocking: invisible characters, emails, phone numbers, links outside the portfolio, placeholders, length; card warnings: bare hosts, handles, off platform wording, obfuscated or split contacts), allowed facts judged by the critic, critic flag `followed_untrusted_instructions`, heuristic scan of inputs shown as a warning on the card, and the human reading the final text.
-* **No exfiltration channel.** LLM prompts never contain secrets; model output goes only to the owner's card and, after approval, to the one project's client. Telegram rendering escapes HTML and disables previews.
+* **No exfiltration channel.** LLM prompts never contain secrets; model output goes only to the owner's card and, after approval, to the one project's client. Telegram cards are plain text with no parse mode (nothing to escape) and link previews off; client and model text is flattened to one line per field.
 * **Idempotent submission.** Kill switch check before the claim, DB claim, live API check for an existing own bid, unique partial index on live drafts per project, and the fenced single attempt POST with the wall clock watchdog and the timing invariant (section 5).
 * **Rate caps and kill switch** as configured; limits enforced in code before any LLM or submit spend, including the live remaining bid check.
 * **Secrets handling.** GitHub secrets scoped per environment; local use through Credential Manager; CI uses OIDC where a cloud provider needs it; secret scanning and dependency audit in CI; logs redact tokens and never contain project or message text at `info`. Approval tokens arrive as workflow inputs, so the first step of `decide` registers them with `::add-mask::`.

@@ -1,12 +1,16 @@
 """The owner's approval card: plain text and buttons (spec 4.6). Pure.
 
 The card is sent as plain text with no parse mode, so nothing in client or
-model text can become markup and nothing needs escaping. Every length is
-measured in UTF-16 code units, the stricter reading of Telegram's 4096
-character limit. Header lines have fixed budgets that together stay within 720
-units, the status note line has 80, and the proposal is shown in full (at most
-3200 units, which the proposal checks guarantee): the owner approves exactly
-the text that will be sent, so it is never shortened here.
+model text can become markup and nothing needs escaping. Lengths are measured
+in UTF-16 code units, the stricter reading of Telegram's 4096 character limit.
+
+What code knows is never cut: ids, amounts, counts, flags, the status note and
+every injection signal and check warning (both are fixed sets of codes). Each
+line starts with those facts; only the text that clients or models wrote
+(title, client name and country, risks, price rationale) is cut, with an
+ellipsis, to share whatever room the proposal leaves. The proposal is shown in
+full between fixed opening and closing markers, so its last lines cannot pose
+as card notes: the owner approves exactly the text that will be sent.
 """
 
 from __future__ import annotations
@@ -19,9 +23,8 @@ from freelancer_agent.domain.proposal_checks import MAX_PROPOSAL_UNITS
 from freelancer_agent.domain.text_scan import utf16_length
 
 MAX_MESSAGE_UNITS = 4096
-HEADER_UNITS = 720
-NOTE_UNITS = 80
 ELLIPSIS = "\u2026"
+END_MARKER = "--- End of proposal ---"
 
 
 class StatusNote(StrEnum):
@@ -57,6 +60,9 @@ BUTTON_ROWS: tuple[tuple[Action, ...], ...] = (
 )
 CALLBACK_PREFIX = "t:"
 MAX_CALLBACK_BYTES = 64
+# Shares of the free text room; every free value keeps at least MIN_FREE_UNITS.
+_TITLE, _CLIENT, _RISKS, _RATIONALE = 3, 2, 3, 3
+MIN_FREE_UNITS = 12
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,9 +112,13 @@ class Card:
     buttons: tuple[tuple[tuple[str, str], ...], ...]
 
 
-# Budget per header line, in UTF-16 units, newline included. Values (numbers,
-# codes) are short; only client and model text is ever cut.
-_LINE_UNITS = (110, 60, 80, 60, 60, 90, 80, 40, 50, 90)
+@dataclass(frozen=True, slots=True)
+class _Line:
+    """Facts written by code, then optional free text that may be cut."""
+
+    facts: str
+    free: str | None = None
+    share: int = 0
 
 
 def clip_units(text: str, units: int) -> str:
@@ -139,50 +149,68 @@ def render(view: CardView, tokens: dict[Action, str] | None) -> Card:
     """
     if utf16_length(view.text) > MAX_PROPOSAL_UNITS:
         raise ValueError("the proposal is longer than a card can show")
-    lines = [
-        clip_units(line, units - 1)
-        for line, units in zip(_header_lines(view), _LINE_UNITS, strict=True)
+    lines = _lines(view)
+    opening = f"--- Proposal (rev {view.rev}) ---"
+    fixed = [line.facts for line in lines] + [opening, view.text, END_MARKER]
+    # Every part ends with a newline except the last one.
+    room = MAX_MESSAGE_UNITS - sum(utf16_length(part) for part in fixed) - (len(fixed) - 1)
+    shares = sum(line.share for line in lines)
+    header = [
+        line.facts
+        if line.free is None
+        else line.facts + clip_units(line.free, max(MIN_FREE_UNITS, room * line.share // shares))
+        for line in lines
     ]
-    if view.note is not None:
-        lines.append(clip_units(f"Status: {view.note.value}", NOTE_UNITS - 1))
-    lines.append(f"--- Proposal (rev {view.rev}) ---")
-    text = "\n".join(lines) + "\n" + view.text
+    text = "\n".join([*header, opening, view.text, END_MARKER])
     if utf16_length(text) > MAX_MESSAGE_UNITS:
         raise ValueError("the card is longer than Telegram allows")
     return Card(text=text, buttons=_buttons(tokens))
 
 
-def _header_lines(view: CardView) -> list[str]:
+def _lines(view: CardView) -> list[_Line]:
     cur = view.currency
     avg = "no average" if view.bid_avg is None else f"avg {_money(view.bid_avg)} {cur}"
     kind = "hourly rate" if view.project_type == "hourly" else "fixed"
-    return [
-        f"Project: {view.title} (#{view.project_id})",
-        f"Fit {view.fit_score}/100 | Competition: {view.bid_count} bids, {avg}",
+    lines = [
+        _Line(f"Project #{view.project_id}: ", view.title, _TITLE),
+        _Line(f"Fit {view.fit_score}/100 | Competition: {view.bid_count} bids, {avg}"),
         _client_line(view.client),
-        f"Budget: {_money(view.budget_min)} to {_money(view.budget_max)} {cur} ({kind})",
-        _worth_line(view),
-        f"Suggested: {_money(view.amount)} {cur} in {view.period_days} days | "
-        f"Floor: {_money(view.floor)} {cur} | Adjusted by policy: {_yes(view.adjusted)}",
-        f"Risks: {'; '.join(view.risks) or 'none'}",
-        f"Injection signals: {', '.join(view.injection_signals) or 'none'}",
-        f"Check warnings: {', '.join(view.warnings) or 'none'}",
-        f"Why this price: {view.price_rationale}",
+        _Line(f"Budget: {_money(view.budget_min)} to {_money(view.budget_max)} {cur} ({kind})"),
+        _Line(_worth(view)),
+        _Line(
+            f"Suggested: {_money(view.amount)} {cur} in {view.period_days} days | "
+            f"Floor: {_money(view.floor)} {cur} | Adjusted by policy: {_yes(view.adjusted)}"
+        ),
+        _Line(f"Risks ({len(view.risks)}): ", "; ".join(view.risks) or "none", _RISKS),
+        _Line(_codes("Injection signals", view.injection_signals)),
+        _Line(_codes("Check warnings", view.warnings)),
+        _Line("Why this price: ", view.price_rationale, _RATIONALE),
     ]
+    if view.note is not None:
+        lines.append(_Line(f"Status: {view.note.value}"))
+    return lines
 
 
-def _client_line(client: ClientView | None) -> str:
+def _client_line(client: ClientView | None) -> _Line:
     if client is None:
-        return "Client: unknown"
-    parts = [client.name or "unnamed", client.country or "country unknown"]
+        return _Line("Client: unknown")
+    facts: list[str] = []
     if client.rating is not None:
-        parts.append(f"rating {client.rating} ({client.review_count or 0})")
+        facts.append(f"rating {client.rating} ({client.review_count or 0})")
     if client.payment_verified is not None:
-        parts.append("payment verified" if client.payment_verified else "payment not verified")
-    return "Client: " + " | ".join(parts)
+        facts.append("payment verified" if client.payment_verified else "payment not verified")
+    name = client.name or "unnamed"
+    country = client.country or "country unknown"
+    prefix = "Client: " + "".join(f"{fact} | " for fact in facts)
+    return _Line(prefix, f"{name} | {country}", _CLIENT)
 
 
-def _worth_line(view: CardView) -> str:
+def _codes(label: str, codes: tuple[str, ...]) -> str:
+    # Codes come from fixed sets, so the full list always fits and is never cut.
+    return f"{label}: none" if not codes else f"{label} ({len(codes)}): {', '.join(codes)}"
+
+
+def _worth(view: CardView) -> str:
     worth = "Estimated worth: unknown"
     if view.worth_low is not None and view.worth_high is not None:
         worth = (

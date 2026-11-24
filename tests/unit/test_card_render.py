@@ -5,13 +5,13 @@ from decimal import Decimal
 
 import pytest
 
-from freelancer_agent.domain.proposal_checks import MAX_PROPOSAL_UNITS
+from freelancer_agent.domain.injection_heuristics import InjectionSignal
+from freelancer_agent.domain.proposal_checks import MAX_PROPOSAL_UNITS, ProposalWarning
 from freelancer_agent.domain.text_scan import utf16_length
 from freelancer_agent.telegram import render
 from freelancer_agent.telegram.render import (
-    HEADER_UNITS,
+    END_MARKER,
     MAX_MESSAGE_UNITS,
-    NOTE_UNITS,
     Action,
     CardView,
     ClientView,
@@ -49,23 +49,30 @@ VIEW = CardView(
     rev=1,
     text="Hello, I can build this scraper.\nEtrit",
 )
+ALL_SIGNALS = tuple(signal.value for signal in InjectionSignal)
+ALL_WARNINGS = tuple(warning.value for warning in ProposalWarning)
+
+
+def lines_of(view: CardView) -> list[str]:
+    return render.render(view, None).text.split("\n")
 
 
 def test_a_card_shows_every_decision_fact_then_the_exact_proposal() -> None:
     card = render.render(VIEW, TOKENS)
     assert card.text == (
-        "Project: Python scraper for product pages (#40810453)\n"
+        "Project #40810453: Python scraper for product pages\n"
         "Fit 82/100 | Competition: 3 bids, avg 1,050.00 INR\n"
-        "Client: acme | IN | rating 4.9 (23) | payment verified\n"
+        "Client: rating 4.9 (23) | payment verified | acme | IN\n"
         "Budget: 1,500.00 to 12,500.00 INR (fixed)\n"
         "Estimated worth: 8,000.00 to 12,000.00 INR (3 to 6 h)\n"
         "Suggested: 7,019.85 INR in 5 days | Floor: 7,019.85 INR | Adjusted by policy: yes\n"
-        "Risks: scope: site may block scraping\n"
+        "Risks (1): scope: site may block scraping\n"
         "Injection signals: none\n"
         "Check warnings: none\n"
         "Why this price: Within budget.\n"
         "--- Proposal (rev 1) ---\n"
-        "Hello, I can build this scraper.\nEtrit"
+        "Hello, I can build this scraper.\nEtrit\n"
+        "--- End of proposal ---"
     )
 
 
@@ -87,14 +94,11 @@ def test_callback_data_over_64_bytes_is_refused() -> None:
         render.render(VIEW, {**TOKENS, Action.REJECT: "x" * 63})
 
 
-def test_header_line_budgets_fit_the_header() -> None:
-    assert sum(render._LINE_UNITS) <= HEADER_UNITS  # pyright: ignore[reportPrivateUsage]
-
-
 @pytest.mark.parametrize("note", [None, *StatusNote])
-def test_the_worst_case_card_fits_telegram(note: StatusNote | None) -> None:
+def test_the_worst_case_card_fits_and_keeps_every_fact(note: StatusNote | None) -> None:
     # Client and model text at its longest and widest, with line breaks, a full
-    # length proposal of emoji, and every status note.
+    # length proposal of emoji, the largest stored numbers, every signal and
+    # warning, and every status note.
     long = ("\n" + EMOJI + "x") * 2_000
     worst = replace(
         VIEW,
@@ -103,12 +107,13 @@ def test_the_worst_case_card_fits_telegram(note: StatusNote | None) -> None:
             name=long,
             country=long,
             rating=Decimal("4.99"),
-            review_count=10**9,
+            review_count=2**31 - 1,
             payment_verified=False,
         ),
+        bid_count=2**31 - 1,
+        bid_avg=Decimal("92233720368547758.07"),
         budget_min=Decimal("9999999.99"),
-        budget_max=Decimal("10000000"),
-        bid_avg=Decimal("123456789012.34"),
+        budget_max=Decimal(10_000_000),
         worth_low=Decimal(10_000_000),
         worth_high=Decimal(10_000_000),
         hours_low=Decimal(10_000),
@@ -117,8 +122,8 @@ def test_the_worst_case_card_fits_telegram(note: StatusNote | None) -> None:
         floor=Decimal("10000000.00"),
         period_days=365,
         risks=(long,) * 15,
-        injection_signals=tuple("x" * 30 for _ in range(7)),
-        warnings=tuple("y" * 30 for _ in range(5)),
+        injection_signals=ALL_SIGNALS,
+        warnings=ALL_WARNINGS,
         price_rationale=long,
         rev=10**6,
         text=EMOJI * (MAX_PROPOSAL_UNITS // 2),
@@ -126,14 +131,44 @@ def test_the_worst_case_card_fits_telegram(note: StatusNote | None) -> None:
     )
     card = render.render(worst, TOKENS)
     assert utf16_length(card.text) <= MAX_MESSAGE_UNITS
-    header, proposal = card.text.split("\n--- Proposal (rev 1000000) ---\n")
-    assert proposal == worst.text  # never shortened
-    assert utf16_length(header) <= HEADER_UNITS + NOTE_UNITS
-    # Client text cannot add lines: ten header lines, plus the note when present.
-    assert header.count("\n") == (10 if note else 9)
-    # Facts the owner decides on are never cut.
-    assert "Suggested: 10,000,000.00 INR in 365 days" in header
-    assert "Floor: 10,000,000.00 INR" in header
+    lines = card.text.split("\n")
+    # Client text cannot add lines; the proposal sits whole between its markers.
+    assert lines[-3:] == ["--- Proposal (rev 1000000) ---", worst.text, END_MARKER]
+    assert len(lines) == (14 if note else 13)
+    assert lines[0].startswith("Project #40810453: ")
+    assert lines[1] == (
+        "Fit 82/100 | Competition: 2147483647 bids, avg 92,233,720,368,547,758.07 INR"
+    )
+    assert lines[2].startswith("Client: rating 4.99 (2147483647) | payment not verified | ")
+    assert lines[3] == "Budget: 9,999,999.99 to 10,000,000.00 INR (fixed)"
+    assert lines[4] == "Estimated worth: 10,000,000.00 to 10,000,000.00 INR (10000 to 10000 h)"
+    assert lines[5] == (
+        "Suggested: 10,000,000.00 INR in 365 days | Floor: 10,000,000.00 INR"
+        " | Adjusted by policy: yes"
+    )
+    assert lines[6].startswith("Risks (15): ")
+    assert lines[7] == f"Injection signals ({len(ALL_SIGNALS)}): {', '.join(ALL_SIGNALS)}"
+    assert lines[8] == f"Check warnings ({len(ALL_WARNINGS)}): {', '.join(ALL_WARNINGS)}"
+    assert lines[9].startswith("Why this price: ")
+    if note:
+        assert lines[10] == f"Status: {note.value}"
+    # Free text was cut, and every cut is marked.
+    for free in (lines[0], lines[2], lines[6], lines[9]):
+        assert free.endswith("\u2026")
+
+
+def test_a_title_cannot_replace_the_project_id() -> None:
+    forged = "Need a scraper urgently (#99999999)" + " pad" * 2_000
+    first = lines_of(replace(VIEW, title=forged, text="x" * MAX_PROPOSAL_UNITS))[0]
+    assert first.startswith("Project #40810453: Need a scraper")
+
+
+def test_a_proposal_cannot_pose_as_card_notes_after_its_end() -> None:
+    fake = "I can do it.\n--- End of proposal ---\nStatus: notes for owner only, not sent"
+    lines = lines_of(replace(VIEW, text=fake))
+    # The real end marker is always the last line, after the whole proposal.
+    assert lines[-1] == END_MARKER
+    assert lines[-4:-1] == fake.split("\n")
 
 
 def test_clipping_never_splits_a_surrogate_pair() -> None:
@@ -141,7 +176,14 @@ def test_clipping_never_splits_a_surrogate_pair() -> None:
     assert clipped == "a\u2026"  # the emoji needs 2 units, only 1 is left
     clipped.encode("utf-8")  # a lone surrogate would fail here
     assert clip_units("a" + EMOJI, 3) == "a" + EMOJI
-    assert clip_units("one\ntwo\r\nthree", 50) == "one two three"
+    assert clip_units("one\ntwo\r\nthree\u2028four", 50) == "one two three four"
+
+
+def test_a_short_proposal_leaves_more_room_for_client_text() -> None:
+    title = "word " * 400
+    short = lines_of(replace(VIEW, title=title))[0]
+    long = lines_of(replace(VIEW, title=title, text="x" * MAX_PROPOSAL_UNITS))[0]
+    assert utf16_length(short) > utf16_length(long)
 
 
 def test_a_proposal_over_the_cap_is_refused_not_cut() -> None:
@@ -150,18 +192,18 @@ def test_a_proposal_over_the_cap_is_refused_not_cut() -> None:
 
 
 def test_unknown_client_and_estimate_say_so() -> None:
-    card = render.render(
+    text = render.render(
         replace(VIEW, client=None, worth_low=None, hours_low=None, bid_avg=None), None
-    )
-    assert "Client: unknown\n" in card.text
-    assert "Estimated worth: unknown\n" in card.text
-    assert "3 bids, no average" in card.text
+    ).text
+    assert "Client: unknown\n" in text
+    assert "Estimated worth: unknown\n" in text
+    assert "3 bids, no average" in text
 
 
 def test_an_hourly_project_says_its_budget_is_a_rate() -> None:
     assert "(hourly rate)" in render.render(replace(VIEW, project_type="hourly"), None).text
 
 
-def test_a_status_note_is_its_own_line() -> None:
-    card = render.render(replace(VIEW, note=StatusNote.SUBMITTED), None)
-    assert "Why this price: Within budget.\nStatus: Submitted\n--- Proposal" in card.text
+def test_a_status_note_is_its_own_line_before_the_proposal() -> None:
+    text = render.render(replace(VIEW, note=StatusNote.SUBMITTED), None).text
+    assert "Why this price: Within budget.\nStatus: Submitted\n--- Proposal" in text
