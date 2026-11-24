@@ -355,6 +355,9 @@ def _require_storable(value: str | None, name: str) -> None:
 
 _SKIPPED = frozenset({Disposition.SKIPPED_FILTER, Disposition.SKIPPED_LOW_FIT})
 
+# At most this many cards are sent in one pass, so a backlog cannot hold a run.
+MAX_CARDS_PER_PASS = 20
+
 # The token actions of a draft card (the approval_tokens CHECK also allows the
 # pause and resume of control cards, which are not minted through a draft).
 _DRAFT_TOKEN_ACTIONS = frozenset({"approve", "edit_price", "edit_text", "reject"})
@@ -866,6 +869,48 @@ class Repository:
             ),
         )
         return updated == 1
+
+    def forget_card_message(self, draft_id: str) -> None:
+        """Drop the waiting draft's recorded card message before it is re rendered.
+
+        Until the new card is recorded the draft then counts as having no card,
+        so a failed edit or a crash midway is repaired by reconcile instead of
+        leaving the owner a card whose buttons were invalidated. Runner only.
+        """
+        self._run(
+            "forget card message",
+            lambda: self._db.execute(
+                "UPDATE drafts SET telegram_message_id = NULL"
+                " WHERE id = %s AND status = 'awaiting_approval'",
+                (draft_id,),
+            ),
+        )
+
+    def drafts_needing_cards(self, limit: int) -> list[str]:
+        """Waiting bid drafts whose card is missing or has no usable button, oldest first.
+
+        A draft needs a card when no message was recorded (a failed or unknown
+        send, or an MCP draft), or when no unused, unexpired token is left for
+        its current revision (a card whose tapped edit prompt failed). Reconcile
+        sends or re renders each with a fresh token set (spec 4.5 step 2).
+        """
+        if not 1 <= limit <= MAX_CARDS_PER_PASS:
+            raise ValueError(f"limit must be between 1 and {MAX_CARDS_PER_PASS}")
+        rows = self._run(
+            "list drafts needing cards",
+            lambda: self._db.execute(
+                "SELECT d.id::text FROM drafts d"
+                " WHERE d.kind = 'bid' AND d.status = 'awaiting_approval'"
+                " AND d.expires_at > clock_timestamp()"
+                " AND (d.telegram_message_id IS NULL OR NOT EXISTS ("
+                "   SELECT 1 FROM approval_tokens t WHERE t.draft_id = d.id"
+                "   AND t.rev = d.current_rev AND t.used_at IS NULL"
+                "   AND t.expires_at > clock_timestamp()))"
+                " ORDER BY d.created_at, d.id LIMIT %s",
+                (limit,),
+            ).fetchall(),
+        )
+        return [row[0] for row in rows]
 
     # Audit -----------------------------------------------------------------
 

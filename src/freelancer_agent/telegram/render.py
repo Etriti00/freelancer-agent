@@ -32,6 +32,7 @@ from freelancer_agent.domain.text_scan import utf16_length
 MAX_MESSAGE_UNITS = 4096
 ELLIPSIS = "\u2026"
 END_MARKER = "--- End of proposal ---"
+NOT_ANALYSED = "not analysed"
 
 
 class StatusNote(StrEnum):
@@ -83,18 +84,24 @@ class ClientView:
 
 @dataclass(frozen=True, slots=True)
 class CardView:
-    """Everything one card shows; amounts are decimals in the project currency."""
+    """Everything one card shows; amounts are decimals in the project currency.
+
+    ``fit_score`` and ``risks`` are None when the draft has no analysis (an MCP
+    draft, or one whose analysis was purged): the card then says so instead of
+    showing an empty, clean looking risk list. ``budget_max`` is None for a
+    project with an open budget.
+    """
 
     project_id: int
     title: str
     project_type: str
     currency: str
-    fit_score: int
+    fit_score: int | None
     bid_count: int
     bid_avg: Decimal | None
     client: ClientView | None
     budget_min: Decimal
-    budget_max: Decimal
+    budget_max: Decimal | None
     worth_low: Decimal | None
     worth_high: Decimal | None
     hours_low: Decimal | None
@@ -103,7 +110,7 @@ class CardView:
     period_days: int
     floor: Decimal
     adjusted: bool
-    risks: tuple[str, ...]
+    risks: tuple[str, ...] | None
     injection_signals: tuple[InjectionSignal, ...]
     warnings: tuple[ProposalWarning, ...]
     price_rationale: str
@@ -181,17 +188,28 @@ def _lines(view: CardView) -> list[_Line]:
     cur = view.currency
     avg = "no average" if view.bid_avg is None else f"avg {_money(view.bid_avg)} {cur}"
     kind = "hourly rate" if view.project_type == "hourly" else "fixed"
+    fit = NOT_ANALYSED if view.fit_score is None else f"{view.fit_score}/100"
+    budget = (
+        f"from {_money(view.budget_min)}"
+        if view.budget_max is None
+        else f"{_money(view.budget_min)} to {_money(view.budget_max)}"
+    )
+    risks = (
+        _Line(f"Risks: {NOT_ANALYSED}")
+        if view.risks is None
+        else _Line(f"Risks ({len(view.risks)}): ", "; ".join(view.risks) or "none", _RISKS)
+    )
     lines = [
         _Line(f"Project #{view.project_id}: ", view.title, _TITLE),
-        _Line(f"Fit {view.fit_score}/100 | Competition: {view.bid_count} bids, {avg}"),
+        _Line(f"Fit {fit} | Competition: {view.bid_count} bids, {avg}"),
         _client_line(view.client),
-        _Line(f"Budget: {_money(view.budget_min)} to {_money(view.budget_max)} {cur} ({kind})"),
+        _Line(f"Budget: {budget} {cur} ({kind})"),
         _Line(_worth(view)),
         _Line(
             f"Suggested: {_money(view.amount)} {cur} in {view.period_days} days | "
             f"Floor: {_money(view.floor)} {cur} | Adjusted by policy: {_yes(view.adjusted)}"
         ),
-        _Line(f"Risks ({len(view.risks)}): ", "; ".join(view.risks) or "none", _RISKS),
+        risks,
         _Line(_codes("Injection signals", view.injection_signals)),
         _Line(_codes("Check warnings", view.warnings)),
         _Line("Why this price: ", view.price_rationale, _RATIONALE),

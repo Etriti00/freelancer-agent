@@ -239,6 +239,28 @@ def test_unknown_client_and_estimate_say_so() -> None:
     assert "3 bids, no average" in text
 
 
+def test_a_draft_without_analysis_says_so_instead_of_looking_clean() -> None:
+    view = replace(
+        VIEW,
+        fit_score=None,
+        risks=None,
+        worth_low=None,
+        worth_high=None,
+        hours_low=None,
+        hours_high=None,
+        price_rationale="not analysed",
+    )
+    lines = lines_of(view)
+    assert lines[1] == "Fit not analysed | Competition: 3 bids, avg 1,050.00 INR"
+    assert lines[4] == "Estimated worth: unknown"
+    assert lines[6] == "Risks: not analysed"
+    assert lines[9] == "Why this price: not analysed"
+
+
+def test_an_open_budget_shows_only_its_minimum() -> None:
+    assert lines_of(replace(VIEW, budget_max=None))[3] == "Budget: from 1,500.00 INR (fixed)"
+
+
 def test_an_hourly_project_says_its_budget_is_a_rate() -> None:
     assert "(hourly rate)" in render.render(replace(VIEW, project_type="hourly"), None).text
 

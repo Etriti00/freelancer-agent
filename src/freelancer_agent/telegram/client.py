@@ -97,6 +97,11 @@ class TelegramClient:
             trust_env=False,
         )
 
+    @property
+    def owner_chat_id(self) -> int:
+        """The only chat this client sends to (and accepts replies from)."""
+        return self._chat_id
+
     def send_card(self, card: Card) -> int:
         """Send ``card`` to the owner; returns the new message id."""
         message = self._call("sendMessage", {"chat_id": self._chat_id, **_content(card)})
