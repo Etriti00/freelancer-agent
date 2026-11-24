@@ -175,10 +175,16 @@ class TestRefusals:
     def refused(
         self, repo: Repository, db: Conn, stub: StubTelegram, sleeps: Sleeps, draft_id: str
     ) -> str | None:
-        """Show the draft; assert it was cancelled without tokens or calls; the reason."""
+        """Show the draft; assert it was cancelled and the owner told; the reason."""
         outcome = service(repo, stub, sleeps).show(draft_id)
         assert outcome.result is CardResult.REFUSED
-        assert (stub.calls, usable_hashes(db, draft_id)) == ([], set())
+        assert outcome.notice_error is None
+        assert outcome.detail is not None
+        (notice,) = stub.calls
+        assert notice.method == "sendMessage"
+        assert notice.body["reply_markup"] == {"inline_keyboard": []}
+        assert notice.body["text"] == cards.refusal_notice(40810453, outcome.detail)
+        assert usable_hashes(db, draft_id) == set()
         assert one(db, "SELECT status FROM drafts WHERE id = %s", (draft_id,)) == ("cancelled",)
         assert one(
             db,
@@ -227,6 +233,47 @@ class TestRefusals:
         assert [outcome.draft_id for outcome in first] == forged
         assert {outcome.result for outcome in first} == {CardResult.REFUSED}
         assert svc.show_pending(limit=2) == [CardOutcome(valid, CardResult.SENT)]
+        # Two notices without buttons, then the one real card.
+        keyboards = [call.body["reply_markup"]["inline_keyboard"] for call in telegram_stub.calls]
+        assert [bool(keyboard) for keyboard in keyboards] == [False, False, True]
+
+    def test_a_card_already_shown_is_replaced_by_the_notice_and_its_buttons_die(
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        draft_id = new_draft(repo)
+        svc = service(repo, telegram_stub, sleeps)
+        assert svc.show(draft_id).result is CardResult.SENT
+        as_owner(db, "UPDATE approval_tokens SET used_at = now() WHERE draft_id = %s", (draft_id,))
+        as_owner(db, "UPDATE projects SET currency = 'USD' WHERE id = 40810453", ())
+        outcome = svc.show(draft_id)
+        assert outcome == CardOutcome(draft_id, CardResult.REFUSED, "currency_mismatch")
+        edit = telegram_stub.calls[-1]
+        assert (edit.method, edit.body["message_id"]) == ("editMessageText", 101)
+        assert edit.body["text"] == cards.refusal_notice(40810453, "currency_mismatch")
+        assert edit.body["reply_markup"] == {"inline_keyboard": []}
+
+    def test_a_refusal_invalidates_tokens_of_a_card_still_live(
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        draft_id = new_draft(repo)
+        svc = service(repo, telegram_stub, sleeps)
+        assert svc.show(draft_id).result is CardResult.SENT
+        assert len(usable_hashes(db, draft_id)) == 4
+        as_owner(db, "UPDATE projects SET currency = 'USD' WHERE id = 40810453", ())
+        assert svc.show(draft_id).result is CardResult.REFUSED
+        assert usable_hashes(db, draft_id) == set()
+
+    def test_a_lost_notice_is_reported_and_the_draft_stays_cancelled(
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        draft_id = mcp_draft(repo, db, content_hash="c" * 64)
+        telegram_stub.queue("sendMessage", api_error(403, "bot was blocked by the user"))
+        outcome = service(repo, telegram_stub, sleeps).show(draft_id)
+        assert outcome == CardOutcome(
+            draft_id, CardResult.REFUSED, "content_hash_mismatch", notice_error="api_403"
+        )
+        assert one(db, "SELECT status FROM drafts WHERE id = %s", (draft_id,)) == ("cancelled",)
+        assert len(telegram_stub.calls) == 1
 
 
 class TestRerendering:

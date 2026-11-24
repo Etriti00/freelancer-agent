@@ -890,10 +890,13 @@ class Repository:
     def refuse_card(self, draft_id: str, rev: int, reason: str) -> bool:
         """Cancel a waiting draft whose card cannot be shown; False if it moved on.
 
-        A draft the cards service refuses would otherwise stay first in the
-        oldest first queue on every pass and could hold back every other card
-        (the laptop can write such drafts). ``reason`` is a short code, kept in
-        the ``card_refused`` audit event. Runner only.
+        The ``awaiting_approval -> cancelled`` edge for ``card_refused`` (the
+        caller checks it with ``check_transition``). A draft the cards service
+        refuses would otherwise stay first in the oldest first queue on every
+        pass and could hold back every other card (the laptop can write such
+        drafts). Its unused tokens are invalidated in the same transaction, so
+        no button of a card already shown stays live. ``reason`` is a short
+        code, kept in the ``card_refused`` audit event. Runner only.
         """
         details: dict[str, object] = {"rev": rev, "reason": reason}
         _check_audit_details(details)
@@ -904,9 +907,15 @@ class Repository:
                 " AND status = 'awaiting_approval' AND current_rev = %s",
                 (draft_id, rev),
             ).rowcount
-            if cancelled == 1:
-                self._insert_audit("card_refused", draft_id, None, None, details)
-            return cancelled == 1
+            if cancelled != 1:
+                return False
+            self._db.execute(
+                "UPDATE approval_tokens SET used_at = now()"
+                " WHERE draft_id = %s AND used_at IS NULL",
+                (draft_id,),
+            )
+            self._insert_audit("card_refused", draft_id, None, None, details)
+            return True
 
         return self._run("refuse card", work)
 

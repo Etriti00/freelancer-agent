@@ -9,7 +9,9 @@ send_cards`` and reconcile all use this one path. For each draft it:
    a blocking proposal issue, a revision in another currency than the project,
    or a text the renderer refuses. Submit would refuse each of those, so the
    owner is never offered Approve on them, and cancelling keeps them from
-   holding the oldest first queue;
+   holding the oldest first queue. The cancel invalidates the draft's unused
+   tokens, and the owner gets a notice (the card shown before is replaced by
+   it), built from the project id and the reason code only;
 2. mints a fresh token set, which invalidates every unused token of the draft
    and, when a card was shown before, clears its recorded message in the same
    transaction, so a failure from here on leaves the draft for reconcile;
@@ -39,7 +41,12 @@ from freelancer_agent.domain.content_hash import ApprovedContent
 from freelancer_agent.domain.injection_heuristics import INJECTION_FLAG_PREFIX, InjectionSignal
 from freelancer_agent.domain.money import from_minor
 from freelancer_agent.domain.proposal_checks import AllowedLink, check_proposal
-from freelancer_agent.domain.transitions import DraftStatus
+from freelancer_agent.domain.transitions import (
+    DraftStatus,
+    Reason,
+    TransitionContext,
+    check_transition,
+)
 from freelancer_agent.store.repository import (
     MAX_CARDS_PER_PASS,
     CardSource,
@@ -94,6 +101,20 @@ class CardOutcome:
     result: CardResult
     # A short code (a Telegram error code or a refusal reason), never free text.
     detail: str | None = None
+    # For a refusal: the Telegram error code if the owner's notice was not delivered.
+    notice_error: str | None = None
+
+
+def refusal_notice(project_id: int, code: str) -> str:
+    """The owner's notice for a refused draft: a fixed sentence, an id and a code.
+
+    No stored text is shown, since the refused content is exactly what cannot be
+    trusted.
+    """
+    return (
+        f"Draft for project #{project_id} was cancelled: it cannot be offered for approval"
+        f" as stored ({code}). Nothing was submitted."
+    )
 
 
 class CardSender(Protocol):
@@ -284,8 +305,28 @@ class CardsService:
         return render(view, tokens.raw)
 
     def _refuse(self, source: CardSource, code: str) -> CardOutcome:
+        """Cancel the draft, then tell the owner with a notice built from codes only."""
+        # The edge needs no recovery count or approval, so the context is inert.
+        check_transition(
+            DraftStatus.AWAITING_APPROVAL,
+            DraftStatus.CANCELLED,
+            Reason.CARD_REFUSED,
+            TransitionContext(unknown_recoveries=0, approval_valid=False),
+        )
         if not self._repo.refuse_card(source.draft_id, source.rev, code):
             return CardOutcome(source.draft_id, CardResult.NOT_WAITING)
+        notice = Card(text=refusal_notice(source.project_id, code), buttons=())
+        shown = source.telegram_message_id
+        try:
+            if shown is None:
+                self._sender.send_card(notice)
+            else:
+                # Replaces the card and removes its (already invalidated) buttons.
+                self._sender.edit_card(shown, notice)
+        except TelegramError as error:
+            # One attempt: the draft is already cancelled and its tokens dead,
+            # so a lost notice costs information, never safety.
+            return CardOutcome(source.draft_id, CardResult.REFUSED, code, notice_error=error.code)
         return CardOutcome(source.draft_id, CardResult.REFUSED, code)
 
     def _deliver(self, source: CardSource, card: Card) -> CardOutcome:

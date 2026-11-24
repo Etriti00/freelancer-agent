@@ -74,6 +74,13 @@ def test_reaching_a_cap_releases_the_claim_instead_of_leaving_it_stuck() -> None
 
 def test_a_hash_mismatch_at_submit_cancels_without_a_post() -> None:
     check_transition(S.SUBMITTING, S.CANCELLED, R.APPROVAL_MISMATCH, OK)
+
+
+def test_a_refused_card_cancels_only_a_waiting_draft() -> None:
+    check_transition(S.AWAITING_APPROVAL, S.CANCELLED, R.CARD_REFUSED, OK)
+    for current in (S.APPROVED, S.SUBMITTING):
+        with pytest.raises(InvalidTransitionError, match="card_refused"):
+            check_transition(current, S.CANCELLED, R.CARD_REFUSED, OK)
     assert R.APPROVAL_MISMATCH not in ALLOWED[(S.SUBMITTING, S.FAILED)]
 
 
