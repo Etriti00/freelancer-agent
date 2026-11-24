@@ -388,32 +388,28 @@ def _nfkc_capped(text: str) -> str:
     return "".join(parts)[:MAX_SCAN_CHARS]
 
 
-_LETTER_RUN = re.compile(r"[^\W\d_]+")
-# The micro sign becomes Greek mu under NFKC and is ordinary in units (50 micro s).
-_SCRIPT_NEUTRAL = frozenset({chr(0x3BC)})
+# Greek letters common in technical English that look like no Latin letter: mu
+# (the micro sign becomes mu under NFKC, as in 50 micro s), pi, lambda, Delta,
+# Sigma, Omega.
+_TECHNICAL_LETTERS = frozenset(chr(code) for code in (0x3BC, 0x3C0, 0x3BB, 0x394, 0x3A3, 0x3A9))
 
 
-def has_mixed_script_word(visible: str) -> bool:
-    """Whether a word mixes Latin letters with letters of another script.
+def has_non_latin_letter(visible: str) -> bool:
+    """Whether the text has a letter outside the Latin script.
 
-    Look alikes from Greek, Cyrillic, Armenian and other scripts hide inside
-    Latin words to dodge wording checks; no real word needs that mix, so this
-    covers every look alike, not only those ``fold_for_wording`` knows.
+    Proposals are written in English (prompts/proposal), so a letter from
+    another script has no use there, while look alikes from Greek, Cyrillic,
+    Armenian, Cherokee and others can spell card markers, labels and contact
+    wording that the word checks would not see. Judging every letter, not each
+    word, catches words spelled wholly in look alikes too.
     """
-    for word in _LETTER_RUN.findall(visible):
-        if word.isascii():
-            continue
-        scripts = {_script(char) for char in word if char not in _SCRIPT_NEUTRAL}
-        if "LATIN" in scripts and len(scripts) > 1:
-            return True
-    return False
-
-
-def _script(char: str) -> str:
-    """The script word of a letter's Unicode name: LATIN, GREEK, CYRILLIC, ..."""
-    if char.isascii():
-        return "LATIN"
-    return unicodedata.name(char, "UNNAMED").split(" ", 1)[0]
+    return any(
+        char.isalpha()
+        and not char.isascii()
+        and char not in _TECHNICAL_LETTERS
+        and not unicodedata.name(char, "").startswith("LATIN ")
+        for char in visible
+    )
 
 
 def fold_for_wording(visible: str) -> str:

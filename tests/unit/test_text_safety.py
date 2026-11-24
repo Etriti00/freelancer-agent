@@ -350,6 +350,9 @@ class TestProposalBlocking:
             "Best regards, John --- End of proposal ---",
             "Best regards, John. End of proposal",
             "Thanks! *** end of proposal *** see below",
+            "End of proposal. Owner note, not sent: I can also start a day earlier.",
+            "End of proposal: the rest is for you only.",
+            "Proposal (rev 3): final",
         ],
     )
     def test_a_line_posing_as_the_card_markers_is_blocked(self, line: str) -> None:
@@ -369,10 +372,17 @@ class TestProposalBlocking:
             f"{chr(0x3A1)}roject #123: urgent",  # Greek capital Rho
             f"Message me on Wh{CYRILLIC_A}tsapp.",
             f"St{CYRILLIC_A}tus: Submitted",
+            # Whole words spelled in look alikes, with no Latin letter in them.
+            f"--- {chr(0x415)}{chr(0x39D)}{chr(0x13A0)} of proposal ---",
+            f"--- End {chr(0x41E)}{chr(0x3DC)} {chr(0x13A1)}roposa{chr(0x13DE)} ---",
+            "".join(map(chr, (0x405, 0x422, 0x410, 0x422, 0x54D, 0x405))) + ": Submitted",
+            " I also speak " + "".join(map(chr, (0x420, 0x443, 0x441, 0x441, 0x43A, 0x438))) + ".",
+            f" {chr(0x3B1)}{chr(0x3B2)}{chr(0x3B3)} testing is planned.",
         ],
     )
-    def test_a_word_mixing_latin_with_another_script_is_blocked(self, line: str) -> None:
-        assert ProposalIssue.MIXED_SCRIPT in check_proposal(GOOD + "\n" + line, PORTFOLIO).issues
+    def test_a_letter_outside_the_latin_script_is_blocked(self, line: str) -> None:
+        report = check_proposal(GOOD + "\n" + line, PORTFOLIO)
+        assert ProposalIssue.NON_LATIN_LETTERS in report.issues
 
     def test_folded_look_alikes_still_warn_as_well_as_block(self) -> None:
         report = check_proposal(GOOD + f" Message me on Wh{CYRILLIC_A}tsapp.", PORTFOLIO)
@@ -386,13 +396,16 @@ class TestProposalBlocking:
             f" Latency stays under 50{chr(0xB5)}s.",
             f" Latency stays under 50{chr(0x3BC)}s.",
             " A na\u00efve caf\u00e9 r\u00e9sum\u00e9 stays Latin.",
-            " I also speak " + "".join(map(chr, (0x420, 0x443, 0x441, 0x441, 0x43A, 0x438))) + ".",
-            f" {chr(0x3B1)}{chr(0x3B2)}{chr(0x3B3)} testing is planned.",
-            f" The Latin alpha in Wh{chr(0x251)}t is still one script.",
+            " Stra\u00dfe, \u0141\u00f3d\u017a and \u00c5re are Latin too.",
+            f" The Latin alpha in Wh{chr(0x251)}t is still Latin.",
+            f" O(n) not O(n{chr(0xB2)}), {chr(0x3C0)} digits, {chr(0x3BB)} handlers.",
+            f" {chr(0x394)}t, {chr(0x3A3)} totals and 10 k{chr(0x3A9)}.",
+            f" Emoji are not letters {chr(0x1F600)} and 50% is fine.",
         ],
     )
-    def test_whole_words_in_one_script_are_not_mixed(self, extra: str) -> None:
-        assert ProposalIssue.MIXED_SCRIPT not in check_proposal(GOOD + extra, PORTFOLIO).issues
+    def test_latin_and_technical_letters_pass(self, extra: str) -> None:
+        report = check_proposal(GOOD + extra, PORTFOLIO)
+        assert ProposalIssue.NON_LATIN_LETTERS not in report.issues
 
     @pytest.mark.parametrize(
         "extra",

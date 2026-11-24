@@ -24,7 +24,7 @@ from freelancer_agent.domain.text_scan import (
     has_email,
     has_handle,
     has_invisible,
-    has_mixed_script_word,
+    has_non_latin_letter,
     has_phone,
     has_split_phone,
     utf16_length,
@@ -49,16 +49,22 @@ PLACEHOLDER = re.compile(
 # make the owner stop reading before the real end of what will be sent. Lines
 # are compared as skeletons: NFKC, look alikes folded, casefolded, and for
 # markers only letters and digits kept, so spacing and dashes do not dodge the
-# match. Look alikes the fold misses are blocked separately: a word mixing Latin
-# with another script is its own issue. Paraphrases ("End of bid") cannot be
-# caught by words; the real end marker always being the card's last line covers
-# those.
+# match. Look alikes the fold misses are blocked separately: any letter outside
+# the Latin script is its own issue. Paraphrases ("End of bid") cannot be caught
+# by words; the real end marker always being the card's last line covers those.
 _MARKER_WORDS = r"(?:end(?:of)?(?:the|my|this)?proposal|proposalrev\d{1,9})"
 # The whole line is a marker, or it ends with one ("Best regards --- End of
 # proposal ---"), or it carries one beside decoration such as a dash run.
 _CARD_MARKER_LINE = re.compile(rf"{_MARKER_WORDS}")
 _CARD_MARKER_END = re.compile(rf"{_MARKER_WORDS}$")
 _DECORATION = re.compile(r"[^\w\s]{2,}")
+# Or the line opens with a marker closed by punctuation ("End of proposal. Owner
+# note"); "End of proposal stage:" and "Proposal rev 2 of your spec" go on with
+# a word and pass. Matched on the folded, casefolded line, not the skeleton.
+_CARD_MARKER_START = re.compile(
+    r"^[\W_]*(?:end[\W_]*(?:of[\W_]*)?(?:(?:the|my|this)[\W_]*)?proposal"
+    r"|proposal[\W_]*rev[\W_]*\d{1,9})[^\S\n]*(?:[^\w\s]|$)"
+)
 _CARD_LABEL = re.compile(
     r"(?:project#\d|fit\d{1,3}/100|risks\(\d|(?:injectionsignals|checkwarnings)[:(]"
     r"|(?:client|budget|estimatedworth|whythisprice|status|suggested|floor)[:=]"
@@ -80,7 +86,7 @@ class ProposalIssue(StrEnum):
     DISALLOWED_LINK = "disallowed_link"
     CONTACT_DETAILS = "contact_details"
     CARD_MARKER = "card_marker"
-    MIXED_SCRIPT = "mixed_script"
+    NON_LATIN_LETTERS = "non_latin_letters"
 
 
 class ProposalWarning(StrEnum):
@@ -185,8 +191,8 @@ def check_proposal(text: str, allowed_links: tuple[AllowedLink, ...] = ()) -> Pr
         issues.append(ProposalIssue.CONTACT_DETAILS)
     if has_card_marker(visible):
         issues.append(ProposalIssue.CARD_MARKER)
-    if has_mixed_script_word(visible):
-        issues.append(ProposalIssue.MIXED_SCRIPT)
+    if has_non_latin_letter(visible):
+        issues.append(ProposalIssue.NON_LATIN_LETTERS)
     warnings = _warnings(visible, wording, allowed_links, ProposalIssue.CONTACT_DETAILS in issues)
     return ProposalReport(tuple(issues), warnings)
 
@@ -217,7 +223,7 @@ def has_card_marker(text: str) -> bool:
 
 def could_forge_card_frame(text: str) -> bool:
     """The renderer's backstop: a marker line, or look alikes that could hide one."""
-    return has_card_marker(text) or has_mixed_script_word(visible_nfkc(text))
+    return has_card_marker(text) or has_non_latin_letter(visible_nfkc(text))
 
 
 def poses_as_card_marker(line: str) -> bool:
@@ -229,7 +235,11 @@ def poses_as_card_marker(line: str) -> bool:
     """
     form = _card_form(line)
     skeleton = _NOT_ALNUM.sub("", form)
-    if _CARD_MARKER_LINE.fullmatch(skeleton) or _CARD_MARKER_END.search(skeleton):
+    if (
+        _CARD_MARKER_LINE.fullmatch(skeleton)
+        or _CARD_MARKER_END.search(skeleton)
+        or _CARD_MARKER_START.match(form)
+    ):
         return True
     decorated = _DECORATION.search(form) is not None or any(
         unicodedata.category(char) == "Pd" for char in form
