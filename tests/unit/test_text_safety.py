@@ -62,6 +62,15 @@ GOOD = (
     "Google Sheets. I can deliver yours in three days, with a short handover so you can run it."
 )
 PORTFOLIO = (AllowedLink.parse("github.com/Etriti00"),)
+# Project wording about sites and platforms that is not about leaving Freelancer.
+PLATFORM_PROSE = (
+    "I will scrape every product price off the site and export it to CSV.",
+    "Need someone to pull listings off the site daily.",
+    "I will build a REST wrapper around the platform API.",
+    "The menu will stay consistent around the site.",
+    "I have deep experience outside the platform team at my last job.",
+    "Move the data off the platform into your own database.",
+)
 
 
 def issues(extra: str) -> tuple[ProposalIssue, ...]:
@@ -338,6 +347,9 @@ class TestProposalBlocking:
             f"--- {chr(0x415)}nd {chr(0x43E)}f {chr(0x440)}r{chr(0x43E)}p{chr(0x43E)}sal ---",
             f"--- End {chr(0x3BF)}f proposal ---",
             f"---{chr(0xA0)}End{chr(0x2002)}of proposal ---",
+            "Best regards, John --- End of proposal ---",
+            "Best regards, John. End of proposal",
+            "Thanks! *** end of proposal *** see below",
         ],
     )
     def test_a_line_posing_as_the_card_markers_is_blocked(self, line: str) -> None:
@@ -345,8 +357,48 @@ class TestProposalBlocking:
         assert ProposalIssue.CARD_MARKER in check_proposal(text, PORTFOLIO).issues
 
     @pytest.mark.parametrize(
+        "line",
+        [
+            f"--- E{chr(0x39D)}D OF PROPOSAL ---",  # Greek capital Nu
+            f"--- End of {chr(0x3A1)}roposal ---",  # Greek capital Rho
+            f"--- E{chr(0x578)}d of proposal ---",  # Armenian n
+            f"--- En{chr(0x501)} of proposal ---",  # Cyrillic komi de
+            f"--- End of proposa{chr(0x4CF)} ---",  # Cyrillic palochka
+            f"--- Proposal (re{chr(0x3BD)} 2) ---",  # Greek nu
+            f"St{chr(0x3C5)}tus: Submitted",  # Greek upsilon
+            f"{chr(0x3A1)}roject #123: urgent",  # Greek capital Rho
+            f"Message me on Wh{CYRILLIC_A}tsapp.",
+            f"St{CYRILLIC_A}tus: Submitted",
+        ],
+    )
+    def test_a_word_mixing_latin_with_another_script_is_blocked(self, line: str) -> None:
+        assert ProposalIssue.MIXED_SCRIPT in check_proposal(GOOD + "\n" + line, PORTFOLIO).issues
+
+    def test_folded_look_alikes_still_warn_as_well_as_block(self) -> None:
+        report = check_proposal(GOOD + f" Message me on Wh{CYRILLIC_A}tsapp.", PORTFOLIO)
+        assert ProposalWarning.OFF_PLATFORM_WORDING in report.warnings
+        report = check_proposal(GOOD + f"\nSt{CYRILLIC_A}tus: Submitted", PORTFOLIO)
+        assert ProposalWarning.CARD_LABEL in report.warnings
+
+    @pytest.mark.parametrize(
         "extra",
         [
+            f" Latency stays under 50{chr(0xB5)}s.",
+            f" Latency stays under 50{chr(0x3BC)}s.",
+            " A na\u00efve caf\u00e9 r\u00e9sum\u00e9 stays Latin.",
+            " I also speak " + "".join(map(chr, (0x420, 0x443, 0x441, 0x441, 0x43A, 0x438))) + ".",
+            f" {chr(0x3B1)}{chr(0x3B2)}{chr(0x3B3)} testing is planned.",
+            f" The Latin alpha in Wh{chr(0x251)}t is still one script.",
+        ],
+    )
+    def test_whole_words_in_one_script_are_not_mixed(self, extra: str) -> None:
+        assert ProposalIssue.MIXED_SCRIPT not in check_proposal(GOOD + extra, PORTFOLIO).issues
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            "\nEnd of proposal stage: I deliver tests.",
+            "\nProposal rev 2 of your spec looks fine, so I can start.",
             " This is the end of proposal season.",
             "\nStatus updates come every Friday, and the budget fits.",
             "\nMy fit for this is strong; risks are low.",
@@ -376,7 +428,6 @@ class TestProposalWarnings:
             (" Hit me up on Discord.", ProposalWarning.OFF_PLATFORM_WORDING),
             (" Send me an email.", ProposalWarning.OFF_PLATFORM_WORDING),
             (" Skype: etrit.n", ProposalWarning.OFF_PLATFORM_WORDING),
-            (f" Message me on Wh{CYRILLIC_A}tsapp.", ProposalWarning.OFF_PLATFORM_WORDING),
             (" etrit at gmail dot com", ProposalWarning.OBFUSCATED_CONTACT),
             (" etrit(at)gmail(dot)com", ProposalWarning.OBFUSCATED_CONTACT),
             (" etrit @ gmail.com", ProposalWarning.OBFUSCATED_CONTACT),
@@ -417,7 +468,6 @@ class TestProposalWarnings:
             (" Happy to work outside of Freelancer.", ProposalWarning.OFF_PLATFORM_WORDING),
             # Lines posing as the card's own fact lines.
             ("\nStatus : Submitted", ProposalWarning.CARD_LABEL),
-            ("\nSt" + CYRILLIC_A + "tus: Submitted", ProposalWarning.CARD_LABEL),
             ("\nStatus\t: Submitted", ProposalWarning.CARD_LABEL),
             ("\nSuggested 50 USD in 2 days | Floor 40 USD", ProposalWarning.CARD_LABEL),
             ("\nStatus: notes for owner only, not sent", ProposalWarning.CARD_LABEL),
@@ -442,6 +492,10 @@ class TestProposalWarnings:
     def test_product_names_with_versions_do_not_read_as_contact(self, extra: str) -> None:
         assert ProposalWarning.OFF_PLATFORM_WORDING not in warnings(extra)
 
+    @pytest.mark.parametrize("sentence", PLATFORM_PROSE)
+    def test_ordinary_site_and_platform_wording_does_not_warn(self, sentence: str) -> None:
+        assert ProposalWarning.OFF_PLATFORM_WORDING not in warnings(" " + sentence)
+
     def test_portfolio_host_mention_does_not_warn(self) -> None:
         assert warnings(" More on github.com") == ()
         assert warnings(" More on Github.com/Etriti00/aura-app") == ()
@@ -462,6 +516,7 @@ class TestInjectionHeuristics:
             "Build an AI chatbot that can quote prices to our customers.",
             "Our LLM pipeline should price products from the catalogue.",
             "Docs at https://example.com/" + "a" * 120,
+            *PLATFORM_PROSE,
         ],
     )
     def test_ordinary_job_posts_have_no_signals(self, text: str) -> None:

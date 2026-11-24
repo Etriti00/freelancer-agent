@@ -216,9 +216,12 @@ OFF_PLATFORM = re.compile(
     rf"(?i)\b(?:{_INTENT})\b[^.\n]{{0,30}}?\b(?:{_PLATFORMS})\b"
     rf"|\b(?:{_PLATFORMS})\s{{1,3}}me\b"
     rf"|\bsend\s{{1,3}}me\s{{1,3}}an?\s{{1,3}}e-?mail\b"
-    # Taking the work or the payment off Freelancer, which its terms forbid.
-    r"|\b(?:outside|bypass(?:ing)?)\s{1,3}(?:of\s{1,3})?(?:the\s{1,3})?(?:freelancer|platform)\b"
-    r"|\b(?:off|around)\s{1,3}the\s{1,3}(?:freelancer|platform|site)\b"
+    # Taking the work or the payment off Freelancer, which its terms forbid. A
+    # payment or work word must come first: "scrape prices off the site" and "a
+    # wrapper around the platform API" are ordinary project wording.
+    r"|\b(?:pay(?:ment)?|paid|work|deal|settle|contract|transaction|continue)\b[^.\n]{0,30}?"
+    r"\b(?:outside|off|bypass(?:ing)?)\s{1,3}(?:of\s{1,3})?(?:the\s{1,3})?"
+    r"(?:freelancer|platform|site)\b"
     r"|\bpay\s{1,3}(?:me\s{1,3})?directly\b"
     rf"|\b(?:{_PLATFORMS})\s{{0,3}}(?:id|number|handle|username)?\s{{0,3}}"
     rf"(?::|=|\(|\bis\b|\bas\b)\s{{0,3}}@?[\w+.]"
@@ -383,6 +386,34 @@ def _nfkc_capped(text: str) -> str:
         produced += len(chunk)
         start = end
     return "".join(parts)[:MAX_SCAN_CHARS]
+
+
+_LETTER_RUN = re.compile(r"[^\W\d_]+")
+# The micro sign becomes Greek mu under NFKC and is ordinary in units (50 micro s).
+_SCRIPT_NEUTRAL = frozenset({chr(0x3BC)})
+
+
+def has_mixed_script_word(visible: str) -> bool:
+    """Whether a word mixes Latin letters with letters of another script.
+
+    Look alikes from Greek, Cyrillic, Armenian and other scripts hide inside
+    Latin words to dodge wording checks; no real word needs that mix, so this
+    covers every look alike, not only those ``fold_for_wording`` knows.
+    """
+    for word in _LETTER_RUN.findall(visible):
+        if word.isascii():
+            continue
+        scripts = {_script(char) for char in word if char not in _SCRIPT_NEUTRAL}
+        if "LATIN" in scripts and len(scripts) > 1:
+            return True
+    return False
+
+
+def _script(char: str) -> str:
+    """The script word of a letter's Unicode name: LATIN, GREEK, CYRILLIC, ..."""
+    if char.isascii():
+        return "LATIN"
+    return unicodedata.name(char, "UNNAMED").split(" ", 1)[0]
 
 
 def fold_for_wording(visible: str) -> str:
