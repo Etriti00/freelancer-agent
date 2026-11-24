@@ -10,8 +10,9 @@ errors leave as ``StoreError`` carrying only the operation, sqlstate and
 constraint name: psycopg's own message quotes the failing row, which holds client
 text that must not reach logs or ``runs.error`` (spec sections 5 and 9).
 
-Decide, submit, token and reconcile access arrive with the services that need
-them (spec delivery plan items 9 to 12).
+Card reads and approval token minting serve the cards service (plan item 9);
+decide, submit and reconcile access arrive with the services that need them
+(plan items 10 to 12).
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from typing import Any, LiteralString, cast
 
 import psycopg
 from psycopg import errors
+from psycopg.rows import dict_row
 
 from freelancer_agent.domain.content_hash import ApprovedContent, normalize_text
 from freelancer_agent.domain.dispositions import Disposition
@@ -139,6 +141,9 @@ class AnalysisRecord:
     competition_summary: str | None
     red_flags: tuple[str, ...]
     prompt_versions: str
+    # The value analyst's "why this price" for the card; None when no value
+    # analysis wrote one.
+    price_rationale: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +170,59 @@ class CreatedDraft:
     draft_id: str
     analysis_id: str
     content_hash: str
+
+
+@dataclass(frozen=True, slots=True)
+class CardClient:
+    username: str | None
+    country: str | None
+    rating: Decimal | None
+    review_count: int | None
+    payment_verified: bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class CardAnalysis:
+    """The project's latest analysis; worth in minor units of the project currency."""
+
+    fit_score: int
+    worth_low_minor: int | None
+    worth_high_minor: int | None
+    est_hours_low: Decimal | None
+    est_hours_high: Decimal | None
+    red_flags: tuple[str, ...]
+    price_rationale: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class CardSource:
+    """Everything a bid draft's card shows, as stored; amounts in minor units."""
+
+    draft_id: str
+    status: DraftStatus
+    rev: int
+    content_hash: str
+    text: str
+    amount_minor: int
+    currency: str
+    period_days: int
+    floor_minor: int
+    adjusted: bool
+    injection_flag: bool
+    telegram_message_id: int | None
+    project_id: int
+    title: str
+    project_type: ProjectType
+    budget_min_minor: int
+    budget_max_minor: int | None
+    bid_count: int
+    bid_avg_minor: int | None
+    client: CardClient | None
+    analysis: CardAnalysis | None
+
+
+class DraftNotAwaitingError(Exception):
+    """The draft is no longer awaiting approval on that revision, or it expired."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,6 +346,32 @@ def _require_storable(value: str | None, name: str) -> None:
 
 
 _SKIPPED = frozenset({Disposition.SKIPPED_FILTER, Disposition.SKIPPED_LOW_FIT})
+
+# Read by column name in Repository.card_source.
+_CARD_SOURCE_SQL: LiteralString = """
+SELECT d.id::text AS draft_id, d.status, d.current_rev, r.content_hash, r.text,
+    r.amount_minor, r.currency, r.period_days, r.floor_minor,
+    jsonb_array_length(r.policy_adjustments) > 0 AS adjusted,
+    d.injection_flag, d.telegram_message_id,
+    p.id AS project_id, p.title, p.type, p.budget_min_minor, p.budget_max_minor,
+    p.bid_count, p.bid_avg_minor, p.purged_at,
+    c.id AS client_id, c.username, c.country, c.rating, c.review_count, c.payment_verified,
+    a.fit_score, a.worth_low_minor, a.worth_high_minor, a.est_hours_low, a.est_hours_high,
+    a.red_flags, a.price_rationale
+FROM drafts d
+JOIN draft_revisions r ON r.draft_id = d.id AND r.rev = d.current_rev
+JOIN projects p ON p.id = d.project_id
+LEFT JOIN clients c ON c.id = p.client_id
+LEFT JOIN LATERAL (
+    SELECT fit_score, worth_low_minor, worth_high_minor, est_hours_low, est_hours_high,
+        red_flags, price_rationale
+    FROM project_analyses
+    WHERE project_id = p.id
+    ORDER BY created_at DESC, id DESC
+    LIMIT 1
+) a ON true
+WHERE d.id = %s AND d.kind = 'bid'
+"""
 
 
 class Repository:
@@ -523,6 +607,7 @@ class Repository:
             ("budget_realism", analysis.budget_realism),
             ("competition_summary", analysis.competition_summary),
             ("prompt_versions", analysis.prompt_versions),
+            ("price_rationale", analysis.price_rationale),
             *(("red_flags", flag) for flag in analysis.red_flags),
         ):
             _require_storable(value, name)
@@ -592,8 +677,9 @@ class Repository:
         return self._scalar(
             "INSERT INTO project_analyses (project_id, fit_score, skill_overlap,"
             " est_hours_low, est_hours_high, complexity, worth_low_minor, worth_high_minor,"
-            " budget_realism, competition_summary, red_flags, prompt_versions, trace_id)"
-            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id::text",
+            " budget_realism, competition_summary, red_flags, prompt_versions, trace_id,"
+            " price_rationale)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id::text",
             (
                 new.project_id,
                 analysis.fit_score,
@@ -608,8 +694,143 @@ class Repository:
                 list(analysis.red_flags),
                 analysis.prompt_versions,
                 new.trace_id,
+                analysis.price_rationale,
             ),
         )
+
+    # Cards and approval tokens (spec 4.5 step 11, section 8) -----------------
+
+    def card_source(self, draft_id: str) -> CardSource | None:
+        """The bid draft's current revision with its project, client and analysis.
+
+        None when there is no such bid draft, or its project was purged (a purged
+        project has no title or client left to show). The analysis is the
+        project's latest one; drafts made through MCP may have none.
+        """
+
+        def read() -> dict[str, Any] | None:
+            with self._db.cursor(row_factory=dict_row) as cursor:
+                return cursor.execute(_CARD_SOURCE_SQL, (draft_id,)).fetchone()
+
+        row = self._run("read card source", read)
+        if row is None or row["purged_at"] is not None or row["title"] is None:
+            return None
+        client = None
+        if row["client_id"] is not None:
+            client = CardClient(
+                username=row["username"],
+                country=row["country"],
+                rating=row["rating"],
+                review_count=row["review_count"],
+                payment_verified=row["payment_verified"],
+            )
+        analysis = None
+        if row["fit_score"] is not None:
+            analysis = CardAnalysis(
+                fit_score=row["fit_score"],
+                worth_low_minor=row["worth_low_minor"],
+                worth_high_minor=row["worth_high_minor"],
+                est_hours_low=row["est_hours_low"],
+                est_hours_high=row["est_hours_high"],
+                red_flags=tuple(row["red_flags"]),
+                price_rationale=row["price_rationale"],
+            )
+        return CardSource(
+            draft_id=row["draft_id"],
+            status=DraftStatus(row["status"]),
+            rev=row["current_rev"],
+            content_hash=row["content_hash"],
+            text=row["text"],
+            amount_minor=row["amount_minor"],
+            currency=row["currency"],
+            period_days=row["period_days"],
+            floor_minor=row["floor_minor"],
+            adjusted=row["adjusted"],
+            injection_flag=row["injection_flag"],
+            telegram_message_id=row["telegram_message_id"],
+            project_id=row["project_id"],
+            title=row["title"],
+            project_type=ProjectType(row["type"]),
+            budget_min_minor=row["budget_min_minor"],
+            budget_max_minor=row["budget_max_minor"],
+            bid_count=row["bid_count"],
+            bid_avg_minor=row["bid_avg_minor"],
+            client=client,
+            analysis=analysis,
+        )
+
+    def replace_card_tokens(
+        self, draft_id: str, rev: int, content_hash: str, hashes: dict[str, str]
+    ) -> datetime:
+        """Invalidate the draft's unused tokens and store a fresh set; one transaction.
+
+        ``hashes`` maps each action to the SHA 256 of its raw token (the raw
+        tokens never reach the database). The new tokens are bound to ``(rev,
+        content_hash)`` and expire with the draft; the expiry is returned. Locks
+        the draft row first, so a decision on the draft waits for this or wins.
+
+        Raises ``DraftNotAwaitingError`` when the draft is no longer awaiting
+        approval on ``rev`` or has expired, and ``StoreError`` for database
+        failures (including a ``content_hash`` that is not the revision's).
+        """
+        if not hashes:
+            raise ValueError("a token set needs at least one action")
+        for action, digest in hashes.items():
+            _check_code(action, "action")
+            if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError("token hashes are SHA 256 hex digests")
+        if len(set(hashes.values())) != len(hashes):
+            raise ValueError("token hashes must be distinct")
+        details: dict[str, object] = {
+            "rev": rev,
+            "content_hash": content_hash,
+            "actions": sorted(hashes),
+        }
+        _check_audit_details(details)
+
+        def work() -> datetime:
+            row = self._db.execute(
+                "SELECT expires_at FROM drafts WHERE id = %s AND status = 'awaiting_approval'"
+                " AND current_rev = %s AND expires_at > now() FOR NO KEY UPDATE",
+                (draft_id, rev),
+            ).fetchone()
+            if row is None:
+                raise DraftNotAwaitingError(f"draft {draft_id} is not awaiting approval on {rev}")
+            expires_at: datetime = row[0]
+            self._db.execute(
+                "UPDATE approval_tokens SET used_at = now()"
+                " WHERE draft_id = %s AND used_at IS NULL",
+                (draft_id,),
+            )
+            with self._db.cursor() as cursor:
+                cursor.executemany(
+                    "INSERT INTO approval_tokens (token_hash, draft_id, rev, content_hash,"
+                    " action, expires_at) VALUES (%s, %s, %s, %s, %s, %s)",
+                    [
+                        (digest, draft_id, rev, content_hash, action, expires_at)
+                        for action, digest in hashes.items()
+                    ],
+                )
+            self._insert_audit("card_tokens_minted", draft_id, None, None, details)
+            return expires_at
+
+        return self._run("replace card tokens", work)
+
+    def record_card_message(self, draft_id: str, chat_id: int, message_id: int) -> bool:
+        """Store the sent card's message; False if the draft stopped waiting meanwhile."""
+        if chat_id <= 0 or message_id <= 0:
+            raise ValueError("chat and message ids are positive")
+        updated = self._run(
+            "record card message",
+            lambda: (
+                self._db.execute(
+                    "UPDATE drafts SET telegram_chat_id = %s, telegram_message_id = %s"
+                    " WHERE id = %s AND status = 'awaiting_approval'",
+                    (chat_id, message_id, draft_id),
+                ).rowcount
+            ),
+        )
+        return updated == 1
 
     # Audit -----------------------------------------------------------------
 

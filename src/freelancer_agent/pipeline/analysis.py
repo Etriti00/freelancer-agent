@@ -109,7 +109,6 @@ class Analysed:
     record: AnalysisRecord
     policy: PolicyResult
     period_days: int
-    price_rationale: str
     injection_flag: bool
 
 
@@ -194,12 +193,12 @@ def analyse(
             *(f"injection: {signal.value}" for signal in triaged.signals),
         ),
         prompt_versions=f"{TRIAGE.id},{VALUE.id}",
+        price_rationale=value.price.rationale,
     )
     return Analysed(
         record=record,
         policy=policy,
         period_days=value.price.period_days,
-        price_rationale=value.price.rationale,
         injection_flag=bool(triaged.signals),
     )
 

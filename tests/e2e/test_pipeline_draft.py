@@ -67,13 +67,13 @@ def analysed(item: Project, config: AppConfig = CONFIG) -> Analysed:
         competition_summary="competing bids: 3, average bid 1050.0 INR",
         red_flags=(),
         prompt_versions="triage@1,value@1",
+        price_rationale="Within budget.",
     )
     policy = apply_policy(Decimal(9000), pricing_context(item), config.pricing, Decimal(3))
     return Analysed(
         record=record,
         policy=policy,
         period_days=5,
-        price_rationale="Within budget.",
         injection_flag=False,
     )
 

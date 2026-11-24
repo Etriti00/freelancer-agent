@@ -220,6 +220,7 @@ class TestAnalyse:
         assert record.red_flags == ("scope: site may block scraping",)
         assert record.competition_summary == "competing bids: 3, average bid 1050.0 INR"
         assert record.prompt_versions == "triage@1,value@1"
+        assert record.price_rationale == "Within budget."
         assert result.injection_flag is False
         row = db.execute(
             "SELECT role, prompt_version FROM llm_calls WHERE role = 'analyst'"

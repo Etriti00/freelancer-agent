@@ -573,11 +573,29 @@ class TestConstraints:
             "INSERT INTO runs (kind) VALUES ('weekly')",
             "INSERT INTO clients (id, country, fetched_at) VALUES (1, 'de', now())",
             "INSERT INTO runtime_state (id) VALUES (2)",
+            "INSERT INTO project_analyses (project_id, fit_score, skill_overlap,"
+            " prompt_versions, trace_id, price_rationale) VALUES (4242, 80, 0.5, 'v1', 't', '')",
+            "INSERT INTO project_analyses (project_id, fit_score, skill_overlap,"
+            " prompt_versions, trace_id, price_rationale)"
+            " VALUES (4242, 80, 0.5, 'v1', 't', repeat('x', 1001))",
         ],
     )
     def test_enumerations_and_ranges_are_enforced(self, db: Conn, query: LiteralString) -> None:
         insert_project(db)
         fails(db, query, (), errors.CheckViolation)
+
+    def test_the_runner_stores_a_price_rationale_and_the_laptop_cannot(self, db: Conn) -> None:
+        insert_project(db)
+        add = (
+            "INSERT INTO project_analyses (project_id, fit_score, skill_overlap,"
+            " prompt_versions, trace_id, price_rationale)"
+            " VALUES (4242, 80, 0.5, 'v1', 't', 'Fair for the scope.')"
+        )
+        as_role(db, "fa_drafter")
+        db.execute(add)
+        reset_role(db)
+        as_role(db, "fa_mcp")
+        fails(db, add, (), errors.InsufficientPrivilege)
 
 
 class TestDefaults:
