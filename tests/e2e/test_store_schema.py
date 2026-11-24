@@ -656,6 +656,17 @@ class TestConstraints:
             errors.ForeignKeyViolation,
         )
 
+    def test_a_reply_draft_names_no_analysis(self, db: Conn) -> None:
+        as_role(db, "fa_drafter")
+        fails(
+            db,
+            "INSERT INTO drafts (kind, thread_id, source, expires_at, analysis_id)"
+            " VALUES ('reply', 99, 'runner', now() + interval '1 day',"
+            " '01900000-0000-7000-8000-000000000000')",
+            (),
+            errors.CheckViolation,
+        )
+
     def test_a_draft_names_only_an_analysis_of_its_own_project(self, db: Conn) -> None:
         insert_project(db)
         insert_project(db, 4343)

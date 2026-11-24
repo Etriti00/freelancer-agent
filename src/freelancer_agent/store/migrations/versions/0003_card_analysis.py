@@ -27,6 +27,9 @@ none, never a failed purge.
 The key is ``(analysis_id, project_id)`` against a new ``UNIQUE (id,
 project_id)`` on project_analyses, so a draft can only name an analysis of its
 own project; no role can update ``drafts.project_id``, so the pair cannot drift.
+The key is MATCH SIMPLE, so it is not checked while ``project_id`` is null,
+which only a reply draft allows; a CHECK keeps the link on bid drafts alone
+(MATCH FULL would instead refuse MCP bid drafts, which have no analysis).
 
 The column stays nullable without a CHECK tying it to runner bid drafts: reply
 drafts and MCP drafts have no analysis, and a runner draft without one can only
@@ -66,6 +69,8 @@ ALTER TABLE public.drafts ADD CONSTRAINT drafts_analysis_id_fkey
     FOREIGN KEY (analysis_id, project_id)
     REFERENCES public.project_analyses (id, project_id)
     ON DELETE SET NULL (analysis_id);
+ALTER TABLE public.drafts ADD CONSTRAINT drafts_analysis_id_bid_only
+    CHECK (analysis_id IS NULL OR kind = 'bid');
 CREATE INDEX drafts_analysis_id_idx ON public.drafts (analysis_id);
 """
 
