@@ -597,6 +597,43 @@ class TestConstraints:
         as_role(db, "fa_mcp")
         fails(db, add, (), errors.InsufficientPrivilege)
 
+    def test_only_the_runner_names_the_analysis_behind_a_draft(self, db: Conn) -> None:
+        insert_project(db)
+        analysis = db.execute(
+            "INSERT INTO project_analyses (project_id, fit_score, skill_overlap,"
+            " prompt_versions, trace_id) VALUES (4242, 80, 0.5, 'v1', 't') RETURNING id"
+        ).fetchone()
+        assert analysis is not None
+        add = (
+            "INSERT INTO drafts (kind, project_id, source, expires_at, analysis_id)"
+            " VALUES ('bid', 4242, %s, now() + interval '1 day', %s) RETURNING id"
+        )
+        as_role(db, "fa_mcp")
+        fails(db, add, ("mcp", analysis[0]), errors.InsufficientPrivilege)
+        reset_role(db)
+        as_role(db, "fa_drafter")
+        row = db.execute(add, ("runner", analysis[0])).fetchone()
+        assert row is not None
+        for role in ("fa_drafter", "fa_approver", "fa_mcp"):
+            reset_role(db)
+            as_role(db, role)
+            fails(
+                db,
+                "UPDATE drafts SET analysis_id = NULL WHERE id = %s",
+                (row[0],),
+                errors.InsufficientPrivilege,
+            )
+
+    def test_a_draft_names_only_an_existing_analysis(self, db: Conn) -> None:
+        insert_project(db)
+        fails(
+            db,
+            "INSERT INTO drafts (kind, project_id, source, expires_at, analysis_id)"
+            " VALUES ('bid', 4242, 'runner', now(), '01900000-0000-7000-8000-000000000000')",
+            (),
+            errors.ForeignKeyViolation,
+        )
+
 
 class TestDefaults:
     def test_generated_ids_are_uuid_version_7(self, db: Conn) -> None:

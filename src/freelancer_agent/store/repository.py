@@ -1,7 +1,8 @@
 """Data access for discovery and drafting (spec sections 4.5 and 5).
 
 Every method runs on a connection the caller opened as the runner's login
-(``fa_drafter``); the grants of 0001 and the guards of 0002 decide what it may
+(``fa_drafter``), except that decide (``fa_approver``) also reads cards and
+mints their tokens; the grants of 0001 and the guards of 0002 decide what it may
 do, so this module never tries to enforce what the database already refuses.
 
 Every method runs in its own transaction (a savepoint when the caller already has
@@ -19,7 +20,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -183,7 +184,7 @@ class CardClient:
 
 @dataclass(frozen=True, slots=True)
 class CardAnalysis:
-    """The project's latest analysis; worth in minor units of the project currency."""
+    """The analysis the runner drafted from; worth in minor units of the project currency."""
 
     fit_score: int
     worth_low_minor: int | None
@@ -196,7 +197,13 @@ class CardAnalysis:
 
 @dataclass(frozen=True, slots=True)
 class CardSource:
-    """Everything a bid draft's card shows, as stored; amounts in minor units."""
+    """Everything a bid draft's card shows, as stored; amounts in minor units.
+
+    ``amount_minor`` and ``floor_minor`` are in the revision's ``currency``; the
+    budget, average bid and analysis worth are in ``project_currency``. The
+    runner keeps the two equal, but an MCP draft is not held to that by the
+    schema, so the cards service compares them before showing one currency.
+    """
 
     draft_id: str
     status: DraftStatus
@@ -213,6 +220,7 @@ class CardSource:
     project_id: int
     title: str
     project_type: ProjectType
+    project_currency: str
     budget_min_minor: int
     budget_max_minor: int | None
     bid_count: int
@@ -347,13 +355,20 @@ def _require_storable(value: str | None, name: str) -> None:
 
 _SKIPPED = frozenset({Disposition.SKIPPED_FILTER, Disposition.SKIPPED_LOW_FIT})
 
-# Read by column name in Repository.card_source.
+# The token actions of a draft card (the approval_tokens CHECK also allows the
+# pause and resume of control cards, which are not minted through a draft).
+_DRAFT_TOKEN_ACTIONS = frozenset({"approve", "edit_price", "edit_text", "reject"})
+
+# Read by column name in Repository.card_source. The analysis is the one the
+# runner wrote with the draft (drafts.analysis_id), never the project's newest:
+# fa_mcp may insert analyses for any project (migration 0003).
 _CARD_SOURCE_SQL: LiteralString = """
 SELECT d.id::text AS draft_id, d.status, d.current_rev, r.content_hash, r.text,
     r.amount_minor, r.currency, r.period_days, r.floor_minor,
     jsonb_array_length(r.policy_adjustments) > 0 AS adjusted,
     d.injection_flag, d.telegram_message_id,
-    p.id AS project_id, p.title, p.type, p.budget_min_minor, p.budget_max_minor,
+    p.id AS project_id, p.title, p.type, p.currency AS project_currency,
+    p.budget_min_minor, p.budget_max_minor,
     p.bid_count, p.bid_avg_minor, p.purged_at,
     c.id AS client_id, c.username, c.country, c.rating, c.review_count, c.payment_verified,
     a.fit_score, a.worth_low_minor, a.worth_high_minor, a.est_hours_low, a.est_hours_high,
@@ -362,14 +377,7 @@ FROM drafts d
 JOIN draft_revisions r ON r.draft_id = d.id AND r.rev = d.current_rev
 JOIN projects p ON p.id = d.project_id
 LEFT JOIN clients c ON c.id = p.client_id
-LEFT JOIN LATERAL (
-    SELECT fit_score, worth_low_minor, worth_high_minor, est_hours_low, est_hours_high,
-        red_flags, price_rationale
-    FROM project_analyses
-    WHERE project_id = p.id
-    ORDER BY created_at DESC, id DESC
-    LIMIT 1
-) a ON true
+LEFT JOIN project_analyses a ON a.id = d.analysis_id AND a.project_id = d.project_id
 WHERE d.id = %s AND d.kind = 'bid'
 """
 
@@ -626,9 +634,10 @@ class Repository:
                 )
             analysis_id = self._insert_analysis(new)
             draft_id = self._scalar(
-                "INSERT INTO drafts (kind, project_id, source, injection_flag, expires_at)"
-                " VALUES ('bid', %s, 'runner', %s, now() + %s) RETURNING id::text",
-                (new.project_id, new.injection_flag, new.ttl),
+                "INSERT INTO drafts (kind, project_id, source, injection_flag, expires_at,"
+                " analysis_id) VALUES ('bid', %s, 'runner', %s, now() + %s, %s)"
+                " RETURNING id::text",
+                (new.project_id, new.injection_flag, new.ttl, analysis_id),
             )
             content_hash = ApprovedContent(
                 kind="bid",
@@ -705,7 +714,7 @@ class Repository:
 
         None when there is no such bid draft, or its project was purged (a purged
         project has no title or client left to show). The analysis is the
-        project's latest one; drafts made through MCP may have none.
+        one the runner wrote with the draft; drafts made through MCP have none.
         """
 
         def read() -> dict[str, Any] | None:
@@ -751,6 +760,7 @@ class Repository:
             project_id=row["project_id"],
             title=row["title"],
             project_type=ProjectType(row["type"]),
+            project_currency=row["project_currency"],
             budget_min_minor=row["budget_min_minor"],
             budget_max_minor=row["budget_max_minor"],
             bid_count=row["bid_count"],
@@ -760,38 +770,56 @@ class Repository:
         )
 
     def replace_card_tokens(
-        self, draft_id: str, rev: int, content_hash: str, hashes: dict[str, str]
+        self,
+        draft_id: str,
+        rev: int,
+        content_hash: str,
+        hashes: Iterable[tuple[str, str]],
     ) -> datetime:
         """Invalidate the draft's unused tokens and store a fresh set; one transaction.
 
-        ``hashes`` maps each action to the SHA 256 of its raw token (the raw
-        tokens never reach the database). The new tokens are bound to ``(rev,
-        content_hash)`` and expire with the draft; the expiry is returned. Locks
-        the draft row first, so a decision on the draft waits for this or wins.
+        ``hashes`` pairs each draft action with the SHA 256 of its raw token (pass
+        ``TokenSet.hashes.items()``; the raw tokens never reach the database). The
+        new tokens are bound to ``(rev, content_hash)`` and expire with the draft;
+        the expiry is returned. Runs as the runner (fa_drafter) or decide
+        (fa_approver).
+
+        Lock order: the draft row first (``FOR NO KEY UPDATE``), then its
+        ``approval_tokens`` rows. Decide must take the same order (lock the draft,
+        then consume its token) or the two can deadlock; in that order a decision
+        either waits for this transaction or has already moved the draft on, and
+        this one is then refused.
 
         Raises ``DraftNotAwaitingError`` when the draft is no longer awaiting
         approval on ``rev`` or has expired, and ``StoreError`` for database
         failures (including a ``content_hash`` that is not the revision's).
         """
-        if not hashes:
+        pairs = list(hashes)
+        actions = [action for action, _ in pairs]
+        if not pairs:
             raise ValueError("a token set needs at least one action")
-        for action, digest in hashes.items():
-            _check_code(action, "action")
+        if not set(actions) <= _DRAFT_TOKEN_ACTIONS:
+            raise ValueError("a draft card's actions are approve, edit_price, edit_text, reject")
+        if len(set(actions)) != len(actions):
+            raise ValueError("each action takes one token")
+        for _, digest in pairs:
             if not re.fullmatch(r"[0-9a-f]{64}", digest):
                 raise ValueError("token hashes are SHA 256 hex digests")
-        if len(set(hashes.values())) != len(hashes):
+        if len({digest for _, digest in pairs}) != len(pairs):
             raise ValueError("token hashes must be distinct")
         details: dict[str, object] = {
             "rev": rev,
             "content_hash": content_hash,
-            "actions": sorted(hashes),
+            "actions": sorted(actions),
         }
         _check_audit_details(details)
 
         def work() -> datetime:
+            # clock_timestamp, not now(): the lock may wait, and now() is fixed at
+            # the start of the transaction (as in the approval guard of 0002).
             row = self._db.execute(
                 "SELECT expires_at FROM drafts WHERE id = %s AND status = 'awaiting_approval'"
-                " AND current_rev = %s AND expires_at > now() FOR NO KEY UPDATE",
+                " AND current_rev = %s AND expires_at > clock_timestamp() FOR NO KEY UPDATE",
                 (draft_id, rev),
             ).fetchone()
             if row is None:
@@ -808,7 +836,7 @@ class Repository:
                     " action, expires_at) VALUES (%s, %s, %s, %s, %s, %s)",
                     [
                         (digest, draft_id, rev, content_hash, action, expires_at)
-                        for action, digest in hashes.items()
+                        for action, digest in pairs
                     ],
                 )
             self._insert_audit("card_tokens_minted", draft_id, None, None, details)
@@ -816,8 +844,14 @@ class Repository:
 
         return self._run("replace card tokens", work)
 
-    def record_card_message(self, draft_id: str, chat_id: int, message_id: int) -> bool:
-        """Store the sent card's message; False if the draft stopped waiting meanwhile."""
+    def record_card_message(self, draft_id: str, rev: int, chat_id: int, message_id: int) -> bool:
+        """Store the message a fresh card for ``rev`` was sent as. Runner only.
+
+        False when nothing was stored: the draft is unknown, stopped waiting,
+        moved past ``rev`` or expired since the card went out. Decide edits the
+        existing card in place, so it never records a new message here (its
+        role, fa_approver, holds no grant on ``telegram_chat_id``).
+        """
         if chat_id <= 0 or message_id <= 0:
             raise ValueError("chat and message ids are positive")
         updated = self._run(
@@ -825,8 +859,9 @@ class Repository:
             lambda: (
                 self._db.execute(
                     "UPDATE drafts SET telegram_chat_id = %s, telegram_message_id = %s"
-                    " WHERE id = %s AND status = 'awaiting_approval'",
-                    (chat_id, message_id, draft_id),
+                    " WHERE id = %s AND status = 'awaiting_approval' AND current_rev = %s"
+                    " AND expires_at > clock_timestamp()",
+                    (chat_id, message_id, draft_id, rev),
                 ).rowcount
             ),
         )

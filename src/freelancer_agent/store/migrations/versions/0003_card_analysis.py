@@ -1,0 +1,67 @@
+"""Keep the analysis a runner card shows: its price rationale and which row it is.
+
+Revision ID: 0003
+Revises: 0002
+Create Date: 2026-11-24
+
+The card shows "Why this price" (spec 4.6), and the cards service must rebuild a
+card from the database alone when reconcile resends it, so the rationale the
+value analysis wrote (step 9) is kept on its analysis row. Nullable, because
+analyses made before this revision, and any that MCP inserts, have none; the
+card then says so.
+
+``drafts.analysis_id`` names the analysis the runner wrote in the same
+transaction as the draft. The card reads exactly that row, never "the newest
+analysis of the project": fa_mcp may insert analyses for any project, and the
+laptop is outside the trust boundary (spec 8), so a newest row rule would let
+it replace the fit, worth and red flags on a runner card. fa_drafter holds
+INSERT on the whole drafts table; fa_mcp's column list and fa_approver's update
+list leave the new column out, so only the runner sets it, and nobody changes
+it afterwards. MCP drafts carry none and show no analysis.
+
+The column stays nullable without a CHECK tying it to runner bid drafts: reply
+drafts and MCP drafts have no analysis, and a runner draft without one can only
+come from a runner bug, which the card shows as a missing analysis rather than
+borrowing another row.
+
+fa_drafter already holds INSERT on the whole project_analyses table, so it can
+write the rationale. fa_mcp keeps its column list unchanged.
+
+Expand only: nullable columns with no default, so neither table is rewritten
+and older code keeps working. The foreign key is checked against existing rows,
+which are all null. Reversible: downgrade drops both columns and loses only the
+stored rationales and analysis links.
+"""
+
+from __future__ import annotations
+
+from alembic import op
+
+revision = "0003"
+down_revision = "0002"
+branch_labels = None
+depends_on = None
+
+UPGRADE_SQL = """
+ALTER TABLE public.project_analyses ADD COLUMN price_rationale text
+    CONSTRAINT project_analyses_price_rationale_length
+    CHECK (char_length(price_rationale) BETWEEN 1 AND 1000);
+
+ALTER TABLE public.drafts ADD COLUMN analysis_id uuid
+    CONSTRAINT drafts_analysis_id_fkey REFERENCES public.project_analyses (id);
+CREATE INDEX drafts_analysis_id_idx ON public.drafts (analysis_id);
+"""
+
+DOWNGRADE_SQL = """
+DROP INDEX IF EXISTS public.drafts_analysis_id_idx;
+ALTER TABLE public.drafts DROP COLUMN IF EXISTS analysis_id;
+ALTER TABLE public.project_analyses DROP COLUMN IF EXISTS price_rationale;
+"""
+
+
+def upgrade() -> None:
+    op.execute(UPGRADE_SQL)
+
+
+def downgrade() -> None:
+    op.execute(DOWNGRADE_SQL)

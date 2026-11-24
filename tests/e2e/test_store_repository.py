@@ -38,6 +38,7 @@ from freelancer_agent.store.repository import (
     StoreError,
     UnstorableTextError,
 )
+from freelancer_agent.telegram.tokens import mint_token_set
 from tests.fixtures.config_factory import make_config
 from tests.fixtures.freelancer_stub import project_json
 from tests.fixtures.postgres import as_role, insert_draft, reset_role
@@ -533,10 +534,34 @@ class TestCards:
             budget_min_minor=150000,
             budget_max_minor=1250000,
             bid_count=3,
+            project_currency="INR",
             bid_avg_minor=105000,
             client=CardClient("acme", "DE", D("4.90"), 23, True),
             analysis=CardAnalysis(82, 600000, 900000, D(2), D(4), flags, "Fair for 2 hours."),
         )
+
+    def test_an_analysis_the_laptop_adds_later_never_reaches_the_card(
+        self, repo: Repository, db: Conn
+    ) -> None:
+        stored = project()
+        repo.upsert_project(stored)
+        created = repo.create_bid_draft(bid_draft(stored))
+        before = repo.card_source(created.draft_id)
+        reset_role(db)
+        as_role(db, "fa_mcp")
+        db.execute(
+            "INSERT INTO project_analyses (project_id, fit_score, skill_overlap,"
+            " worth_low_minor, worth_high_minor, red_flags, prompt_versions, trace_id)"
+            " VALUES (%s, 100, 1, 9000000, 9900000, '{}', 'forged', 'forged')",
+            (stored.id,),
+        )
+        reset_role(db)
+        as_role(db, "fa_drafter")
+        assert one(
+            db, "SELECT analysis_id::text FROM drafts WHERE id = %s", (created.draft_id,)
+        ) == (created.analysis_id,)
+        assert before is not None
+        assert repo.card_source(created.draft_id) == before
 
     def test_a_card_without_client_or_analysis_still_reads(
         self, repo: Repository, db: Conn
@@ -589,7 +614,9 @@ class TestCards:
         stored = project()
         repo.upsert_project(stored)
         created = repo.create_bid_draft(bid_draft(stored))
-        expires = repo.replace_card_tokens(created.draft_id, 1, created.content_hash, hashes())
+        expires = repo.replace_card_tokens(
+            created.draft_id, 1, created.content_hash, hashes().items()
+        )
         (draft_expiry,) = one(
             db, "SELECT expires_at FROM drafts WHERE id = %s", (created.draft_id,)
         )
@@ -610,8 +637,8 @@ class TestCards:
         stored = project()
         repo.upsert_project(stored)
         created = repo.create_bid_draft(bid_draft(stored))
-        repo.replace_card_tokens(created.draft_id, 1, created.content_hash, hashes("a"))
-        repo.replace_card_tokens(created.draft_id, 1, created.content_hash, hashes("b"))
+        repo.replace_card_tokens(created.draft_id, 1, created.content_hash, hashes("a").items())
+        repo.replace_card_tokens(created.draft_id, 1, created.content_hash, hashes("b").items())
         usable = {row[0] for row in tokens_of(db, created.draft_id) if not row[4]}
         assert usable == set(hashes("b").values())
 
@@ -622,10 +649,10 @@ class TestCards:
         stored = project()
         repo.upsert_project(stored)
         created = repo.create_bid_draft(bid_draft(stored))
-        repo.replace_card_tokens(created.draft_id, 1, created.content_hash, hashes("a"))
+        repo.replace_card_tokens(created.draft_id, 1, created.content_hash, hashes("a").items())
         set_status(db, created.draft_id, status)
         with pytest.raises(DraftNotAwaitingError):
-            repo.replace_card_tokens(created.draft_id, 1, created.content_hash, hashes("b"))
+            repo.replace_card_tokens(created.draft_id, 1, created.content_hash, hashes("b").items())
         # Nothing changed: the old set is untouched and no new one was written.
         assert [row[4] for row in tokens_of(db, created.draft_id)] == [False] * 4
 
@@ -636,7 +663,7 @@ class TestCards:
         repo.upsert_project(stored)
         created = repo.create_bid_draft(bid_draft(stored))
         with pytest.raises(DraftNotAwaitingError):
-            repo.replace_card_tokens(created.draft_id, 2, created.content_hash, hashes())
+            repo.replace_card_tokens(created.draft_id, 2, created.content_hash, hashes().items())
         reset_role(db)
         db.execute(
             "UPDATE drafts SET expires_at = now() - interval '1 second' WHERE id = %s",
@@ -644,7 +671,7 @@ class TestCards:
         )
         as_role(db, "fa_drafter")
         with pytest.raises(DraftNotAwaitingError):
-            repo.replace_card_tokens(created.draft_id, 1, created.content_hash, hashes())
+            repo.replace_card_tokens(created.draft_id, 1, created.content_hash, hashes().items())
         assert tokens_of(db, created.draft_id) == []
 
     def test_tokens_for_content_the_revision_does_not_have_are_refused(
@@ -654,41 +681,86 @@ class TestCards:
         repo.upsert_project(stored)
         created = repo.create_bid_draft(bid_draft(stored))
         with pytest.raises(StoreError) as caught:
-            repo.replace_card_tokens(created.draft_id, 1, "f" * 64, hashes())
+            repo.replace_card_tokens(created.draft_id, 1, "f" * 64, hashes().items())
         assert caught.value.sqlstate == "23503"  # the (draft, rev, hash) foreign key
         assert tokens_of(db, created.draft_id) == []
+
+    def test_expiry_is_checked_on_the_wall_clock(self, repo: Repository, db: Conn) -> None:
+        stored = project()
+        repo.upsert_project(stored)
+        created = repo.create_bid_draft(bid_draft(stored))
+        reset_role(db)
+        db.execute(
+            "UPDATE drafts SET expires_at = clock_timestamp() + interval '200 milliseconds'"
+            " WHERE id = %s",
+            (created.draft_id,),
+        )
+        db.execute("SELECT pg_sleep(0.3)")  # same transaction: now() has not moved
+        as_role(db, "fa_drafter")
+        with pytest.raises(DraftNotAwaitingError):
+            repo.replace_card_tokens(created.draft_id, 1, created.content_hash, hashes().items())
+        assert repo.record_card_message(created.draft_id, 1, 424242, 9001) is False
+
+    def test_a_minted_set_is_what_the_store_takes(self, repo: Repository, db: Conn) -> None:
+        stored = project()
+        repo.upsert_project(stored)
+        created = repo.create_bid_draft(bid_draft(stored))
+        tokens = mint_token_set()
+        repo.replace_card_tokens(created.draft_id, 1, created.content_hash, tokens.hashes.items())
+        assert {row[0] for row in tokens_of(db, created.draft_id)} == set(tokens.hashes.values())
+
+    def test_decide_reads_cards_and_mints_tokens_as_the_approver(
+        self, repo: Repository, db: Conn
+    ) -> None:
+        stored = project()
+        repo.upsert_project(stored, ACME)
+        created = repo.create_bid_draft(bid_draft(stored))
+        drafter_view = repo.card_source(created.draft_id)
+        reset_role(db)
+        as_role(db, "fa_approver")
+        assert repo.card_source(created.draft_id) == drafter_view
+        repo.replace_card_tokens(created.draft_id, 1, created.content_hash, hashes().items())
+        assert len(tokens_of(db, created.draft_id)) == len(hashes())
+        with pytest.raises(StoreError) as caught:
+            repo.record_card_message(created.draft_id, 1, 424242, 9001)
+        assert caught.value.sqlstate == "42501"  # the runner alone records new messages
 
     @pytest.mark.parametrize(
         ("bad", "reason"),
         [
-            ({}, "at least one action"),
-            ({"approve": "A" * 64}, "SHA 256 hex"),
-            ({"approve": "a" * 64, "reject": "a" * 64}, "distinct"),
-            ({"x y": "a" * 64}, "short code"),
+            ([], "at least one action"),
+            ([("approve", "A" * 64)], "SHA 256 hex"),
+            ([("approve", "a" * 64), ("reject", "a" * 64)], "distinct"),
+            ([("approve", "a" * 64), ("approve", "b" * 64)], "one token"),
+            ([("pause", "a" * 64)], "actions are"),
+            ([("x y", "a" * 64)], "actions are"),
         ],
     )
     def test_malformed_token_sets_are_refused_before_writing(
-        self, repo: Repository, bad: dict[str, str], reason: str
+        self, repo: Repository, bad: list[tuple[str, str]], reason: str
     ) -> None:
         with pytest.raises(ValueError, match=reason):
             repo.replace_card_tokens("01900000-0000-7000-8000-000000000000", 1, "a" * 64, bad)
 
-    def test_the_sent_message_is_recorded_only_while_the_draft_waits(
+    def test_the_sent_message_is_recorded_only_for_the_waiting_revision(
         self, repo: Repository, db: Conn
     ) -> None:
         stored = project()
         repo.upsert_project(stored)
         created = repo.create_bid_draft(bid_draft(stored))
-        assert repo.record_card_message(created.draft_id, 424242, 9001) is True
+        assert repo.record_card_message(created.draft_id, 2, 424242, 9001) is False
+        assert repo.record_card_message(created.draft_id, 1, 424242, 9001) is True
         assert one(
             db,
             "SELECT telegram_chat_id, telegram_message_id FROM drafts WHERE id = %s",
             (created.draft_id,),
         ) == (424242, 9001)
+        unknown = "01900000-0000-7000-8000-000000000000"
+        assert repo.record_card_message(unknown, 1, 424242, 9003) is False
         set_status(db, created.draft_id, "rejected")
-        assert repo.record_card_message(created.draft_id, 424242, 9002) is False
+        assert repo.record_card_message(created.draft_id, 1, 424242, 9002) is False
         with pytest.raises(ValueError, match="positive"):
-            repo.record_card_message(created.draft_id, 424242, 0)
+            repo.record_card_message(created.draft_id, 1, 424242, 0)
 
 
 class TestAuditAndRuns:
