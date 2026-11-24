@@ -42,7 +42,7 @@ class TestLoad:
         # file (name.v2.md) and pin it here. Line endings are normalised so a
         # Windows checkout hashes the same as CI.
         pinned = {
-            "critic.v1.md": "8991e9873397084563d77ce8ecab6bbba9ceaf211ba9b6c25e19e9bc679d2de8",
+            "critic.v1.md": "77a61b7b29aeec580b8c49fdcbfc1b5ffbbddb6e47928d3bc6f8a0163c4f4c79",
             "proposal.v1.md": "1cee5ee92a84bb4957fc7e507abcc3bc53949d92837b5dee243262ff5dffb8a5",
             "triage.v1.md": "43e7c1df168ceb5dcb459c273a25bab831a5d39bc73b0b5be3982817f916b97d",
             "value.v1.md": "42c1679857ad88b59e0e4b81b3c7c6a8770d5c2f30b0cc3af6a6945125abb896",

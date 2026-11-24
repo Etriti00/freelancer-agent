@@ -189,7 +189,7 @@ class TestAccepted:
         assert request.body["systemInstruction"]["parts"][0]["text"] == CRITIC.system
         assert blocks(request)["proposal"] == text
         assert "- warnings: possible_link" in outside_blocks(request)
-        # The same estimate as the generator, so planned effort is not a claim.
+        # The same estimate as the generator, as context for judging the scope.
         assert "- hours: 3 to 6" in outside_blocks(request)
 
     def test_a_link_the_profile_allows_does_not_block(

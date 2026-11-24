@@ -184,8 +184,8 @@ def _rejection_sections(rejection: _Rejection) -> list[str]:
 
 
 def _estimate(analysed: Analysed) -> str:
-    # The critic sees the same estimate as the generator, so an effort figure in
-    # line with it reads as a plan, not a claim.
+    # The critic sees the same estimate as the generator, as context for judging
+    # the scope; the proposal itself states no hours or days.
     record = analysed.record
     return facts(
         "estimate",
