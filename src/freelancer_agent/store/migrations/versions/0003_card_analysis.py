@@ -16,8 +16,17 @@ analysis of the project": fa_mcp may insert analyses for any project, and the
 laptop is outside the trust boundary (spec 8), so a newest row rule would let
 it replace the fit, worth and red flags on a runner card. fa_drafter holds
 INSERT on the whole drafts table; fa_mcp's column list and fa_approver's update
-list leave the new column out, so only the runner sets it, and nobody changes
-it afterwards. MCP drafts carry none and show no analysis.
+list leave the new column out, so only the runner sets it, and no role can
+repoint it afterwards. MCP drafts carry none and show no analysis. Retention
+(spec 5) purges a drafted project's analyses while its draft rows may remain,
+and fa_maintenance holds no UPDATE on drafts, so the key is ``ON DELETE SET
+NULL (analysis_id)`` (the referential action runs as the table owner, and the
+column list keeps ``project_id``): a purged analysis leaves the draft with
+none, never a failed purge.
+
+The key is ``(analysis_id, project_id)`` against a new ``UNIQUE (id,
+project_id)`` on project_analyses, so a draft can only name an analysis of its
+own project; no role can update ``drafts.project_id``, so the pair cannot drift.
 
 The column stays nullable without a CHECK tying it to runner bid drafts: reply
 drafts and MCP drafts have no analysis, and a runner draft without one can only
@@ -29,8 +38,11 @@ write the rationale. fa_mcp keeps its column list unchanged.
 
 Expand only: nullable columns with no default, so neither table is rewritten
 and older code keeps working. The foreign key is checked against existing rows,
-which are all null. Reversible: downgrade drops both columns and loses only the
-stored rationales and analysis links.
+which are all null. The migration locks project_analyses, then drafts, for
+milliseconds; run it while no runner job is live, since a reader taking them in
+the other order can deadlock with it (PostgreSQL aborts one side; rerun).
+Reversible: downgrade drops both columns and the unique constraint and loses
+only the stored rationales and analysis links.
 """
 
 from __future__ import annotations
@@ -47,14 +59,21 @@ ALTER TABLE public.project_analyses ADD COLUMN price_rationale text
     CONSTRAINT project_analyses_price_rationale_length
     CHECK (char_length(price_rationale) BETWEEN 1 AND 1000);
 
-ALTER TABLE public.drafts ADD COLUMN analysis_id uuid
-    CONSTRAINT drafts_analysis_id_fkey REFERENCES public.project_analyses (id);
+ALTER TABLE public.project_analyses
+    ADD CONSTRAINT project_analyses_id_project_id_key UNIQUE (id, project_id);
+ALTER TABLE public.drafts ADD COLUMN analysis_id uuid;
+ALTER TABLE public.drafts ADD CONSTRAINT drafts_analysis_id_fkey
+    FOREIGN KEY (analysis_id, project_id)
+    REFERENCES public.project_analyses (id, project_id)
+    ON DELETE SET NULL (analysis_id);
 CREATE INDEX drafts_analysis_id_idx ON public.drafts (analysis_id);
 """
 
 DOWNGRADE_SQL = """
 DROP INDEX IF EXISTS public.drafts_analysis_id_idx;
 ALTER TABLE public.drafts DROP COLUMN IF EXISTS analysis_id;
+ALTER TABLE public.project_analyses
+    DROP CONSTRAINT IF EXISTS project_analyses_id_project_id_key;
 ALTER TABLE public.project_analyses DROP COLUMN IF EXISTS price_rationale;
 """
 

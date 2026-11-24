@@ -624,6 +624,28 @@ class TestConstraints:
                 errors.InsufficientPrivilege,
             )
 
+    def test_purging_an_analysis_leaves_its_draft_without_one(self, db: Conn) -> None:
+        insert_project(db)
+        analysis = db.execute(
+            "INSERT INTO project_analyses (project_id, fit_score, skill_overlap,"
+            " prompt_versions, trace_id) VALUES (4242, 80, 0.5, 'v1', 't') RETURNING id"
+        ).fetchone()
+        assert analysis is not None
+        draft = db.execute(
+            "INSERT INTO drafts (kind, project_id, source, expires_at, analysis_id)"
+            " VALUES ('bid', 4242, 'runner', now() + interval '1 day', %s) RETURNING id",
+            (analysis[0],),
+        ).fetchone()
+        assert draft is not None
+        db.execute("UPDATE drafts SET status = 'rejected' WHERE id = %s", (draft[0],))
+        as_role(db, "fa_maintenance")
+        db.execute("DELETE FROM project_analyses WHERE id = %s", (analysis[0],))
+        reset_role(db)
+        row = db.execute(
+            "SELECT analysis_id, project_id FROM drafts WHERE id = %s", (draft[0],)
+        ).fetchone()
+        assert row == (None, 4242)
+
     def test_a_draft_names_only_an_existing_analysis(self, db: Conn) -> None:
         insert_project(db)
         fails(
@@ -631,6 +653,23 @@ class TestConstraints:
             "INSERT INTO drafts (kind, project_id, source, expires_at, analysis_id)"
             " VALUES ('bid', 4242, 'runner', now(), '01900000-0000-7000-8000-000000000000')",
             (),
+            errors.ForeignKeyViolation,
+        )
+
+    def test_a_draft_names_only_an_analysis_of_its_own_project(self, db: Conn) -> None:
+        insert_project(db)
+        insert_project(db, 4343)
+        other = db.execute(
+            "INSERT INTO project_analyses (project_id, fit_score, skill_overlap,"
+            " prompt_versions, trace_id) VALUES (4343, 80, 0.5, 'v1', 't') RETURNING id"
+        ).fetchone()
+        assert other is not None
+        as_role(db, "fa_drafter")
+        fails(
+            db,
+            "INSERT INTO drafts (kind, project_id, source, expires_at, analysis_id)"
+            " VALUES ('bid', 4242, 'runner', now() + interval '1 day', %s)",
+            (other[0],),
             errors.ForeignKeyViolation,
         )
 
