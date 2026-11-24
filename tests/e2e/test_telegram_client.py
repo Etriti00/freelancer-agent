@@ -67,6 +67,22 @@ class TestSending:
         assert call.body["chat_id"] == OWNER_CHAT_ID
         assert call.body["reply_markup"] == {"inline_keyboard": []}
 
+    def test_an_edit_to_the_content_already_shown_counts_as_done(
+        self, telegram_stub: StubTelegram
+    ) -> None:
+        not_modified = (
+            "Bad Request: message is not modified: specified new message content and reply"
+            " markup are exactly the same as a current content and reply markup of the message"
+        )
+        telegram_stub.queue("editMessageText", api_error(400, not_modified))
+        client(telegram_stub).edit_card(55, CARD)
+        telegram_stub.queue(
+            "editMessageText", api_error(400, "Bad Request: message to edit not found")
+        )
+        with pytest.raises(TelegramError) as caught:
+            client(telegram_stub).edit_card(55, CARD)
+        assert caught.value.code == "api_400"
+
 
 class TestFailures:
     def test_flood_control_reports_the_wait(self, telegram_stub: StubTelegram) -> None:

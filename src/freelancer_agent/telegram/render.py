@@ -86,10 +86,12 @@ class ClientView:
 class CardView:
     """Everything one card shows; amounts are decimals in the project currency.
 
-    ``fit_score`` and ``risks`` are None when the draft has no analysis (an MCP
-    draft, or one whose analysis was purged): the card then says so instead of
-    showing an empty, clean looking risk list. ``budget_max`` is None for a
-    project with an open budget.
+    ``fit_score``, ``risks`` and ``injection_signals`` are None when the draft
+    has no analysis (an MCP draft, or one whose analysis was purged): the card
+    then says so instead of showing empty, clean looking lists.
+    ``injection_flag`` is the draft's own flag, shown even without signals.
+    ``floor_verified`` is false when the floor was written outside the trust
+    boundary (an MCP revision). ``budget_max`` is None for an open budget.
     """
 
     project_id: int
@@ -109,9 +111,11 @@ class CardView:
     amount: Decimal
     period_days: int
     floor: Decimal
+    floor_verified: bool
     adjusted: bool
     risks: tuple[str, ...] | None
-    injection_signals: tuple[InjectionSignal, ...]
+    injection_signals: tuple[InjectionSignal, ...] | None
+    injection_flag: bool
     warnings: tuple[ProposalWarning, ...]
     price_rationale: str
     rev: int
@@ -189,6 +193,7 @@ def _lines(view: CardView) -> list[_Line]:
     avg = "no average" if view.bid_avg is None else f"avg {_money(view.bid_avg)} {cur}"
     kind = "hourly rate" if view.project_type == "hourly" else "fixed"
     fit = NOT_ANALYSED if view.fit_score is None else f"{view.fit_score}/100"
+    floor_note = "" if view.floor_verified else " (unverified)"
     budget = (
         f"from {_money(view.budget_min)}"
         if view.budget_max is None
@@ -207,10 +212,11 @@ def _lines(view: CardView) -> list[_Line]:
         _Line(_worth(view)),
         _Line(
             f"Suggested: {_money(view.amount)} {cur} in {view.period_days} days | "
-            f"Floor: {_money(view.floor)} {cur} | Adjusted by policy: {_yes(view.adjusted)}"
+            f"Floor: {_money(view.floor)} {cur}{floor_note} | "
+            f"Adjusted by policy: {_yes(view.adjusted)}"
         ),
         risks,
-        _Line(_codes("Injection signals", view.injection_signals)),
+        _Line(_signals(view)),
         _Line(_codes("Check warnings", view.warnings)),
         _Line("Why this price: ", view.price_rationale, _RATIONALE),
     ]
@@ -231,6 +237,15 @@ def _client_line(client: ClientView | None) -> _Line:
     country = client.country or "country unknown"
     prefix = "Client: " + "".join(f"{fact} | " for fact in facts)
     return _Line(prefix, f"{name} | {country}", _CLIENT)
+
+
+def _signals(view: CardView) -> str:
+    flagged = ", draft flagged" if view.injection_flag else ""
+    if view.injection_signals is None:
+        return f"Injection signals: {NOT_ANALYSED}{flagged}"
+    if view.injection_flag and not view.injection_signals:
+        return "Injection signals: none stored, draft flagged"
+    return _codes("Injection signals", view.injection_signals)
 
 
 def _codes(label: str, codes: tuple[StrEnum, ...]) -> str:

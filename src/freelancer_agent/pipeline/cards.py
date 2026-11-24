@@ -3,21 +3,27 @@
 A card is rebuilt from the database alone, so the hourly run, ``mcp_task
 send_cards`` and reconcile all use this one path. For each draft it:
 
-1. reads the card source and refuses, before any token exists, a draft that is
-   not waiting or whose card cannot be shown honestly (blocking proposal issues,
-   a revision in another currency than the project, a text the renderer refuses);
-2. forgets the recorded message, if any, so a failure from here on leaves the
-   draft without a card and the next reconcile sends it again;
-3. mints a fresh token set, which invalidates every unused token of the draft;
-4. edits the card in place when one was shown before, otherwise sends a new
-   one, and records the message for the revision the card shows.
+1. reads the card source and, before any token exists, refuses a draft that is
+   not waiting, and cancels one whose card cannot be shown honestly: a stored
+   content hash that is not the revision's, a price outside the stored bounds,
+   a blocking proposal issue, a revision in another currency than the project,
+   or a text the renderer refuses. Submit would refuse each of those, so the
+   owner is never offered Approve on them, and cancelling keeps them from
+   holding the oldest first queue;
+2. mints a fresh token set, which invalidates every unused token of the draft
+   and, when a card was shown before, clears its recorded message in the same
+   transaction, so a failure from here on leaves the draft for reconcile;
+3. edits that card in place, or sends a new one when there was none or
+   Telegram can no longer edit it, and records the message for the revision.
 
-Retries are bounded. A send that may have reached Telegram is never repeated
-(it would duplicate the card): the draft keeps no message and reconcile sends a
-fresh card, whose new tokens disable the buttons of any copy that did arrive.
-An edit is repeated, since editing to the same content is harmless. Raw tokens
-go only into the card's buttons (spec 8); this module is never imported by the
-MCP server (ADR 0007).
+Telegram offers no idempotency key, so a send that may have reached it (a
+timeout after sending, or a gateway error page) is never repeated, and no new
+card is sent after an edit that may have been applied: the next reconcile sends
+a fresh card, whose new tokens disable any copy that did arrive. An edit is
+repeated, since an edit to the content already shown counts as done. A card
+left on screen after a failed edit keeps buttons whose tokens were invalidated;
+decide answers their taps with "This draft changed". Raw tokens go only into the
+card's buttons (spec 8); the MCP server never imports this module (ADR 0007).
 """
 
 from __future__ import annotations
@@ -29,7 +35,8 @@ from decimal import Decimal
 from enum import StrEnum
 from typing import Protocol
 
-from freelancer_agent.domain.injection_heuristics import InjectionSignal
+from freelancer_agent.domain.content_hash import ApprovedContent
+from freelancer_agent.domain.injection_heuristics import INJECTION_FLAG_PREFIX, InjectionSignal
 from freelancer_agent.domain.money import from_minor
 from freelancer_agent.domain.proposal_checks import AllowedLink, check_proposal
 from freelancer_agent.domain.transitions import DraftStatus
@@ -49,7 +56,6 @@ from freelancer_agent.telegram.render import (
 )
 from freelancer_agent.telegram.tokens import mint_token_set
 
-INJECTION_PREFIX = "injection: "
 NO_RATIONALE = "none given"
 MAX_ATTEMPTS = 3
 BACKOFF_S = 1.0
@@ -57,9 +63,11 @@ BACKOFF_S = 1.0
 MAX_WAIT_S = 10.0
 # One pass over waiting drafts stops starting new cards after this long.
 PASS_BUDGET_S = 120.0
-# Failures that surely delivered nothing, or Telegram asking us to slow down.
-_RETRYABLE = frozenset({"connect", "api_429"})
-# Failures after which an edit may or may not have been applied.
+# Telegram itself refused (nothing applied), or asked us to slow down.
+_REFUSED_RETRYABLE = frozenset({"connect", "api_429"})
+# The call may have been applied and the failure may pass: a timeout, a dropped
+# connection, an unreadable reply; also an http_5xx error page from a gateway in
+# front of Telegram (matched by prefix).
 _UNCERTAIN = frozenset({"timeout", "connection", "bad_response"})
 # Telegram's answer when the message to edit is gone or can no longer be edited.
 _EDIT_IMPOSSIBLE = "api_400"
@@ -71,9 +79,10 @@ class CardResult(StrEnum):
     # No card source: an unknown draft, a reply draft, or a purged project.
     NO_CARD = "no_card"
     NOT_WAITING = "not_waiting"
-    UNSHOWABLE = "unshowable"
+    # Cancelled, because its card cannot be shown honestly.
+    REFUSED = "refused"
     SEND_FAILED = "send_failed"
-    # The send may have reached Telegram; reconcile sends a fresh card.
+    # The send or edit may have been applied; reconcile sends a fresh card.
     SEND_UNKNOWN = "send_unknown"
     # Delivered, but the draft moved on meanwhile, so nothing was recorded.
     STALE = "stale"
@@ -107,19 +116,37 @@ class UnshowableCardError(Exception):
 def card_view(source: CardSource, allowed_links: tuple[AllowedLink, ...]) -> CardView:
     """The card for ``source``. Pure.
 
-    Raises ``UnshowableCardError`` when the revision is in another currency than
-    the project (one card shows one currency) or its text has a blocking issue
-    (text the runner would never draft and submit would refuse; the owner must
-    never be offered Approve on it).
+    Raises ``UnshowableCardError`` for anything submit would refuse or the card
+    could not show truthfully. The laptop writes MCP revisions directly, so
+    nothing stored is taken on trust: the hash is recomputed, the price is
+    checked against the stored bounds, and the text is checked again.
     """
     if source.currency != source.project_currency:
         raise UnshowableCardError("currency_mismatch")
+    amount = from_minor(source.amount_minor)
+    try:
+        content_hash = ApprovedContent(
+            kind="bid",
+            target_id=source.project_id,
+            draft_id=source.draft_id,
+            rev=source.rev,
+            amount=amount,
+            currency=source.currency,
+            period_days=source.period_days,
+            text=source.text,
+        ).content_hash()
+    except ValueError as invalid:
+        raise UnshowableCardError("content_invalid") from invalid
+    if content_hash != source.content_hash:
+        raise UnshowableCardError("content_hash_mismatch")
+    if not source.floor_minor <= source.amount_minor <= source.ceiling_minor:
+        raise UnshowableCardError("price_outside_bounds")
     report = check_proposal(source.text, allowed_links)
     if report.issues:
         raise UnshowableCardError(f"proposal_{report.issues[0].value}")
     analysis = source.analysis
     risks: tuple[str, ...] | None = None
-    signals: tuple[InjectionSignal, ...] = ()
+    signals: tuple[InjectionSignal, ...] | None = None
     rationale = NOT_ANALYSED
     if analysis is not None:
         risks, signals = _split_flags(analysis.red_flags)
@@ -148,12 +175,14 @@ def card_view(source: CardSource, allowed_links: tuple[AllowedLink, ...]) -> Car
         worth_high=None if analysis is None else _amount(analysis.worth_high_minor),
         hours_low=None if analysis is None else analysis.est_hours_low,
         hours_high=None if analysis is None else analysis.est_hours_high,
-        amount=from_minor(source.amount_minor),
+        amount=amount,
         period_days=source.period_days,
         floor=from_minor(source.floor_minor),
+        floor_verified=source.source == "runner",
         adjusted=source.adjusted,
         risks=risks,
         injection_signals=signals,
+        injection_flag=source.injection_flag,
         warnings=report.warnings,
         price_rationale=rationale,
         rev=source.rev,
@@ -167,7 +196,7 @@ def _split_flags(flags: tuple[str, ...]) -> tuple[tuple[str, ...], tuple[Injecti
     signals: list[InjectionSignal] = []
     known = {signal.value for signal in InjectionSignal}
     for flag in flags:
-        code = flag.removeprefix(INJECTION_PREFIX)
+        code = flag.removeprefix(INJECTION_FLAG_PREFIX)
         if code != flag and code in known:
             signals.append(InjectionSignal(code))
         else:
@@ -178,6 +207,14 @@ def _split_flags(flags: tuple[str, ...]) -> tuple[tuple[str, ...], tuple[Injecti
 
 def _amount(minor: int | None) -> Decimal | None:
     return None if minor is None else from_minor(minor)
+
+
+@dataclass(frozen=True, slots=True)
+class _Failure:
+    """A call that never succeeded: its last error, and whether any attempt may have applied."""
+
+    error: TelegramError
+    uncertain: bool
 
 
 class CardsService:
@@ -200,7 +237,8 @@ class CardsService:
         """Send or re render every waiting draft that needs a card, oldest first.
 
         Stops starting new cards once ``PASS_BUDGET_S`` has passed; the rest wait
-        for the next run.
+        for the next run. Refused drafts are cancelled, so they never hold the
+        front of the queue.
         """
         started = self._clock()
         outcomes: list[CardOutcome] = []
@@ -229,19 +267,26 @@ class CardsService:
             view = card_view(source, self._links)
             render(view, None)  # refuses a text it cannot frame, before any token exists
         except UnshowableCardError as refused:
-            return CardOutcome(draft_id, CardResult.UNSHOWABLE, refused.code)
+            return self._refuse(source, refused.code)
         except ValueError:
-            return CardOutcome(draft_id, CardResult.UNSHOWABLE, "render")
-        if source.telegram_message_id is not None:
-            self._repo.forget_card_message(draft_id)
+            return self._refuse(source, "render")
         tokens = mint_token_set()
         try:
             self._repo.replace_card_tokens(
-                draft_id, source.rev, source.content_hash, tokens.hashes.items()
+                draft_id,
+                source.rev,
+                source.content_hash,
+                tokens.hashes.items(),
+                forget_message=source.telegram_message_id is not None,
             )
         except DraftNotAwaitingError:
             return CardOutcome(draft_id, CardResult.NOT_WAITING)
         return render(view, tokens.raw)
+
+    def _refuse(self, source: CardSource, code: str) -> CardOutcome:
+        if not self._repo.refuse_card(source.draft_id, source.rev, code):
+            return CardOutcome(source.draft_id, CardResult.NOT_WAITING)
+        return CardOutcome(source.draft_id, CardResult.REFUSED, code)
 
     def _deliver(self, source: CardSource, card: Card) -> CardOutcome:
         """Edit the card shown before, or send a new one, and record the message."""
@@ -249,14 +294,17 @@ class CardsService:
         shown = source.telegram_message_id
         if shown is not None:
             edited = self._attempt(lambda: self._sender.edit_card(shown, card), repeatable=True)
-            if edited is None:
+            if not isinstance(edited, _Failure):
                 return self._record(source, shown, CardResult.RERENDERED)
-            if edited.code != _EDIT_IMPOSSIBLE:
-                return CardOutcome(draft_id, CardResult.SEND_FAILED, edited.code)
+            if edited.uncertain:
+                # The edit may have shown this card: a new one could duplicate it.
+                return CardOutcome(draft_id, CardResult.SEND_UNKNOWN, edited.error.code)
+            if edited.error.code != _EDIT_IMPOSSIBLE:
+                return CardOutcome(draft_id, CardResult.SEND_FAILED, edited.error.code)
         sent = self._attempt(lambda: self._sender.send_card(card), repeatable=False)
-        if isinstance(sent, TelegramError):
-            result = CardResult.SEND_UNKNOWN if sent.delivered_maybe else CardResult.SEND_FAILED
-            return CardOutcome(draft_id, result, sent.code)
+        if isinstance(sent, _Failure):
+            result = CardResult.SEND_UNKNOWN if sent.uncertain else CardResult.SEND_FAILED
+            return CardOutcome(draft_id, result, sent.error.code)
         return self._record(source, sent, CardResult.SENT)
 
     def _record(self, source: CardSource, message_id: int, result: CardResult) -> CardOutcome:
@@ -265,22 +313,25 @@ class CardsService:
         )
         return CardOutcome(source.draft_id, result if recorded else CardResult.STALE)
 
-    def _attempt[T](self, call: Callable[[], T], *, repeatable: bool) -> T | TelegramError:
-        """``call`` with bounded retries; the last error when it never succeeds.
+    def _attempt[T](self, call: Callable[[], T], *, repeatable: bool) -> T | _Failure:
+        """``call`` with bounded retries.
 
-        Only a ``repeatable`` call (an edit) is retried after a failure that may
-        have been applied; a send is not, so it can never duplicate a card.
+        A failure Telegram itself reported (or a refused connection) is retried.
+        A failure that may have been applied is retried only for a
+        ``repeatable`` call (an edit); a send stops there, so it can never
+        duplicate a card.
         """
+        uncertain = False
         error = TelegramError("not_attempted")
         for attempt in range(1, MAX_ATTEMPTS + 1):
             try:
                 return call()
             except TelegramError as failure:
                 error = failure
-            retryable = error.code in _RETRYABLE or error.code.startswith(("http_5", "api_5"))
-            if repeatable and error.code in _UNCERTAIN:
-                retryable = True
-            if not retryable or attempt == MAX_ATTEMPTS:
+            transient = error.code in _UNCERTAIN or error.code.startswith("http_5")
+            uncertain = uncertain or error.delivered_maybe or transient
+            refused = error.code in _REFUSED_RETRYABLE or error.code.startswith("api_5")
+            if not (refused or (repeatable and transient)) or attempt == MAX_ATTEMPTS:
                 break
             wait = error.retry_after_s
             if wait is None:
@@ -288,4 +339,4 @@ class CardsService:
             if wait > MAX_WAIT_S:
                 break
             self._sleep(wait)
-        return error
+        return _Failure(error, uncertain)

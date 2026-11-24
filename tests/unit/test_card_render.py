@@ -46,9 +46,11 @@ VIEW = CardView(
     amount=Decimal("7019.85"),
     period_days=5,
     floor=Decimal("7019.85"),
+    floor_verified=True,
     adjusted=True,
     risks=("scope: site may block scraping",),
     injection_signals=(),
+    injection_flag=False,
     warnings=(),
     price_rationale="Within budget.",
     rev=1,
@@ -125,6 +127,8 @@ def test_the_worst_case_card_fits_and_keeps_every_fact(note: StatusNote | None) 
         hours_high=Decimal(10_000),
         amount=Decimal("10000000.00"),
         floor=Decimal("10000000.00"),
+        floor_verified=False,
+        injection_flag=True,
         period_days=365,
         risks=(long,) * 15,
         injection_signals=ALL_SIGNALS,
@@ -148,7 +152,7 @@ def test_the_worst_case_card_fits_and_keeps_every_fact(note: StatusNote | None) 
     assert lines[3] == "Budget: 9,999,999.99 to 10,000,000.00 INR (fixed)"
     assert lines[4] == "Estimated worth: 10,000,000.00 to 10,000,000.00 INR (10000 to 10000 h)"
     assert lines[5] == (
-        "Suggested: 10,000,000.00 INR in 365 days | Floor: 10,000,000.00 INR"
+        "Suggested: 10,000,000.00 INR in 365 days | Floor: 10,000,000.00 INR (unverified)"
         " | Adjusted by policy: yes"
     )
     assert lines[6].startswith("Risks (15): ")
@@ -244,6 +248,7 @@ def test_a_draft_without_analysis_says_so_instead_of_looking_clean() -> None:
         VIEW,
         fit_score=None,
         risks=None,
+        injection_signals=None,
         worth_low=None,
         worth_high=None,
         hours_low=None,
@@ -254,7 +259,26 @@ def test_a_draft_without_analysis_says_so_instead_of_looking_clean() -> None:
     assert lines[1] == "Fit not analysed | Competition: 3 bids, avg 1,050.00 INR"
     assert lines[4] == "Estimated worth: unknown"
     assert lines[6] == "Risks: not analysed"
+    assert lines[7] == "Injection signals: not analysed"
     assert lines[9] == "Why this price: not analysed"
+    assert lines_of(replace(view, injection_flag=True))[7] == (
+        "Injection signals: not analysed, draft flagged"
+    )
+
+
+def test_a_flag_without_stored_signals_is_still_shown() -> None:
+    assert lines_of(replace(VIEW, injection_flag=True))[7] == (
+        "Injection signals: none stored, draft flagged"
+    )
+    flagged = replace(VIEW, injection_flag=True, injection_signals=(InjectionSignal.ROLE_OVERRIDE,))
+    assert lines_of(flagged)[7] == "Injection signals (1): role_override"
+
+
+def test_a_floor_written_outside_the_runner_is_marked_unverified() -> None:
+    assert lines_of(replace(VIEW, floor_verified=False))[5] == (
+        "Suggested: 7,019.85 INR in 5 days | Floor: 7,019.85 INR (unverified) | "
+        "Adjusted by policy: yes"
+    )
 
 
 def test_an_open_budget_shows_only_its_minimum() -> None:

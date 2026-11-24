@@ -9,6 +9,8 @@ from typing import Any, LiteralString
 import psycopg
 import pytest
 
+from freelancer_agent.domain.content_hash import ApprovedContent
+from freelancer_agent.domain.money import from_minor
 from freelancer_agent.pipeline import cards
 from freelancer_agent.pipeline.cards import CardOutcome, CardResult, CardsService
 from freelancer_agent.store.repository import MAX_CARDS_PER_PASS, Repository
@@ -44,6 +46,39 @@ def new_draft(repo: Repository, text: str = PROPOSAL) -> str:
     stored = project()
     repo.upsert_project(stored, ACME)
     return repo.create_bid_draft(bid_draft(stored, text)).draft_id
+
+
+def mcp_draft(
+    repo: Repository,
+    db: Conn,
+    *,
+    project_id: int = 40810453,
+    amount_minor: int = 900000,
+    content_hash: str | None = None,
+) -> str:
+    """A draft as the laptop writes it: no analysis, its own bounds and hash."""
+    repo.upsert_project(project(id=project_id))
+    reset_role(db)
+    draft_id = insert_draft(db, project_id, source="mcp")
+    if content_hash is None:
+        content_hash = ApprovedContent(
+            kind="bid",
+            target_id=project_id,
+            draft_id=draft_id,
+            rev=1,
+            amount=from_minor(amount_minor),
+            currency="INR",
+            period_days=5,
+            text=PROPOSAL,
+        ).content_hash()
+    db.execute(
+        "INSERT INTO draft_revisions (draft_id, rev, amount_minor, currency, period_days,"
+        " text, content_hash, author, floor_minor, ceiling_minor, exchange_rate)"
+        " VALUES (%s, 1, %s, 'INR', 5, %s, %s, 'mcp', 280800, 1875000, 0.010684)",
+        (draft_id, amount_minor, PROPOSAL, content_hash),
+    )
+    as_role(db, "fa_drafter")
+    return draft_id
 
 
 def usable_hashes(db: Conn, draft_id: str) -> set[str]:
@@ -88,26 +123,19 @@ class TestSending:
         assert repo.drafts_needing_cards(5) == []
         assert sleeps.calls == []
 
-    def test_a_card_never_shown_through_mcp_says_it_was_not_analysed(
+    def test_an_mcp_draft_says_what_was_not_analysed_or_verified(
         self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
     ) -> None:
-        stored = project()
-        repo.upsert_project(stored)
-        reset_role(db)
-        draft_id = insert_draft(db, stored.id, source="mcp")
-        db.execute(
-            "INSERT INTO draft_revisions (draft_id, rev, amount_minor, currency, period_days,"
-            " text, content_hash, author, floor_minor, ceiling_minor, exchange_rate)"
-            " VALUES (%s, 1, 900000, 'INR', 5, %s, %s, 'mcp', 280800, 1875000, 0.010684)",
-            (draft_id, PROPOSAL, "c" * 64),
-        )
-        as_role(db, "fa_drafter")
+        draft_id = mcp_draft(repo, db)
+        as_owner(db, "UPDATE drafts SET injection_flag = true WHERE id = %s", (draft_id,))
         assert repo.drafts_needing_cards(5) == [draft_id]
         outcome = service(repo, telegram_stub, sleeps).show(draft_id)
         assert outcome.result is CardResult.SENT
         text = telegram_stub.calls[0].body["text"]
         assert "Fit not analysed | " in text
+        assert "| Floor: 2,808.00 INR (unverified) |" in text
         assert "\nRisks: not analysed\n" in text
+        assert "\nInjection signals: not analysed, draft flagged\n" in text
         assert "\nWhy this price: not analysed\n" in text
         assert "Client: unknown\n" in text
 
@@ -144,22 +172,61 @@ class TestRefusals:
         assert outcome == CardOutcome(unknown, CardResult.NO_CARD)
         assert telegram_stub.calls == []
 
+    def refused(
+        self, repo: Repository, db: Conn, stub: StubTelegram, sleeps: Sleeps, draft_id: str
+    ) -> str | None:
+        """Show the draft; assert it was cancelled without tokens or calls; the reason."""
+        outcome = service(repo, stub, sleeps).show(draft_id)
+        assert outcome.result is CardResult.REFUSED
+        assert (stub.calls, usable_hashes(db, draft_id)) == ([], set())
+        assert one(db, "SELECT status FROM drafts WHERE id = %s", (draft_id,)) == ("cancelled",)
+        assert one(
+            db,
+            "SELECT details->>'reason' FROM audit_log WHERE draft_id = %s"
+            " AND event = 'card_refused'",
+            (draft_id,),
+        ) == (outcome.detail,)
+        return outcome.detail
+
     def test_text_with_a_blocking_issue_is_never_offered_for_approval(
         self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
     ) -> None:
         draft_id = new_draft(repo, PROPOSAL + " Write to me at someone@example.com.")
-        outcome = service(repo, telegram_stub, sleeps).show(draft_id)
-        assert outcome == CardOutcome(draft_id, CardResult.UNSHOWABLE, "proposal_contact_details")
-        assert (telegram_stub.calls, usable_hashes(db, draft_id)) == ([], set())
+        reason = self.refused(repo, db, telegram_stub, sleeps, draft_id)
+        assert reason == "proposal_contact_details"
 
     def test_a_revision_in_another_currency_than_the_project_is_refused(
         self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
     ) -> None:
         draft_id = new_draft(repo)
         as_owner(db, "UPDATE projects SET currency = 'USD' WHERE id = 40810453", ())
-        outcome = service(repo, telegram_stub, sleeps).show(draft_id)
-        assert outcome == CardOutcome(draft_id, CardResult.UNSHOWABLE, "currency_mismatch")
-        assert telegram_stub.calls == []
+        reason = self.refused(repo, db, telegram_stub, sleeps, draft_id)
+        assert reason == "currency_mismatch"
+
+    def test_a_stored_hash_that_is_not_the_revisions_is_refused(
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        draft_id = mcp_draft(repo, db, content_hash="c" * 64)
+        reason = self.refused(repo, db, telegram_stub, sleeps, draft_id)
+        assert reason == "content_hash_mismatch"
+
+    def test_a_price_outside_the_stored_bounds_is_refused(
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        draft_id = mcp_draft(repo, db, amount_minor=280799)
+        reason = self.refused(repo, db, telegram_stub, sleeps, draft_id)
+        assert reason == "price_outside_bounds"
+
+    def test_refused_drafts_leave_the_queue_for_the_others(
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        forged = [mcp_draft(repo, db, project_id=pid, content_hash="c" * 64) for pid in (1, 2)]
+        valid = mcp_draft(repo, db, project_id=3)
+        svc = service(repo, telegram_stub, sleeps)
+        first = svc.show_pending(limit=2)
+        assert [outcome.draft_id for outcome in first] == forged
+        assert {outcome.result for outcome in first} == {CardResult.REFUSED}
+        assert svc.show_pending(limit=2) == [CardOutcome(valid, CardResult.SENT)]
 
 
 class TestRerendering:
@@ -205,6 +272,8 @@ class TestRerendering:
         draft_id, svc = self.shown(repo, db, telegram_stub, sleeps)
         telegram_stub.queue("editMessageText", api_error(403, "bot was blocked by the user"))
         assert svc.show(draft_id) == CardOutcome(draft_id, CardResult.SEND_FAILED, "api_403")
+        # The old card stays on screen with buttons whose tokens were invalidated;
+        # with no message recorded, reconcile sends a fresh card.
         assert one(db, SENT_IDS, (draft_id,))[1] is None
         assert repo.drafts_needing_cards(5) == [draft_id]
 
@@ -217,6 +286,33 @@ class TestRerendering:
         assert svc.show(draft_id) == CardOutcome(draft_id, CardResult.RERENDERED)
         assert [call.method for call in telegram_stub.calls][-2:] == ["editMessageText"] * 2
         assert sleeps.calls == [cards.BACKOFF_S]
+
+    def test_a_repeated_edit_that_had_been_applied_sends_no_second_card(
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        draft_id, _ = self.shown(repo, db, telegram_stub, sleeps)
+        svc = service(repo, telegram_stub, sleeps, timeout_s=0.3)
+        telegram_stub.queue(
+            "editMessageText",
+            TelegramReply(body={"ok": True}, delay_s=1.0),
+            api_error(400, "Bad Request: message is not modified: specified new message content"),
+        )
+        assert svc.show(draft_id) == CardOutcome(draft_id, CardResult.RERENDERED)
+        assert [call.method for call in telegram_stub.calls].count("sendMessage") == 1
+        assert one(db, SENT_IDS, (draft_id,)) == (OWNER_CHAT_ID, 101)
+
+    def test_an_edit_that_may_have_applied_is_never_followed_by_a_new_card(
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        draft_id, _ = self.shown(repo, db, telegram_stub, sleeps)
+        svc = service(repo, telegram_stub, sleeps, timeout_s=0.3)
+        slow = TelegramReply(body={"ok": True}, delay_s=1.0)
+        gone = api_error(400, "Bad Request: message to edit not found")
+        telegram_stub.queue("editMessageText", slow, gone)
+        assert svc.show(draft_id) == CardOutcome(draft_id, CardResult.SEND_UNKNOWN, "api_400")
+        assert [call.method for call in telegram_stub.calls].count("sendMessage") == 1
+        # No message is recorded, so reconcile sends a fresh card next time.
+        assert repo.drafts_needing_cards(5) == [draft_id]
 
 
 class TestDeliveryFailures:
@@ -242,6 +338,15 @@ class TestDeliveryFailures:
         # The tokens exist but no card was recorded: reconcile sends a fresh one.
         assert one(db, SENT_IDS, (draft_id,)) == (None, None)
         assert repo.drafts_needing_cards(5) == [draft_id]
+
+    def test_a_gateway_error_page_after_a_send_is_never_retried(
+        self, repo: Repository, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        draft_id = new_draft(repo)
+        telegram_stub.queue("sendMessage", TelegramReply(status=502, raw=b"<html>Bad Gateway"))
+        outcome = service(repo, telegram_stub, sleeps).show(draft_id)
+        assert outcome == CardOutcome(draft_id, CardResult.SEND_UNKNOWN, "http_502")
+        assert (len(telegram_stub.calls), sleeps.calls) == (1, [])
 
     def test_a_long_flood_wait_is_left_to_the_next_run(
         self, repo: Repository, telegram_stub: StubTelegram, sleeps: Sleeps
@@ -317,11 +422,13 @@ class TestPendingPass:
                 repo.drafts_needing_cards(limit)
 
     def test_a_pass_stops_starting_cards_when_its_time_is_up(
-        self, repo: Repository, telegram_stub: StubTelegram, sleeps: Sleeps
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
     ) -> None:
-        new_draft(repo)
-        ticks = iter([0.0, cards.PASS_BUDGET_S + 1])
+        drafts = [mcp_draft(repo, db, project_id=pid) for pid in (1, 2, 3)]
+        # Start, then the check before each card: the second card finds the time up.
+        ticks = iter([0.0, 0.0, cards.PASS_BUDGET_S + 1])
         client = TelegramClient(BOT_TOKEN, OWNER_CHAT_ID, base_url=telegram_stub.base_url)
         svc = CardsService(repo, client, (), sleep=sleeps, clock=lambda: next(ticks))
-        assert svc.show_pending() == []
-        assert telegram_stub.calls == []
+        assert svc.show_pending() == [CardOutcome(drafts[0], CardResult.SENT)]
+        assert len(telegram_stub.calls) == 1
+        assert repo.drafts_needing_cards(5) == drafts[1:]

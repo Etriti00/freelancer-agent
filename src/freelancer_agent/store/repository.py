@@ -214,6 +214,10 @@ class CardSource:
     currency: str
     period_days: int
     floor_minor: int
+    ceiling_minor: int
+    # "runner" or "mcp": an MCP revision's floor and ceiling were written by the
+    # laptop, outside the trust boundary, and are shown as unverified.
+    source: str
     adjusted: bool
     injection_flag: bool
     telegram_message_id: int | None
@@ -367,7 +371,7 @@ _DRAFT_TOKEN_ACTIONS = frozenset({"approve", "edit_price", "edit_text", "reject"
 # fa_mcp may insert analyses for any project (migration 0003).
 _CARD_SOURCE_SQL: LiteralString = """
 SELECT d.id::text AS draft_id, d.status, d.current_rev, r.content_hash, r.text,
-    r.amount_minor, r.currency, r.period_days, r.floor_minor,
+    r.amount_minor, r.currency, r.period_days, r.floor_minor, r.ceiling_minor, d.source,
     jsonb_array_length(r.policy_adjustments) > 0 AS adjusted,
     d.injection_flag, d.telegram_message_id,
     p.id AS project_id, p.title, p.type, p.currency AS project_currency,
@@ -757,6 +761,8 @@ class Repository:
             currency=row["currency"],
             period_days=row["period_days"],
             floor_minor=row["floor_minor"],
+            ceiling_minor=row["ceiling_minor"],
+            source=row["source"],
             adjusted=row["adjusted"],
             injection_flag=row["injection_flag"],
             telegram_message_id=row["telegram_message_id"],
@@ -778,6 +784,8 @@ class Repository:
         rev: int,
         content_hash: str,
         hashes: Iterable[tuple[str, str]],
+        *,
+        forget_message: bool = False,
     ) -> datetime:
         """Invalidate the draft's unused tokens and store a fresh set; one transaction.
 
@@ -786,6 +794,11 @@ class Repository:
         new tokens are bound to ``(rev, content_hash)`` and expire with the draft;
         the expiry is returned. Runs as the runner (fa_drafter) or decide
         (fa_approver).
+
+        ``forget_message`` also clears the recorded card message in the same
+        transaction, under the same guard: the cards service re renders that way,
+        so until the new card is recorded the draft counts as having none and a
+        failure or crash leaves it for reconcile.
 
         Lock order: the draft row first (``FOR NO KEY UPDATE``), then its
         ``approval_tokens`` rows. Decide must take the same order (lock the draft,
@@ -828,6 +841,10 @@ class Repository:
             if row is None:
                 raise DraftNotAwaitingError(f"draft {draft_id} is not awaiting approval on {rev}")
             expires_at: datetime = row[0]
+            if forget_message:
+                self._db.execute(
+                    "UPDATE drafts SET telegram_message_id = NULL WHERE id = %s", (draft_id,)
+                )
             self._db.execute(
                 "UPDATE approval_tokens SET used_at = now()"
                 " WHERE draft_id = %s AND used_at IS NULL",
@@ -870,21 +887,28 @@ class Repository:
         )
         return updated == 1
 
-    def forget_card_message(self, draft_id: str) -> None:
-        """Drop the waiting draft's recorded card message before it is re rendered.
+    def refuse_card(self, draft_id: str, rev: int, reason: str) -> bool:
+        """Cancel a waiting draft whose card cannot be shown; False if it moved on.
 
-        Until the new card is recorded the draft then counts as having no card,
-        so a failed edit or a crash midway is repaired by reconcile instead of
-        leaving the owner a card whose buttons were invalidated. Runner only.
+        A draft the cards service refuses would otherwise stay first in the
+        oldest first queue on every pass and could hold back every other card
+        (the laptop can write such drafts). ``reason`` is a short code, kept in
+        the ``card_refused`` audit event. Runner only.
         """
-        self._run(
-            "forget card message",
-            lambda: self._db.execute(
-                "UPDATE drafts SET telegram_message_id = NULL"
-                " WHERE id = %s AND status = 'awaiting_approval'",
-                (draft_id,),
-            ),
-        )
+        details: dict[str, object] = {"rev": rev, "reason": reason}
+        _check_audit_details(details)
+
+        def work() -> bool:
+            cancelled = self._db.execute(
+                "UPDATE drafts SET status = 'cancelled' WHERE id = %s"
+                " AND status = 'awaiting_approval' AND current_rev = %s",
+                (draft_id, rev),
+            ).rowcount
+            if cancelled == 1:
+                self._insert_audit("card_refused", draft_id, None, None, details)
+            return cancelled == 1
+
+        return self._run("refuse card", work)
 
     def drafts_needing_cards(self, limit: int) -> list[str]:
         """Waiting bid drafts whose card is missing or has no usable button, oldest first.
