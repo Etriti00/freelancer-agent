@@ -31,9 +31,9 @@ The key is MATCH SIMPLE, so it is not checked while ``project_id`` is null,
 which only a reply draft allows; a CHECK keeps the link on bid drafts alone
 (MATCH FULL would instead refuse MCP bid drafts, which have no analysis).
 
-The column stays nullable without a CHECK tying it to runner bid drafts: reply
-drafts and MCP drafts have no analysis, and a runner draft without one can only
-come from a runner bug, which the card shows as a missing analysis rather than
+The column stays nullable, with no CHECK requiring an analysis on runner bid
+drafts: reply drafts and MCP drafts have none, and a runner draft without one
+can only come from a runner bug, which the card shows as a missing analysis rather than
 borrowing another row.
 
 fa_drafter already holds INSERT on the whole project_analyses table, so it can
