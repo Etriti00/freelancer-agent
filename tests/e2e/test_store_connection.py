@@ -121,6 +121,22 @@ def test_an_ending_the_database_refuses_does_not_stop_the_pass(
     ]
 
 
+def test_a_missing_grant_stops_the_pass(
+    runner: Conn, admin: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
+) -> None:
+    repo = Repository(runner)
+    new_draft(repo, 41)
+    admin.execute("REVOKE INSERT ON approval_tokens FROM fa_drafter")
+    admin.commit()
+    try:
+        with pytest.raises(StoreError, match="42501"):
+            service(repo, telegram_stub, sleeps).show_pending()
+    finally:
+        admin.execute("GRANT INSERT ON approval_tokens TO fa_drafter")
+        admin.commit()
+    assert telegram_stub.calls == []
+
+
 def test_a_lost_connection_stops_the_pass(
     runner: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
 ) -> None:

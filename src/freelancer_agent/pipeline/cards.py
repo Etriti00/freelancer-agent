@@ -9,9 +9,10 @@ send_cards`` and reconcile all use this one path. For each draft it:
    a blocking proposal issue, a revision in another currency than the project,
    or a text the renderer refuses. Submit would refuse each of those, so the
    owner is never offered Approve on them, and cancelling keeps them from
-   holding the oldest first queue. The cancel invalidates the draft's unused
-   tokens, and the owner gets a notice (the card shown before is replaced by
-   it), built from the project id and the reason code only;
+   holding the queue (the runner's drafts first, then oldest first). The
+   cancel invalidates the draft's unused tokens, and the owner gets a notice
+   (the card shown before is replaced by it), built from the project id and the
+   reason code only;
 2. mints a fresh token set, which invalidates every unused token of the draft
    and, when a card was shown before, clears its recorded message in the same
    transaction, so a failure from here on leaves the draft for reconcile;
@@ -25,8 +26,10 @@ a fresh card, whose new tokens disable any copy that did arrive. An edit is
 repeated, since an edit to the content already shown counts as done. A card
 left on screen after a failed edit keeps buttons whose tokens were invalidated;
 decide answers their taps with "This draft changed". ``close`` settles the card of a
-draft that stopped waiting without the owner's tap. Raw tokens go only into the
-card's buttons (spec 8); the MCP server never imports this module (ADR 0007).
+draft that stopped waiting without the owner's tap. In a pass over many drafts each
+stands alone: a database refusal about one is reported and the rest go on. Raw
+tokens go only into the card's buttons (spec 8); the MCP server never imports this
+module (ADR 0007).
 """
 
 from __future__ import annotations
@@ -81,6 +84,11 @@ _REFUSED_RETRYABLE = frozenset({"connect", "api_429"})
 # front of Telegram (matched by prefix).
 _UNCERTAIN = frozenset({"timeout", "connection", "bad_response"})
 _UNREACHABLE = _REFUSED_RETRYABLE | _UNCERTAIN
+# Database refusals that say something about one draft only: a lock not granted, a
+# statement out of time, a serialization failure, a deadlock; and by class, a value or
+# a constraint (22, 23).
+_ONE_DRAFT = frozenset({"55P03", "57014", "40001", "40P01"})
+_BAD_ROW = frozenset({"22", "23"})
 # Telegram's answer when the message to edit is gone or can no longer be edited.
 _EDIT_IMPOSSIBLE = "api_400"
 
@@ -100,9 +108,10 @@ class CardResult(StrEnum):
     STALE = "stale"
     # The card shows how the draft ended and has no buttons.
     CLOSED = "closed"
-    # The database refused a step, for example a lock somebody else kept; the next
-    # pass sends a fresh card. If only recording the message failed, a card was
-    # delivered, and the fresh one disables its buttons.
+    # The database refused a step for this draft, for example a lock somebody else
+    # kept. A waiting draft gets a fresh card in the next pass, which also disables the
+    # buttons of a card that was delivered but not recorded. An ended draft is not
+    # tried again: its old card stays, with buttons whose tokens are invalid.
     STORE_FAILED = "store_failed"
     # Not tried: Telegram was down or the pass was out of time.
     SKIPPED = "skipped"
@@ -310,8 +319,8 @@ class CardsService:
         try:
             return step()
         except StoreError as error:
-            if error.sqlstate is None:
-                raise  # The connection is gone: nothing after this can work.
+            if error.sqlstate not in _ONE_DRAFT and (error.sqlstate or "")[:2] not in _BAD_ROW:
+                raise  # The connection, a grant or the schema: the others would fail too.
             return CardOutcome(draft_id, CardResult.STORE_FAILED, error.sqlstate)
 
     def show(self, draft_id: str) -> CardOutcome:

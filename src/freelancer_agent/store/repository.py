@@ -470,7 +470,9 @@ class Repository:
         self._db = connection
 
     def _run[T](self, operation: str, work: Callable[[], T]) -> T:
-        """Run ``work`` in its own savepoint and translate database failures.
+        """Run ``work`` in its own transaction and translate database failures.
+
+        Inside a transaction the caller has open it is a savepoint.
 
         The ``StoreError`` is raised after the ``try`` statement, where no exception
         is being handled, so it carries no ``__context__``: the original error and

@@ -20,7 +20,7 @@ Four application roles with separate grants:
 
 Further guards: once a draft has left `awaiting_approval`, triggers forbid inserting revisions and changing `current_rev`. Revisions carry the price policy snapshot (floor, ceiling, exchange rate, clamped hours, ADR 0006) as typed columns and are immutable.
 
-The connection URLs are secrets in GitHub environments and, for `fa_mcp` only, Windows Credential Manager. ADR 0004 explains why even that is treated as readable by anything running as the owner. The runner and `decide` connect through `store/connection.py`, which takes only the direct (not pooled) host over TLS with channel binding, and bounds every lock wait (5 seconds), statement (30 seconds) and idle transaction (60 seconds).
+The connection URLs are secrets in GitHub environments and, for `fa_mcp` only, Windows Credential Manager. ADR 0004 explains why even that is treated as readable by anything running as the owner. The runner and `decide` will connect through `store/connection.py`, which takes only the direct (not pooled) host over TLS with channel binding, and bounds every lock wait (5 seconds), statement (30 seconds) and idle transaction (60 seconds).
 
 **Deployment (2026-11-09).** Neon project in AWS us-east-1 on PostgreSQL 18 (owner decision: kept over Frankfurt; Neon offers a data processing agreement). Migrations run as the database owner, a non superuser with CREATEROLE, from the `database_owner_url` secret; the four roles are NOLOGIN groups with column level grants, and login users are created in SQL as the owner (`CREATE ROLE x LOGIN IN ROLE fa_y`), each in exactly one fa_ group (the audit trigger refuses an ambiguous writer), never through the Neon console or API, whose roles join `neon_superuser`.
 
@@ -34,7 +34,7 @@ The connection URLs are secrets in GitHub environments and, for `fa_mcp` only, W
 ## Consequences
 
 * One external dependency with free tier limits (inactivity pause, storage, connection counts) to confirm; hourly use should keep it active.
-* Short lived connections from Actions: use the vendor's pooled endpoint and keep transactions short; never call external APIs inside a transaction.
+* Short lived connections from Actions: one per job over the direct endpoint, since a transaction pooler would lose the session's time limits; keep transactions short; never call external APIs inside a transaction.
 * Tests run against real Postgres in containers, no mocks, including a test that `fa_mcp` cannot touch `approval_tokens`.
 * Backups and a restore test are part of the runbook; the audit log is the long term record.
 * GDPR deletion and retention are possible despite immutable revisions because only `fa_maintenance` may delete them, and `audit_log` holds no foreign keys to purged rows. The retention job nulls `projects.client_id` on purge and deletes a `clients` row only when no unpurged project references it.
