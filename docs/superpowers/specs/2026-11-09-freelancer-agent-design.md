@@ -157,7 +157,7 @@ freelancer-agent/
 │   ├── freelancer/        # client.py (allowlist), schemas.py, rate_limit.py
 │   ├── llm/               # types.py, policy.py, service.py (wrapper and factory), transport.py,
 │   │                      #   anthropic_adapter.py, openai_adapter.py, gemini_adapter.py
-│   ├── prompts/           # triage.v1.md, value.v1.md, proposal.v1.md, critic.v1.md; __init__.py
+│   ├── prompts/           # triage.v2.md, value.v1.md, proposal.v1.md, critic.v1.md; __init__.py
 │   │                      #   loads them and builds facts and nonce delimited untrusted sections
 │   ├── pipeline/          # discover.py, analysis.py (triage, value and price, steps 6 to 9),
 │   │                      #   draft.py (persists drafts, never tokens),

@@ -109,14 +109,6 @@ def test_minimal_config_gets_bid_conserving_defaults() -> None:
     assert config.caps.bids_kept_in_reserve == 1
     assert config.pricing.owner_below_floor == "refuse"
     assert config.pricing.min_fixed_price_usd == Decimal(30)
-    assert config.fit.max_triage_per_run == 40
-
-
-def test_the_triage_limit_accepts_its_bounds() -> None:
-    config = parse_config(_with(("fit", "max_triage_per_run"), 1))
-    assert config.fit.max_triage_per_run == 1
-    config = parse_config(_with(("fit", "max_triage_per_run"), 200))
-    assert config.fit.max_triage_per_run == 200
 
 
 def test_sandbox_environment_switches_base_url() -> None:
@@ -151,9 +143,6 @@ def test_caps_may_use_the_whole_allowance_exactly() -> None:
         (("discovery", "excluded_countries"), ["india"], "should match pattern"),
         (("fit", "final_threshold"), 40, "final_threshold must be at least"),
         (("fit", "triage_threshold"), 101, "less than or equal to 100"),
-        (("fit", "max_triage_per_run"), 0, "greater than or equal to 1"),
-        (("fit", "max_triage_per_run"), 201, "less than or equal to 200"),
-        (("fit", "max_triage_per_run"), "40", "valid integer"),
         (("caps", "max_drafts_per_run"), 9, "must not exceed max_drafts_per_day"),
         (("caps", "bids_kept_in_reserve"), 99, "must not exceed bid_allowance"),
         (("caps", "max_drafts_per_day"), 6, "must not exceed bid_allowance"),

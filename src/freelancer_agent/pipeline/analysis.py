@@ -130,14 +130,8 @@ def triage(llm: LLMService, project: Project, config: AppConfig, *, trace_id: st
     warnings = ", ".join(signal.value for signal in signals) or "none"
     user = "\n\n".join(
         (
-            facts(
-                "facts",
-                [
-                    *project_lines(project),
-                    _skills_line(project, own),
-                    f"wording warnings: {warnings}",
-                ],
-            ),
+            facts("facts", [*project_lines(project), _skills_line(project, own)]),
+            facts("word_search", [f"warnings about the whole post: {warnings}"]),
             untrusted("project_title", clip(project.title, TITLE_BYTES)),
             untrusted("project_description", clip(project.description, TRIAGE_DESCRIPTION_BYTES)),
         )

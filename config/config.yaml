@@ -27,7 +27,6 @@ discovery:
 fit:
   triage_threshold: 55
   final_threshold: 70
-  max_triage_per_run: 40
 
 caps:
   # Free plan: 6 bids that refill slowly. Spend them only on the best fits.
