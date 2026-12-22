@@ -1,0 +1,142 @@
+"""The owner's alert after an hourly run."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from freelancer_agent.domain.text_scan import utf16_length
+from freelancer_agent.telegram.alerts import MAX_FAULTS, MAX_PROJECTS, RunReport, run_alert
+from freelancer_agent.telegram.render import MAX_MESSAGE_UNITS
+
+URL = "https://github.com/owner/repo/actions/runs/1"
+
+
+def text(outcome: str = "ok", run_url: str | None = None, **facts: Any) -> str | None:
+    card = run_alert(RunReport(outcome, run_url, **facts))
+    if card is None:
+        return None
+    assert card.buttons == ()
+    return card.text
+
+
+@pytest.mark.parametrize("url", [None, URL])
+def test_a_run_with_nothing_to_report_sends_nothing(url: str | None) -> None:
+    assert text(run_url=url) is None
+
+
+@pytest.mark.parametrize(
+    ("report", "line"),
+    [
+        ({"outcome": "store:57014"}, "Hourly run failed: store:57014"),
+        ({"unconfirmed_projects": (123,)}, "Could not confirm bid for #123, check Freelancer"),
+        ({"budget_reached": True}, "Daily LLM budget reached: no new drafts until tomorrow"),
+        ({"allowance_unknown": True}, "Bid allowance could not be read: no new drafts this run"),
+        ({"capped": True}, "Project search was cut at the configured maximum"),
+        ({"token_refused": True}, "Freelancer token rejected, rotate it"),
+        (
+            {"faults": {"b:1": 3, "a:401": 1, "c:1": 2}},
+            "Problems left for the next run: b:1 x3, a:401, c:1 x2",
+        ),
+    ],
+)
+def test_each_fact_has_its_own_line(report: dict[str, Any], line: str) -> None:
+    assert text(**report) == line
+
+
+def test_a_project_is_named_once() -> None:
+    assert text(unconfirmed_projects=(7, 7)) == "Could not confirm bid for #7, check Freelancer"
+
+
+def test_all_facts_keep_their_order_and_the_link_comes_last() -> None:
+    assert text(
+        "store:57014",
+        URL,
+        unconfirmed_projects=(1, 2),
+        faults={"project:401": 1},
+        token_refused=True,
+        capped=True,
+        budget_reached=True,
+        allowance_unknown=True,
+    ) == "\n".join(
+        [
+            "Hourly run failed: store:57014",
+            "Could not confirm bid for #1, check Freelancer",
+            "Could not confirm bid for #2, check Freelancer",
+            "Freelancer token rejected, rotate it",
+            "Daily LLM budget reached: no new drafts until tomorrow",
+            "Bid allowance could not be read: no new drafts this run",
+            "Project search was cut at the configured maximum",
+            "Problems left for the next run: project:401",
+            f"Run: {URL}",
+        ]
+    )
+
+
+@pytest.mark.parametrize(("extra", "last"), [(0, None), (1, "More bids to check: 1")])
+def test_long_project_lists_are_cut_with_their_count(extra: int, last: str | None) -> None:
+    shown = text(unconfirmed_projects=tuple(range(1, MAX_PROJECTS + extra + 1)))
+    assert shown is not None
+    lines = shown.split("\n")
+    assert lines[MAX_PROJECTS - 1] == f"Could not confirm bid for #{MAX_PROJECTS}, check Freelancer"
+    assert lines[MAX_PROJECTS:] == ([] if last is None else [last])
+
+
+@pytest.mark.parametrize(("extra", "end"), [(0, ""), (1, ", and 1 more")])
+def test_long_fault_lists_are_cut_with_their_count(extra: int, end: str) -> None:
+    faults = [f"f:{n}" for n in range(MAX_FAULTS + extra)]
+    assert text(faults=dict.fromkeys(faults, 1)) == (
+        "Problems left for the next run: " + ", ".join(faults[:MAX_FAULTS]) + end
+    )
+
+
+def test_the_longest_alert_fits_one_message() -> None:
+    faults = {f"{n:03}".ljust(128, "f"): 99_999 for n in range(100)}
+    longest = text(
+        "x" * 128,
+        f"https://github.com/{'o' * 64}/{'r' * 100}/actions/runs/{'9' * 19}",
+        unconfirmed_projects=tuple(range(2**63 - 100, 2**63)),
+        faults=faults,
+        token_refused=True,
+        capped=True,
+        budget_reached=True,
+        allowance_unknown=True,
+    )
+    assert longest is not None
+    assert utf16_length(longest) <= MAX_MESSAGE_UNITS
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        {"outcome": ""},
+        {"outcome": "free text"},
+        {"outcome": "ok\n"},
+        {"outcome": "x" * 129},
+        {"faults": {"free text": 1}},
+        {"faults": {"": 1}},
+        {"unconfirmed_projects": (0,)},
+        {"unconfirmed_projects": (2**63,)},
+        {"unconfirmed_projects": (True,)},
+        {"faults": {"a:1": 0}},
+        {"faults": {"a:1": 100_000}},
+        {"faults": {"a:1": True}},
+        {"run_url": "http://github.com/a/b/actions/runs/1"},
+        {"run_url": "https://github.com.evil.example/a/b/actions/runs/1"},
+        {"run_url": "https://github.com/a/b/issues/1"},
+        {"run_url": URL + "/x"},
+    ],
+)
+def test_anything_but_codes_numbers_and_our_link_is_refused(report: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="must be"):
+        text(**report)
+
+
+def test_a_report_does_not_change_after_its_check() -> None:
+    faults = {"a:1": 1}
+    report = RunReport("ok", None, faults=faults)
+    faults["free text"] = 1
+    card = run_alert(report)
+    assert card is not None
+    assert card.text == "Problems left for the next run: a:1"

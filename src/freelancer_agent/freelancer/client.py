@@ -38,6 +38,7 @@ from pydantic import BaseModel, SecretStr, ValidationError
 from freelancer_agent.freelancer.schemas import (
     Bid,
     BidPage,
+    ClientProfile,
     Project,
     ProjectPage,
     RawProjectPage,
@@ -84,11 +85,18 @@ class ForbiddenEndpointError(Exception):
 
 
 class FreelancerApiError(Exception):
-    """The API failed or answered with something this client cannot trust."""
+    """The API failed or answered with something this client cannot trust.
 
-    def __init__(self, message: str, *, status: int | None = None) -> None:
+    ``code`` is what may be stored and shown: the HTTP status, ``unavailable`` when
+    no complete answer arrived, or what was wrong with the answer.
+    """
+
+    def __init__(
+        self, message: str, *, status: int | None = None, code: str = "bad_answer"
+    ) -> None:
         super().__init__(message)
         self.status = status
+        self.code = code if status is None else str(status)
 
 
 class FreelancerClient:
@@ -172,6 +180,17 @@ class FreelancerClient:
         )
         return _parse(Project, result)
 
+    def get_client(self, client_id: int) -> ClientProfile:
+        """A client's public profile, with country, reputation and payment status."""
+        result = self._get(
+            f"users/0.1/users/{_positive_id(client_id)}/",
+            [("employer_reputation", "true"), ("status", "true"), ("location_details", "true")],
+        )
+        profile = _parse(ClientProfile, result)
+        if profile.id != client_id:
+            raise FreelancerApiError(f"asked for user {client_id}, got user {profile.id}")
+        return profile
+
     def own_bids(self, bidder_id: int, *, project_ids: Sequence[int] = ()) -> BidPage:
         """Every bid the owner has placed, optionally only on some projects.
 
@@ -187,11 +206,15 @@ class FreelancerClient:
         for page in range(_MAX_BID_PAGES):
             params = [*base, ("limit", _MAX_PAGE), ("offset", page * _MAX_PAGE)]
             batch = _parse(BidPage, self._get("projects/0.1/bids/", params)).bids
+            if any(bid.bidder_id != bidder_id for bid in batch):
+                # The filter was not applied, so this list proves nothing about ours.
+                raise FreelancerApiError("own bids include other bidders", code="foreign_bids")
             bids.extend(batch)
             if len(batch) < _MAX_PAGE:
                 return BidPage(bids=tuple(bids))
         raise FreelancerApiError(
-            f"more than {_MAX_BID_PAGES * _MAX_PAGE} own bids; refusing a partial list"
+            f"more than {_MAX_BID_PAGES * _MAX_PAGE} own bids; refusing a partial list",
+            code="too_many_bids",
         )
 
     # Transport ---------------------------------------------------------------
@@ -216,7 +239,9 @@ class FreelancerClient:
             if self._clock() + wait >= deadline:
                 break  # waiting would cross the deadline: give up now
             self._sleep(wait)
-        raise last_error or FreelancerApiError(f"GET {path} exceeded its deadline")
+        raise last_error or FreelancerApiError(
+            f"GET {path} exceeded its deadline", code="unavailable"
+        )
 
     def _attempt_within(
         self, path: str, params: Params, deadline: float, remaining: float
@@ -241,7 +266,7 @@ class FreelancerClient:
         worker.start()
         worker.join(remaining)
         if worker.is_alive() or not box:
-            raise FreelancerApiError(f"GET {path} exceeded its deadline")
+            raise FreelancerApiError(f"GET {path} exceeded its deadline", code="unavailable")
         outcome = box[0]
         if isinstance(outcome, BaseException):
             raise outcome
@@ -279,9 +304,14 @@ class FreelancerClient:
                 raw = self._read_raw(path, response, deadline)
                 encoding = response.headers.get("Content-Encoding")
         except _TRANSIENT_ERRORS as exc:
-            return _Retry(FreelancerApiError(f"GET {path} failed: {type(exc).__name__}"), None)
+            return _Retry(
+                FreelancerApiError(f"GET {path} failed: {type(exc).__name__}", code="unavailable"),
+                None,
+            )
         except (requests.RequestException, urllib3.exceptions.HTTPError) as exc:
-            raise FreelancerApiError(f"GET {path} failed: {type(exc).__name__}") from exc
+            raise FreelancerApiError(
+                f"GET {path} failed: {type(exc).__name__}", code="unavailable"
+            ) from exc
         return _result(path, _decode(path, raw, encoding, self._max_body_bytes))
 
     def _read_raw(self, path: str, response: requests.Response, deadline: float) -> bytes:
@@ -294,7 +324,9 @@ class FreelancerClient:
         size = 0
         while True:
             if self._clock() >= deadline:
-                raise FreelancerApiError(f"GET {path} exceeded its deadline while reading")
+                raise FreelancerApiError(
+                    f"GET {path} exceeded its deadline while reading", code="unavailable"
+                )
             chunk = response.raw.read1(_READ_CHUNK, decode_content=False)
             if not chunk:
                 return b"".join(chunks)
