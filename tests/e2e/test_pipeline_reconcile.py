@@ -166,7 +166,7 @@ class TestRecovery:
         run(reconciler, db)
         assert (status(db, draft_id), submits.started) == ("submitted", [])
 
-    def test_a_bid_from_before_the_claim_is_not_taken_for_its_outcome(
+    def test_a_bid_from_before_the_approval_is_not_taken_for_its_outcome(
         self, reconciler: Reconciler, db: Conn, freelancer_stub: StubFreelancer, submits: Submits
     ) -> None:
         draft_id = insert_open_draft(
@@ -181,11 +181,32 @@ class TestRecovery:
     def test_a_clock_that_runs_behind_does_not_hide_a_bid(
         self, reconciler: Reconciler, db: Conn, freelancer_stub: StubFreelancer
     ) -> None:
-        draft_id = insert_open_draft(db, 7, "submit_unknown", claimed_ago=STALLED)
+        draft_id = insert_open_draft(
+            db, 7, "submit_unknown", approved_ago=STALLED, claimed_ago=STALLED
+        )
         behind = STALLED + CLOCK_MARGIN - timedelta(minutes=1)
         freelancer_stub.success(BIDS, {"bids": [bid(7, ago=behind)]})
         run(reconciler, db)
         assert status(db, draft_id) == "submitted"
+
+    def test_the_first_submits_bid_counts_also_after_a_retry(
+        self, reconciler: Reconciler, db: Conn, freelancer_stub: StubFreelancer
+    ) -> None:
+        first_claim = timedelta(hours=1)
+        draft_id = insert_open_draft(
+            db, 7, "submit_unknown", approved_ago=first_claim, claimed_ago=STALLED
+        )
+        freelancer_stub.success(BIDS, {"bids": [bid(7, ago=first_claim)]})
+        run(reconciler, db)
+        assert status(db, draft_id) == "submitted"
+
+    def test_unreadable_bids_are_no_alarm_for_a_submit_that_may_still_settle(
+        self, reconciler: Reconciler, db: Conn, freelancer_stub: StubFreelancer
+    ) -> None:
+        insert_open_draft(db, 7, "submit_unknown", claimed_ago=timedelta(minutes=1))
+        freelancer_stub.reply(BIDS, Reply(status=403))
+        done = run(reconciler, db)
+        assert (done.unconfirmed, done.faults) == ([], ["own_bids:403"])
 
     def test_the_newest_bid_on_the_project_is_the_outcome(
         self, reconciler: Reconciler, db: Conn, freelancer_stub: StubFreelancer

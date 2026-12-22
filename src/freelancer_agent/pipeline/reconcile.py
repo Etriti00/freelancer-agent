@@ -46,7 +46,7 @@ MAX_PROJECT_CHECKS: Final = 40
 # project is that draft's own problem and does not count.
 MAX_FAILED_READS: Final = 3
 _OUTAGE: Final = frozenset({"unavailable", "401", "403", "429"})
-# How far Freelancer's clock may be behind ours when a bid is matched to a claim.
+# How far Freelancer's clock may be behind ours when a bid is matched to an approval.
 CLOCK_MARGIN: Final = timedelta(minutes=5)
 # The status of a project that still takes bids.
 _OPEN: Final = "active"
@@ -135,7 +135,8 @@ class Reconciler:
             bids = self._reader.own_bids(self._reader.get_self().id).bids
         except FreelancerApiError as error:
             done.faults.append(_api_code("own_bids", error))
-            for draft in unknown:
+            # The others may still settle by themselves; nothing to look at yet.
+            for draft in [draft for draft in unknown if draft.stalled]:
                 done.unconfirmed.append(draft.project_id)
                 if draft.lapsed:
                     self._move(done, draft, DraftStatus.FAILED, Reason.OUTCOME_UNKNOWN)
@@ -235,10 +236,11 @@ def _bid_on(project_id: int, bids: Iterable[Bid]) -> Bid | None:
 
 
 def _can_be_from(draft: OpenDraft, bid: Bid) -> bool:
-    """Whether the claim could have placed this bid: one from before it, retracted
-    perhaps, says nothing about the submit."""
-    claimed_at = draft.claimed_at
-    return claimed_at is None or bid.time_submitted >= (claimed_at - CLOCK_MARGIN).timestamp()
+    """Whether one of the draft's submits could have placed this bid: one from before
+    the approval, retracted perhaps, says nothing about them. Not measured from the
+    claim, since a retry has a new one and the first submit's bid may show up late."""
+    approved_at = draft.approved_at
+    return approved_at is None or bid.time_submitted >= (approved_at - CLOCK_MARGIN).timestamp()
 
 
 def _api_code(call: str, error: FreelancerApiError) -> str:
