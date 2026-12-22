@@ -46,7 +46,7 @@ VIEW = CardView(
     amount=Decimal("7019.85"),
     period_days=5,
     floor=Decimal("7019.85"),
-    floor_verified=True,
+    policy_verified=True,
     adjusted=True,
     risks=("scope: site may block scraping",),
     injection_signals=(),
@@ -127,7 +127,7 @@ def test_the_worst_case_card_fits_and_keeps_every_fact(note: StatusNote | None) 
         hours_high=Decimal(10_000),
         amount=Decimal("10000000.00"),
         floor=Decimal("10000000.00"),
-        floor_verified=False,
+        policy_verified=False,
         injection_flag=True,
         period_days=365,
         risks=(long,) * 15,
@@ -153,7 +153,7 @@ def test_the_worst_case_card_fits_and_keeps_every_fact(note: StatusNote | None) 
     assert lines[4] == "Estimated worth: 10,000,000.00 to 10,000,000.00 INR (10000 to 10000 h)"
     assert lines[5] == (
         "Suggested: 10,000,000.00 INR in 365 days | Floor: 10,000,000.00 INR (unverified)"
-        " | Adjusted by policy: yes"
+        " | Adjusted by policy: yes (unverified)"
     )
     assert lines[6].startswith("Risks (15): ")
     signals = ", ".join(signal.value for signal in ALL_SIGNALS)
@@ -274,10 +274,10 @@ def test_a_flag_without_stored_signals_is_still_shown() -> None:
     assert lines_of(flagged)[7] == "Injection signals (1): role_override"
 
 
-def test_a_floor_written_outside_the_runner_is_marked_unverified() -> None:
-    assert lines_of(replace(VIEW, floor_verified=False))[5] == (
+def test_policy_figures_written_outside_the_runner_are_marked_unverified() -> None:
+    assert lines_of(replace(VIEW, policy_verified=False))[5] == (
         "Suggested: 7,019.85 INR in 5 days | Floor: 7,019.85 INR (unverified) | "
-        "Adjusted by policy: yes"
+        "Adjusted by policy: yes (unverified)"
     )
 
 

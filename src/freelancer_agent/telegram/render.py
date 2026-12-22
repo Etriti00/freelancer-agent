@@ -90,8 +90,9 @@ class CardView:
     has no analysis (an MCP draft, or one whose analysis was purged): the card
     then says so instead of showing empty, clean looking lists.
     ``injection_flag`` is the draft's own flag, shown even without signals.
-    ``floor_verified`` is false when the floor was written outside the trust
-    boundary (an MCP revision). ``budget_max`` is None for an open budget.
+    ``policy_verified`` is false when the floor and the adjustments were
+    written outside the trust boundary (an MCP revision). ``budget_max`` is None
+    for an open budget.
     """
 
     project_id: int
@@ -111,7 +112,7 @@ class CardView:
     amount: Decimal
     period_days: int
     floor: Decimal
-    floor_verified: bool
+    policy_verified: bool
     adjusted: bool
     risks: tuple[str, ...] | None
     injection_signals: tuple[InjectionSignal, ...] | None
@@ -193,7 +194,7 @@ def _lines(view: CardView) -> list[_Line]:
     avg = "no average" if view.bid_avg is None else f"avg {_money(view.bid_avg)} {cur}"
     kind = "hourly rate" if view.project_type == "hourly" else "fixed"
     fit = NOT_ANALYSED if view.fit_score is None else f"{view.fit_score}/100"
-    floor_note = "" if view.floor_verified else " (unverified)"
+    policy_note = "" if view.policy_verified else " (unverified)"
     budget = (
         f"from {_money(view.budget_min)}"
         if view.budget_max is None
@@ -212,8 +213,8 @@ def _lines(view: CardView) -> list[_Line]:
         _Line(_worth(view)),
         _Line(
             f"Suggested: {_money(view.amount)} {cur} in {view.period_days} days | "
-            f"Floor: {_money(view.floor)} {cur}{floor_note} | "
-            f"Adjusted by policy: {_yes(view.adjusted)}"
+            f"Floor: {_money(view.floor)} {cur}{policy_note} | "
+            f"Adjusted by policy: {_yes(view.adjusted)}{policy_note}"
         ),
         risks,
         _Line(_signals(view)),
