@@ -75,7 +75,7 @@ def test_a_malformed_repository_is_refused_up_front(repository: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "token", ["", "  ", "two parts", "line\nbreak", "ghs_\u00a0x", "ghs_\u200b"]
+    "token", ["", "  ", "two parts", "line\nbreak", "ghs_\u00a0x", "ghs_\u200b", "ghs_\u00e9"]
 )
 def test_a_malformed_token_is_refused_up_front_without_showing_it(token: str) -> None:
     with pytest.raises(ConfigError, match="github_token") as caught:
