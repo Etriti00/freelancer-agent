@@ -430,12 +430,12 @@ class TestLaptopRole:
     @pytest.mark.parametrize(
         ("setup", "target"),
         [
-            ("awaiting_approval", "rejected"),  # an allowed edge, but not a cancel
+            ("awaiting_approval", "rejected"),
             ("awaiting_approval", "expired"),
-            ("approved", "cancelled"),  # a cancel, but no longer waiting
+            ("approved", "cancelled"),
         ],
     )
-    def test_the_laptop_only_cancels_its_own_waiting_drafts(
+    def test_the_laptop_cannot_move_its_own_drafts(
         self, db: Conn, ids: Ids, setup: str, target: str
     ) -> None:
         own = new_draft(db, ids.project(db), source="mcp")
@@ -446,20 +446,18 @@ class TestLaptopRole:
         as_role(db, "fa_mcp")
         assert (
             refusal(db, "UPDATE drafts SET status = %s WHERE id = %s", (target, own))
-            == "draft_laptop_cancel_only"
+            == "InsufficientPrivilege"
         )
 
-    def test_the_laptop_cannot_cancel_runner_drafts_but_can_cancel_its_own(
-        self, db: Conn, ids: Ids
-    ) -> None:
+    def test_the_laptop_cancels_neither_runner_drafts_nor_its_own(self, db: Conn, ids: Ids) -> None:
         own = new_draft(db, ids.project(db), source="mcp")
         runner = new_draft(db, ids.project(db))
         as_role(db, "fa_mcp")
-        assert (
-            refusal(db, "UPDATE drafts SET status = 'cancelled' WHERE id = %s", (runner,))
-            == "draft_laptop_cancel_only"
-        )
-        db.execute("UPDATE drafts SET status = 'cancelled' WHERE id = %s", (own,))
+        for draft in (runner, own):
+            assert (
+                refusal(db, "UPDATE drafts SET status = 'cancelled' WHERE id = %s", (draft,))
+                == "InsufficientPrivilege"
+            )
 
     def test_the_laptop_cannot_rewrite_a_draft_without_changing_it(
         self, db: Conn, ids: Ids
@@ -470,7 +468,7 @@ class TestLaptopRole:
         as_role(db, "fa_mcp")
         assert (
             refusal(db, "UPDATE drafts SET status = status WHERE id = %s", (runner,))
-            == "draft_laptop_cancel_only"
+            == "InsufficientPrivilege"
         )
 
 
@@ -504,6 +502,14 @@ class TestRealRoles:
         approve(db, draft, rev=2, content_hash=HASH_2)
         set_status(db, draft, "approved")
 
+    def age_claim(self, db: Conn, draft: str) -> None:
+        reset_role(db)
+        db.execute(
+            "UPDATE drafts SET claimed_at = claimed_at - interval '10 minutes' WHERE id = %s",
+            (draft,),
+        )
+        as_role(db, "fa_drafter")
+
     def test_runner_claims_submits_and_recovers(self, db: Conn, ids: Ids) -> None:
         draft = draft_in(db, ids, "approved")
         as_role(db, "fa_drafter")
@@ -513,8 +519,10 @@ class TestRealRoles:
             (draft,),
         )
         set_status(db, draft, "submit_unknown")
+        self.age_claim(db, draft)
         set_status(db, draft, "approved", bump_recoveries=True)  # needs SELECT on approvals
         set_status(db, draft, "submitting")
+        self.age_claim(db, draft)
         set_status(db, draft, "approved")  # kill switch release
         set_status(db, draft, "submitting")
         db.execute(
@@ -609,7 +617,7 @@ def refused_with(blocked: Blocked) -> str | None:
 
 class TestRaces:
     def setup_draft(self, url: str, project: int) -> str:
-        with psycopg.connect(url, autocommit=True) as conn:
+        with psycopg.connect(url) as conn:
             insert_project(conn, project)
             draft = new_draft(conn, project)
             add_revision(conn, draft)
