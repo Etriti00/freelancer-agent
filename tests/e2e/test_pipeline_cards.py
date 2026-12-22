@@ -491,11 +491,10 @@ class TestPendingPass:
         shown = new_draft(repo)
         service(repo, telegram_stub, sleeps).show(shown)
         waiting = [mcp_draft(repo, db, project_id=project_id) for project_id in (41, 42)]
-        reset_role(db)
-        insert_draft(db, insert_project(db, 43), status="rejected")
-        as_role(db, "fa_drafter")
+        rejected = mcp_draft(repo, db, project_id=43)
         lapsed = mcp_draft(repo, db, project_id=44)
         reset_role(db)
+        db.execute("UPDATE drafts SET status = 'rejected' WHERE id = %s", (rejected,))
         db.execute(
             "UPDATE drafts SET expires_at = now() - interval '1 second' WHERE id = %s", (lapsed,)
         )
@@ -511,12 +510,43 @@ class TestPendingPass:
     ) -> None:
         # The laptop can insert a draft and never its revision: nothing to show yet.
         reset_role(db)
-        for project_id in (1, 2):
-            insert_draft(db, insert_project(db, project_id), source="mcp")
+        incomplete = [
+            insert_draft(db, insert_project(db, project_id), source="mcp") for project_id in (1, 2)
+        ]
         as_role(db, "fa_drafter")
         complete = mcp_draft(repo, db, project_id=3)
         outcomes = service(repo, telegram_stub, sleeps).show_pending(limit=2)
         assert outcomes == [CardOutcome(complete, CardResult.SENT)]
+        # Their revision may still be on its way, so they wait and expire as usual.
+        waiting = db.execute(
+            "SELECT count(*) FROM drafts WHERE id = ANY(%s::uuid[])"
+            " AND status = 'awaiting_approval'",
+            (incomplete,),
+        ).fetchone()
+        assert waiting == (2,)
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            "UPDATE projects SET title = NULL, purged_at = now() WHERE id = 1",
+            "UPDATE projects SET title = NULL WHERE id = 1",
+        ],
+    )
+    def test_a_draft_on_a_project_without_text_does_not_hold_the_queue(
+        self,
+        repo: Repository,
+        db: Conn,
+        telegram_stub: StubTelegram,
+        sleeps: Sleeps,
+        change: LiteralString,
+    ) -> None:
+        mcp_draft(repo, db, project_id=1)
+        sound = mcp_draft(repo, db, project_id=2)
+        reset_role(db)
+        db.execute(change)
+        as_role(db, "fa_drafter")
+        outcomes = service(repo, telegram_stub, sleeps).show_pending(limit=1)
+        assert outcomes == [CardOutcome(sound, CardResult.SENT)]
 
     @pytest.mark.parametrize("adjustments", ["{}", "null", "5", '"x"'])
     def test_malformed_policy_adjustments_do_not_stop_the_pass(
