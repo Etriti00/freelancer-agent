@@ -177,3 +177,16 @@ def bid_json(project_id: int, *, retracted: bool = False) -> dict[str, Any]:
         "highlighted": False,
         "sealed": False,
     }
+
+
+def client_json(**changes: Any) -> dict[str, Any]:
+    """A client profile shaped like the live API response (many unused fields omitted)."""
+    base: dict[str, Any] = {
+        "id": 555,
+        "username": "acme",
+        "location": {"country": {"code": "in"}},
+        "employer_reputation": {"entire_history": {"overall": 4.87, "reviews": 23}},
+        "status": {"payment_verified": True},
+    }
+    base.update(changes)
+    return base

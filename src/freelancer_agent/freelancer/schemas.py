@@ -10,7 +10,15 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, Strict
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    Strict,
+    ValidationError,
+    ValidatorFunctionWrapHandler,
+    WrapValidator,
+)
 
 # Ids and counts must arrive as JSON integers: "123" or true are rejected.
 Id = Annotated[int, Strict(), Field(gt=0)]
@@ -19,6 +27,49 @@ Count = Annotated[int, Strict(), Field(ge=0)]
 
 class _Response(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
+
+
+def _none_if_invalid(value: object, validate: ValidatorFunctionWrapHandler) -> object:
+    try:
+        return validate(value)
+    except ValidationError:
+        return None
+
+
+# A detail that is nice to have: anything we cannot read counts as not given.
+type _Detail[T] = Annotated[T | None, WrapValidator(_none_if_invalid)]
+
+
+class Country(_Response):
+    code: _Detail[str] = None
+
+
+class Location(_Response):
+    country: _Detail[Country] = None
+
+
+class ReputationHistory(_Response):
+    overall: _Detail[Annotated[Decimal, Field(ge=0, le=5, allow_inf_nan=False)]] = None
+    reviews: _Detail[Count] = None
+
+
+class Reputation(_Response):
+    entire_history: _Detail[ReputationHistory] = None
+
+
+class UserStatus(_Response):
+    payment_verified: _Detail[bool] = None
+
+
+class ClientProfile(_Response):
+    """Only the id is certain: the shape of this answer is not verified yet, and one
+    detail that changed or that a client hides must not stop every draft."""
+
+    id: Id
+    username: _Detail[str] = None
+    location: _Detail[Location] = None
+    employer_reputation: _Detail[Reputation] = None
+    status: _Detail[UserStatus] = None
 
 
 class Currency(_Response):
