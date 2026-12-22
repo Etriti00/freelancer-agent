@@ -48,7 +48,8 @@ API_BASE_URL = "https://api.anthropic.com"
 # The SDK ignores ANTHROPIC_API_KEY when a key is passed; every other variable in
 # its namespace can change where requests go or what is logged.
 ALLOWED_ENV = frozenset({"ANTHROPIC_API_KEY"})
-# The only sign that a rejected request (400) was about its text. An empty credit
+# The only sign that a rejected request (400) was about its text; the wording is from
+# platform.claude.com/docs (Mitigate jailbreaks and prompt injections). An empty credit
 # balance is a 400 too, and that must not count against the project.
 _FILTERED = "content filtering policy"
 _TRUNCATED = frozenset({"max_tokens", "model_context_window_exceeded"})

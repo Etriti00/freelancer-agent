@@ -588,6 +588,18 @@ class TestModelFailures:
         assert (stage.asked(ANALYST), stage.asked(GENERATOR)) == (1, 0)
         assert set(stage.decisions().values()) == {("new", None)}
 
+    def test_slow_providers_are_not_held_against_a_project(self, stage: Stage) -> None:
+        now = datetime.now(UTC)
+        stage.store(item(1, time_submitted=int(now.timestamp())))
+        for run in range(1, 5):
+
+            def clock(asked: int = run) -> float:
+                return LAST_CALL_S + 1 if stage.asked(ANALYST) == asked else 0.0
+
+            assert stage.run([], now=now, clock=clock).faults == {"llm:run_time": 1}
+        assert stage.decisions() == {1: ("new", None)}
+        assert not stage.repo.runner_events([DRAFT_FAILED], now - timedelta(hours=1))
+
     @pytest.mark.parametrize(
         ("model", "limit", "asked"),
         [

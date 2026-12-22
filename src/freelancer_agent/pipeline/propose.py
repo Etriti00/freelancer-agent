@@ -23,7 +23,7 @@ from freelancer_agent.config import AppConfig
 from freelancer_agent.domain.selection import Candidate, SkipReason, select_for_drafting
 from freelancer_agent.freelancer.client import FreelancerApiError
 from freelancer_agent.freelancer.schemas import ClientProfile, Project
-from freelancer_agent.llm.service import Allowance, LLMService
+from freelancer_agent.llm.service import RUN_TIME, Allowance, LLMService
 from freelancer_agent.llm.types import (
     AllowanceUsedUpError,
     BudgetExceededError,
@@ -289,8 +289,9 @@ class Proposer:
             done.budget_reached = True
         except AllowanceUsedUpError as error:
             tries.cut_off = True
-            if own.lost_replies:
-                done.faults[f"llm:{error.code}"] += 1  # An outage, not the project.
+            if own.lost_replies or error.code == RUN_TIME:
+                # An outage or slow providers, not the project.
+                done.faults[f"llm:{error.code}"] += 1
             else:
                 self._project_failed(run, DRAFT_FAILED, project_id, error, rated.trace_id)
         except LLMUnavailableError as error:

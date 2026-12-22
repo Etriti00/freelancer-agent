@@ -81,6 +81,10 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+# The code of an ``AllowanceUsedUpError`` about time; the other one is about money.
+RUN_TIME = "run_time"
+
+
 @dataclass(frozen=True, slots=True)
 class RoleModel:
     adapter: ProviderAdapter
@@ -116,7 +120,7 @@ class Allowance:
         if self.spent_usd_micros >= self.budget_usd_micros:
             raise AllowanceUsedUpError("run_budget")
         if self.expired():
-            raise AllowanceUsedUpError("run_time")
+            raise AllowanceUsedUpError(RUN_TIME)
 
 
 @dataclass(frozen=True, slots=True)
