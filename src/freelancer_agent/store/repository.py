@@ -114,7 +114,7 @@ class _Failure:
 
 
 # A lock not granted, a statement out of time, a serialization failure, a deadlock; and
-# by class, a value or a constraint (22, 23).
+# by class, a value or a constraint (22, 23), which is also how the triggers refuse.
 _ONE_ROW: Final = frozenset({"55P03", "57014", "40001", "40P01"})
 _BAD_VALUE: Final = frozenset({"22", "23"})
 
@@ -679,7 +679,8 @@ class Repository:
         )
 
     def undecided_projects(self, since: datetime, limit: int) -> list[int]:
-        """Projects submitted since then that no run has decided on yet, newest first.
+        """Projects submitted since then that no run has decided on yet, newest first,
+        without those that have a live bid draft (see ``with_live_draft``).
 
         The watermark moves past them, so this is how a later run finds them again.
         """
@@ -690,6 +691,9 @@ class Repository:
             "list undecided projects",
             lambda: self._db.execute(
                 "SELECT id FROM projects WHERE disposition = 'new' AND purged_at IS NULL"
+                " AND NOT EXISTS (SELECT 1 FROM drafts WHERE project_id = projects.id"
+                " AND kind = 'bid' AND status IN ('awaiting_approval', 'approved',"
+                " 'submitting', 'submit_unknown', 'submitted'))"
                 " AND submitted_at >= %s ORDER BY submitted_at DESC, id DESC LIMIT %s",
                 (since, limit),
             ).fetchall(),
@@ -697,6 +701,23 @@ class Repository:
         return [row[0] for row in rows]
 
     # Bid allowance ---------------------------------------------------------
+
+    def with_live_draft(self, project_ids: Collection[int]) -> set[int]:
+        """Those that can get no draft now, since one of them is live or was sent.
+
+        A project the laptop drafted is still ``new``: that role may not settle it.
+        """
+        rows = self._run(
+            "find live drafts",
+            lambda: self._db.execute(
+                # The same drafts as the index drafts_one_live_bid_per_project_idx.
+                "SELECT project_id FROM drafts WHERE project_id = ANY(%s)"
+                " AND kind = 'bid' AND status IN ('awaiting_approval', 'approved',"
+                " 'submitting', 'submit_unknown', 'submitted')",
+                (list(project_ids),),
+            ).fetchall(),
+        )
+        return {row[0] for row in rows}
 
     def drafts_pending(self) -> int:
         """Bid drafts that may still spend a bid (``BID_SPENDING_STATUSES``)."""

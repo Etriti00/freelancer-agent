@@ -26,6 +26,7 @@ from freelancer_agent.llm.service import RoleModel
 from freelancer_agent.llm.types import Role
 from freelancer_agent.pipeline.propose import STAGE_BUDGET_S, Proposed, Proposer
 from freelancer_agent.store.repository import Repository, StoreError
+from tests.e2e.test_store_guards import add_revision, new_draft
 from tests.fixtures.config_factory import make_config
 from tests.fixtures.freelancer_stub import Reply as ApiReply
 from tests.fixtures.freelancer_stub import StubFreelancer, client_json, project_json
@@ -206,6 +207,11 @@ class TestDrafting:
             ("skipped_filter", "proposal_rejected"),
         ]
 
+    def test_only_so_many_projects_are_tried_for_the_free_slots(self, stage: Stage) -> None:
+        stage.gemini.reply(CRITIC, review("revise"))
+        done = stage.run(stage.store(*(item(n) for n in range(1, 8))), slots=1)
+        assert (done.created, stage.asked(ANALYST)) == ([], 3)
+
 
 class TestFreshData:
     """The project is read again just before the expensive steps."""
@@ -246,6 +252,26 @@ class TestFreshData:
         stage.claude.text(TRIAGE, rating(10))
         assert stage.run(found).skipped == {"conflict": 1}
         assert stage.decisions() == {1: ("rejected", None)}
+
+    @pytest.mark.parametrize("fresh", [True, False])
+    def test_nothing_is_paid_for_a_project_that_has_a_live_draft(
+        self, stage: Stage, fresh: bool
+    ) -> None:
+        """The laptop may not settle a project it drafted, so it stays undecided."""
+        found = stage.store(item(1), item(2))
+        reset_role(stage.db)
+        add_revision(stage.db, new_draft(stage.db, 1, source="mcp"))
+        as_role(stage.db, "fa_drafter")
+        done = stage.run(found if fresh else [])
+        assert (done.triaged, len(done.created), done.skipped) == (1, 1, {})
+        assert stage.decisions() == {1: ("new", None), 2: ("drafted", None)}
+
+    def test_a_project_decided_while_its_draft_was_written_gets_none(self, stage: Stage) -> None:
+        found = stage.store(item(1), item(2))
+        stage.repo.set_disposition(1, Disposition.REJECTED)
+        done = stage.run(found)
+        assert (len(done.created), done.skipped) == (1, {"conflict": 1})
+        assert stage.decisions() == {1: ("rejected", None), 2: ("drafted", None)}
 
 
 class TestClient:
@@ -382,6 +408,13 @@ class TestModelFailures:
         done = stage.run(stage.store(item(1), item(2)), budget=1)
         assert (done.budget_reached, done.triaged, done.created) == (True, 1, [])
         assert stage.asked(ANALYST) == 0
+        assert set(stage.decisions().values()) == {("new", None)}
+
+    def test_a_budget_used_up_in_the_middle_of_a_draft_loses_nothing(self, stage: Stage) -> None:
+        # Two triage calls cost 4000 micros, so one analysis is still allowed.
+        done = stage.run(stage.store(item(1), item(2)), budget=4001)
+        assert (done.budget_reached, done.triaged, done.created) == (True, 2, [])
+        assert (stage.asked(ANALYST), stage.asked(GENERATOR)) == (1, 0)
         assert set(stage.decisions().values()) == {("new", None)}
 
     def test_no_new_project_is_started_after_the_time_limit(self, stage: Stage) -> None:

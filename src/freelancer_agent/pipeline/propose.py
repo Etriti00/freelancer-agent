@@ -145,7 +145,10 @@ class Proposer:
     def _candidates(self, done: Proposed, found: Sequence[Project], now: datetime) -> list[Project]:
         """The newest of ``found``, then leftovers while there is room."""
         limit = self._config.fit.max_triage_per_run
-        chosen = sorted(found, key=lambda p: (-p.time_submitted, p.id))[:limit]
+        # A second draft would be refused, after the models were paid for it.
+        taken = self._repo.with_live_draft([project.id for project in found])
+        free = [project for project in found if project.id not in taken]
+        chosen = sorted(free, key=lambda p: (-p.time_submitted, p.id))[:limit]
         known = {project.id for project in found}
         # Everything found is undecided too, hence the larger question.
         left = self._repo.undecided_projects(now - RETRY_WINDOW, limit + len(known))
