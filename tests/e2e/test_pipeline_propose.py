@@ -511,6 +511,14 @@ class TestModelFailures:
         stage.run(first + stage.store(item(2, **fresh)), slots=1, now=now)
         assert stage.decisions() == {1: ("new", None), 2: ("drafted", None)}
 
+    def test_it_is_also_rated_after_the_others(self, stage: Stage) -> None:
+        found = stage.store(item(1, title="failed before"), item(2, hours=2, title="a new one"))
+        stage.repo.record_audit(TRIAGE_FAILED, project_id=1)
+        stage.run(found)
+        first, second = stage.claude.requests_for(TRIAGE)
+        assert "a new one" in json.dumps(first.body)
+        assert "failed before" in json.dumps(second.body)
+
     def test_failures_are_forgotten_after_a_day(self, stage: Stage) -> None:
         stage.repo.upsert_project(Project.model_validate(item(1)))
         stage.repo.record_audit(DRAFT_FAILED, project_id=1)
@@ -697,7 +705,12 @@ class TestBait:
         assert stage.asked(TRIAGE) == 3
 
     @pytest.mark.parametrize(
-        "changes", [{"budget": {"minimum": 5.0}}, {"budget": {"minimum": 1.0, "maximum": 1e17}}]
+        "changes",
+        [
+            {"budget": {"minimum": 5.0}},
+            {"budget": {"minimum": 1.0, "maximum": 1e17}},
+            {"bid_stats": {"bid_count": 3, "bid_avg": 1e18}},
+        ],
     )
     def test_a_budget_made_unusable_settles_the_project(
         self, stage: Stage, changes: dict[str, Any]
