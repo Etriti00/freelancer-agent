@@ -184,14 +184,21 @@ def discover(
 def _check_systemic(fetched: _Fetched, faults: Counter[str], *, unusable: int) -> None:
     """Fail the run, holding the watermark, instead of skipping nearly everything.
 
-    Refusals by the API schema and by the database count together, against every
-    project that was fine, already decided ones included.
+    The database only sees projects inside the window, so its refusals are judged
+    against those. An entry the API schema refused has no readable submit time, so
+    all refusals together are judged against every project read. A project decided
+    before counts as good in both.
     """
-    refused = fetched.rejected + faults.total()
-    good = fetched.readable - unusable
-    if refused >= _MIN_SYSTEMIC and refused > good:
-        codes = sorted(faults) + (["schema"] if fetched.rejected else [])
-        raise SystemicFaultError(f"{refused} projects refused, {good} usable ({', '.join(codes)})")
+    codes = sorted(faults) + (["schema"] if fetched.rejected else [])
+    for refused, judged in (
+        (faults.total(), len(fetched.projects)),
+        (faults.total() + fetched.rejected, fetched.readable),
+    ):
+        good = judged - unusable
+        if refused >= _MIN_SYSTEMIC and refused > good:
+            raise SystemicFaultError(
+                f"{refused} projects refused, {good} usable ({', '.join(codes)})"
+            )
 
 
 def _fetch(reader: DiscoveryReader, config: AppConfig, since: datetime) -> _Fetched:

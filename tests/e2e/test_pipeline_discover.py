@@ -259,6 +259,35 @@ class TestFiltering:
         ):
             run(client, repo)
 
+    @pytest.mark.parametrize(("usable", "fails"), [(2, True), (3, False)])
+    def test_projects_older_than_the_window_do_not_hide_database_refusals(
+        self,
+        client: FreelancerClient,
+        freelancer_stub: StubFreelancer,
+        repo: Repository,
+        usable: int,
+        fails: bool,
+    ) -> None:
+        huge = [{"id": 2**40, "name": "x"}]
+        refused = [item(n, jobs=huge) for n in (1, 2, 3)]
+        good = [item(n) for n in range(4, 4 + usable)]
+        older = [item(n, minutes=2000) for n in range(10, 30)]
+        freelancer_stub.reply(SEARCH, page(*refused, *good, *older))
+        if fails:
+            with pytest.raises(SystemicFaultError, match="3 projects refused, 2 usable"):
+                run(client, repo)
+        else:
+            assert len(ids(run(client, repo))) == usable
+
+    def test_a_few_odd_entries_do_not_fail_a_quiet_window(
+        self, client: FreelancerClient, freelancer_stub: StubFreelancer, repo: Repository
+    ) -> None:
+        odd = [item(n, type="contest") for n in (1, 2, 3)]
+        older = [item(n, minutes=2000) for n in range(10, 30)]
+        freelancer_stub.reply(SEARCH, page(*odd, item(4), *older))
+        found = run(client, repo)
+        assert (ids(found), found.rejected) == ([4], 3)
+
     def test_projects_decided_before_count_as_usable(
         self, client: FreelancerClient, freelancer_stub: StubFreelancer, repo: Repository
     ) -> None:
@@ -342,7 +371,8 @@ class TestWindow:
         after = listing[6:]  # more left than the pages overlap, so 101 is never seen
         freelancer_stub.reply(SEARCH, page(*listing[:100]), page(*after[95:195]))
         found = run(client, repo)
-        assert (101 in ids(found), found.capped, found.watermark) == (False, False, None)
+        assert offsets(freelancer_stub) == [("0", "100"), ("95", "100")]
+        assert (found.capped, found.watermark) == (False, None)
 
     def test_a_capped_fetch_within_the_overlap_is_capped_again(
         self, client: FreelancerClient, freelancer_stub: StubFreelancer, repo: Repository
@@ -359,9 +389,7 @@ class TestWindow:
         self, client: FreelancerClient, freelancer_stub: StubFreelancer, repo: Repository
     ) -> None:
         huge = [{"id": 2**40, "name": "x"}]
-        freelancer_stub.reply(
-            SEARCH, page(item(1, minutes=1, jobs=huge), item(2, minutes=30)), page()
-        )
+        freelancer_stub.reply(SEARCH, page(item(1, minutes=1, jobs=huge), item(2, minutes=30)))
         assert run(client, repo).watermark == NOW - timedelta(minutes=30)
 
     def test_unordered_results_are_read_to_the_cap_and_hold_the_watermark(
