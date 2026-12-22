@@ -34,6 +34,8 @@ class SkipReason(StrEnum):
     LANGUAGE = "language"
     UNSUPPORTED_CURRENCY = "unsupported_currency"
     EXCLUDED_COUNTRY = "excluded_country"
+    # Some countries are excluded and the client does not show one.
+    UNKNOWN_COUNTRY = "unknown_country"
     NO_SKILL_OVERLAP = "no_skill_overlap"
     TOO_MANY_BIDS = "too_many_bids"
     BUDGET_BELOW_MIN = "budget_below_min"

@@ -90,6 +90,12 @@ class BudgetExceededError(LLMError):
 class LLMUnavailableError(LLMError):
     """Every attempt on the role and its fallback failed."""
 
+    def __init__(self, code: str, *, answered: bool = False) -> None:
+        super().__init__(code)
+        # A model did reply, but refused or gave nothing usable: that is about this
+        # request, not about the provider being down.
+        self.answered = answered
+
 
 @dataclass(frozen=True, slots=True)
 class Usage:

@@ -627,6 +627,49 @@ class Repository:
         if updated != 1:
             raise LookupError(f"project {project_id} is not stored")
 
+    def decide_project(
+        self, project_id: int, disposition: Disposition, skip_reason: SkipReason | None = None
+    ) -> bool:
+        """Like ``set_disposition``, but only for a project nobody decided on yet.
+
+        False when it is no longer ``new``: that decision stands.
+        """
+        if skip_reason is not None and disposition not in _SKIPPED:
+            raise ValueError("a skip reason belongs only to a skipped disposition")
+        return self._run(
+            "decide project",
+            lambda: (
+                self._db.execute(
+                    "UPDATE projects SET disposition = %s, skip_reason = %s"
+                    " WHERE id = %s AND disposition = 'new'",
+                    (
+                        disposition.value,
+                        None if skip_reason is None else skip_reason.value,
+                        project_id,
+                    ),
+                ).rowcount
+                == 1
+            ),
+        )
+
+    def undecided_projects(self, since: datetime, limit: int) -> list[int]:
+        """Projects submitted since then that no run has decided on yet, newest first.
+
+        The watermark moves past them, so this is how a later run finds them again.
+        """
+        _require_aware(since, "since")
+        if limit <= 0:
+            raise ValueError("the limit must be positive")
+        rows = self._run(
+            "list undecided projects",
+            lambda: self._db.execute(
+                "SELECT id FROM projects WHERE disposition = 'new' AND purged_at IS NULL"
+                " AND submitted_at >= %s ORDER BY submitted_at DESC, id DESC LIMIT %s",
+                (since, limit),
+            ).fetchall(),
+        )
+        return [row[0] for row in rows]
+
     # Bid allowance ---------------------------------------------------------
 
     def drafts_pending(self) -> int:

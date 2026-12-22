@@ -178,7 +178,10 @@ class FreelancerClient:
             f"projects/0.1/projects/{_positive_id(project_id)}/",
             [("full_description", "true"), ("job_details", "true")],
         )
-        return _parse(Project, result)
+        project = _parse(Project, result)
+        if project.id != project_id:
+            raise FreelancerApiError(f"asked for project {project_id}, got {project.id}")
+        return project
 
     def get_client(self, client_id: int) -> ClientProfile:
         """A client's public profile, with country, reputation and payment status."""

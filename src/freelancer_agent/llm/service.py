@@ -160,12 +160,14 @@ class LLMService:
         json_schema = json_schema_for(schema)
         call = _Call(system, user, schema, json_schema, declared_fields(json_schema), context)
         last_code = "no_attempt"
+        answered = False
         for target in chain:
             outcome = self._run(target, call)
             if not isinstance(outcome, LLMError):
                 return outcome
             last_code = outcome.code
-        raise LLMUnavailableError(f"unavailable:{last_code}"[:64])
+            answered = outcome.usage is not None or isinstance(outcome, SchemaError)
+        raise LLMUnavailableError(f"unavailable:{last_code}"[:64], answered=answered)
 
     def _run[T: BaseModel](self, role: Role, call: _Call[T]) -> LLMResult[T] | LLMError:
         model = self._roles[role]
