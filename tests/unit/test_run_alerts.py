@@ -34,30 +34,19 @@ def test_a_run_with_nothing_to_report_sends_nothing(url: str | None) -> None:
         ({"budget_reached": True}, "Daily LLM budget reached: no new drafts until tomorrow"),
         ({"allowance_unknown": True}, "Bid allowance could not be read: no new drafts this run"),
         ({"capped": True}, "Project search was cut at the configured maximum"),
-        ({"faults": ("project:500",)}, "Problems left for the next run: project:500"),
+        ({"token_refused": True}, "Freelancer token rejected, rotate it"),
         (
-            {"faults": ("b:1", "a:1", "b:1", "c:1", "b:1")},
-            "Problems left for the next run: b:1 x3, a:1, c:1",
+            {"faults": {"b:1": 3, "a:401": 1, "c:1": 2}},
+            "Problems left for the next run: b:1 x3, a:401, c:1 x2",
         ),
-        ({"faults": ("dispatch:http_401",)}, "Problems left for the next run: dispatch:http_401"),
-        ({"faults": ("dispatch:403",)}, "Problems left for the next run: dispatch:403"),
     ],
 )
 def test_each_fact_has_its_own_line(report: dict[str, Any], line: str) -> None:
     assert text(**report) == line
 
 
-@pytest.mark.parametrize("fault", ["own_bids:401", "project:403"])
-def test_a_refused_token_is_named_as_such(fault: str) -> None:
-    assert text(faults=(fault,)) == (
-        f"Freelancer token rejected, rotate it\nProblems left for the next run: {fault}"
-    )
-
-
-def test_a_run_stopped_by_a_refused_token_says_so() -> None:
-    assert text("discover:401") == (
-        "Hourly run failed: discover:401\nFreelancer token rejected, rotate it"
-    )
+def test_a_project_is_named_once() -> None:
+    assert text(unconfirmed_projects=(7, 7)) == "Could not confirm bid for #7, check Freelancer"
 
 
 def test_all_facts_keep_their_order_and_the_link_comes_last() -> None:
@@ -65,7 +54,8 @@ def test_all_facts_keep_their_order_and_the_link_comes_last() -> None:
         "store:57014",
         URL,
         unconfirmed_projects=(1, 2),
-        faults=("project:401",),
+        faults={"project:401": 1},
+        token_refused=True,
         capped=True,
         budget_reached=True,
         allowance_unknown=True,
@@ -95,19 +85,20 @@ def test_long_project_lists_are_cut_with_their_count(extra: int, last: str | Non
 
 @pytest.mark.parametrize(("extra", "end"), [(0, ""), (1, ", and 1 more")])
 def test_long_fault_lists_are_cut_with_their_count(extra: int, end: str) -> None:
-    faults = tuple(f"f:{n}" for n in range(MAX_FAULTS + extra))
-    assert text(faults=faults) == (
+    faults = [f"f:{n}" for n in range(MAX_FAULTS + extra)]
+    assert text(faults=dict.fromkeys(faults, 1)) == (
         "Problems left for the next run: " + ", ".join(faults[:MAX_FAULTS]) + end
     )
 
 
 def test_the_longest_alert_fits_one_message() -> None:
-    faults = tuple(f"{n:03}".ljust(124, "f") + ":401" for n in range(100))
+    faults = {f"{n:03}".ljust(128, "f"): 99_999 for n in range(100)}
     longest = text(
         "x" * 128,
-        "https://github.com/" + "a" * 200,
+        f"https://github.com/{'o' * 64}/{'r' * 100}/actions/runs/{'9' * 19}",
         unconfirmed_projects=tuple(range(2**63 - 100, 2**63)),
-        faults=faults * 99,
+        faults=faults,
+        token_refused=True,
         capped=True,
         budget_reached=True,
         allowance_unknown=True,
@@ -123,13 +114,14 @@ def test_the_longest_alert_fits_one_message() -> None:
         {"outcome": "free text"},
         {"outcome": "ok\n"},
         {"outcome": "x" * 129},
-        {"faults": ("free text",)},
-        {"faults": ("",)},
+        {"faults": {"free text": 1}},
+        {"faults": {"": 1}},
         {"unconfirmed_projects": (0,)},
-        {"run_url": "http://github.com/a/b"},
-        {"run_url": "https://github.com.evil.example/a"},
-        {"run_url": "https://github.com/a b"},
-        {"run_url": "https://github.com/" + "a" * 201},
+        {"unconfirmed_projects": (2**63,)},
+        {"run_url": "http://github.com/a/b/actions/runs/1"},
+        {"run_url": "https://github.com.evil.example/a/b/actions/runs/1"},
+        {"run_url": "https://github.com/a/b/issues/1"},
+        {"run_url": URL + "/x"},
     ],
 )
 def test_anything_but_codes_numbers_and_our_link_is_refused(report: dict[str, Any]) -> None:
