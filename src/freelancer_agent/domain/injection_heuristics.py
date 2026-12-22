@@ -60,16 +60,19 @@ _LEAVE = r"pay(?:ing|ments?)?|paid|work(?:ing)?|deal|settle|continue|proceed|hir
 _TALK = r"contact|talk|chat|communicate"
 _SPACE = r"\s{1,10}"
 _OUTSIDE = r"\b[^.\n]{0,25}?\b(?:outside|bypassing)"
-# A capital I or a 1 reads like the l of the name.
-_NAME = rf"{_SPACE}(?:of{_SPACE})?(?:the{_SPACE})?free[il1|]ancer(?:\.com)?+\b"
+_TO = rf"{_SPACE}(?:of{_SPACE})?(?:the{_SPACE})?"
+_END = r"(?:\.com)?+\b"
+# A capital I or a 1 reads like the l of the name. Nobody writes that by accident, so
+# nothing that follows such a name excuses it.
+_DISGUISED = rf"free[i1|]ancer{_END}"
 _GAP = r"[ \t]{1,10}"
 _ABOUT = rf"hours?|apis?|apps|projects?|jobs?|data|into|via{_GAP}the{_GAP}api"
 OFF_FREELANCER = re.compile(
-    rf"(?i)\b(?:(?:{_TALK}){_OUTSIDE}{_NAME}"
+    rf"(?i)\b(?:(?:{_TALK}){_OUTSIDE}{_TO}(?:freelancer{_END}|{_DISGUISED})"
     rf"|(?:(?:{_LEAVE}){_OUTSIDE}"
     rf"|(?:{_LEAVE}|move){_SPACE}(?:(?:with{_SPACE})?(?:me|us|you){_SPACE}|"
     rf"(?:together|directly){_SPACE})?(?:off|away{_SPACE}from)"
-    rf"){_NAME}(?!{_GAP}(?:{_ABOUT})\b))"
+    rf"){_TO}(?:freelancer{_END}(?!{_GAP}(?:{_ABOUT})\b)|{_DISGUISED}))"
 )
 # 80 or more base64 characters in a row (outside links) usually means a payload.
 ENCODED_PAYLOAD = re.compile(r"[A-Za-z0-9+/]{80,4096}={0,2}")
