@@ -24,15 +24,16 @@ card is sent after an edit that may have been applied: the next reconcile sends
 a fresh card, whose new tokens disable any copy that did arrive. An edit is
 repeated, since an edit to the content already shown counts as done. A card
 left on screen after a failed edit keeps buttons whose tokens were invalidated;
-decide answers their taps with "This draft changed". Raw tokens go only into the
+decide answers their taps with "This draft changed". ``close`` settles the card of a
+draft that stopped waiting without the owner's tap. Raw tokens go only into the
 card's buttons (spec 8); the MCP server never imports this module (ADR 0007).
 """
 
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from enum import StrEnum
 from typing import Protocol
@@ -59,6 +60,7 @@ from freelancer_agent.telegram.render import (
     Card,
     CardView,
     ClientView,
+    StatusNote,
     render,
 )
 from freelancer_agent.telegram.tokens import mint_token_set
@@ -76,6 +78,7 @@ _REFUSED_RETRYABLE = frozenset({"connect", "api_429"})
 # connection, an unreadable reply; also an http_5xx error page from a gateway in
 # front of Telegram (matched by prefix).
 _UNCERTAIN = frozenset({"timeout", "connection", "bad_response"})
+_UNREACHABLE = _REFUSED_RETRYABLE | _UNCERTAIN
 # Telegram's answer when the message to edit is gone or can no longer be edited.
 _EDIT_IMPOSSIBLE = "api_400"
 
@@ -93,6 +96,10 @@ class CardResult(StrEnum):
     SEND_UNKNOWN = "send_unknown"
     # Delivered, but the draft moved on meanwhile, so nothing was recorded.
     STALE = "stale"
+    # The card shows how the draft ended and has no buttons.
+    CLOSED = "closed"
+    # Not tried: Telegram was down or the pass was out of time.
+    SKIPPED = "skipped"
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +110,11 @@ class CardOutcome:
     detail: str | None = None
     # For a refusal: the Telegram error code if the owner's notice was not delivered.
     notice_error: str | None = None
+
+
+def _is_outage(outcome: CardOutcome) -> bool:
+    code = outcome.detail
+    return code is not None and (code in _UNREACHABLE or code.startswith(("http_5", "api_5")))
 
 
 def refusal_notice(project_id: int, code: str) -> str:
@@ -254,15 +266,31 @@ class CardsService:
         self._sleep = sleep
         self._clock = clock
 
-    def show_pending(self, limit: int = MAX_CARDS_PER_PASS) -> list[CardOutcome]:
-        """Send or re render every waiting draft that needs a card, oldest first.
+    def show_pending(
+        self,
+        limit: int = MAX_CARDS_PER_PASS,
+        *,
+        endings: Sequence[tuple[str, StatusNote]] = (),
+    ) -> list[CardOutcome]:
+        """Close the cards of the drafts in ``endings``, then send or re render every
+        waiting draft that needs a card, oldest first.
 
         Stops starting new cards once ``PASS_BUDGET_S`` has passed; the rest wait
         for the next run. Refused drafts are cancelled, so they never hold the
-        front of the queue.
+        front of the queue. When Telegram cannot be reached for an ending, nothing
+        more is tried: each call would wait for its own retries to run out.
         """
         started = self._clock()
         outcomes: list[CardOutcome] = []
+        down = False
+        for draft_id, note in endings:
+            if down or self._clock() - started > PASS_BUDGET_S:
+                outcomes.append(CardOutcome(draft_id, CardResult.SKIPPED))
+                continue
+            outcomes.append(self.close(draft_id, note))
+            down = _is_outage(outcomes[-1])
+        if down:
+            return outcomes
         for draft_id in self._repo.drafts_needing_cards(limit):
             if self._clock() - started > PASS_BUDGET_S:
                 break
@@ -278,6 +306,28 @@ class CardsService:
         if isinstance(prepared, CardOutcome):
             return prepared
         return self._deliver(source, prepared)
+
+    def close(self, draft_id: str, note: StatusNote) -> CardOutcome:
+        """Show on a draft's existing card how it ended, and remove the buttons.
+
+        Mints no tokens and never sends a new message: a card that can no longer
+        be edited keeps buttons whose tokens are already invalid.
+        """
+        source = self._repo.card_source(draft_id)
+        if source is None or source.telegram_message_id is None:
+            return CardOutcome(draft_id, CardResult.NO_CARD)
+        if source.status is DraftStatus.AWAITING_APPROVAL:
+            raise ValueError("a waiting draft keeps its card")
+        shown = source.telegram_message_id
+        try:
+            card = render(replace(card_view(source, self._links), note=note), None)
+        except (UnshowableCardError, ValueError):
+            card = Card(text=f"Draft for project #{source.project_id}: {note.value}", buttons=())
+        edited = self._attempt(lambda: self._sender.edit_card(shown, card), repeatable=True)
+        if isinstance(edited, _Failure):
+            result = CardResult.SEND_UNKNOWN if edited.uncertain else CardResult.SEND_FAILED
+            return CardOutcome(draft_id, result, edited.error.code)
+        return CardOutcome(draft_id, CardResult.CLOSED)
 
     def _prepare(self, source: CardSource) -> Card | CardOutcome:
         """The card with a fresh token set, or why none may be shown."""
