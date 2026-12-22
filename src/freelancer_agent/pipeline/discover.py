@@ -44,7 +44,8 @@ WATERMARK_OVERLAP: Final = timedelta(minutes=15)
 FIRST_RUN_WINDOW: Final = timedelta(hours=24)
 PAGE_SIZE: Final = 100
 # Pages overlap, so projects that leave the listing between two requests (awarded
-# or closed) do not shift unread ones past the next offset.
+# or closed) do not shift unread ones past the next offset. If more left than that,
+# the pages share no project and the watermark is held.
 PAGE_OVERLAP: Final = 5
 
 # Counted in ``Discovery.skipped`` next to the ``SkipReason`` values, but never
@@ -100,17 +101,21 @@ class Discovery:
     rejected: int
     capped: bool
     # Where the watermark may move once every candidate is processed or can be
-    # found again in the store; None when nothing was found or the fetch was
-    # capped without being newest first.
+    # found again in the store; None when nothing usable was found, when projects
+    # may have slipped between two pages, or when the fetch was capped without
+    # being newest first.
     watermark: datetime | None
 
 
 @dataclass(frozen=True, slots=True)
 class _Fetched:
     projects: list[Project]
+    # Readable projects, those outside the window included, like ``rejected``.
+    readable: int
     rejected: int
     capped: bool
-    newest_first: bool
+    # Nothing newer than the oldest project read can have been missed.
+    settled: bool
 
 
 def bid_allowance(reader: DiscoveryReader, config: AppConfig, now: datetime) -> BidAllowance:
@@ -141,9 +146,10 @@ def discover(
     candidates: list[Project] = []
     skipped: Counter[str] = Counter()
     faults: Counter[str] = Counter()
-    stored = 0
+    newest: int | None = None
     for project in projects:
         if not runner_may_draft(known.get(project.id)):
+            newest = max(newest or 0, project.time_submitted)
             continue
         try:
             reason = _decide(repo, project, config, already_bid=project.id in already_bid)
@@ -154,13 +160,13 @@ def discover(
             faults[f"{error.sqlstate}:{error.constraint or error.column or ''}"] += 1
             skipped[UNUSABLE] += 1
             continue
-        stored += reason != UNUSABLE
+        if reason != UNUSABLE:
+            newest = max(newest or 0, project.time_submitted)
         if reason is None:
             candidates.append(project)
         else:
             skipped[reason] += 1
-    _check_systemic(faults.total(), stored, ", ".join(sorted(faults)))
-    newest = max((project.time_submitted for project in projects), default=None)
+    _check_systemic(fetched, faults, unusable=skipped[UNUSABLE])
     return Discovery(
         candidates=tuple(candidates),
         seen=len(projects),
@@ -170,15 +176,22 @@ def discover(
         capped=fetched.capped,
         # A submit time in the future would hide every project posted until then.
         watermark=None
-        if newest is None or (fetched.capped and not fetched.newest_first)
+        if newest is None or not fetched.settled
         else datetime.fromtimestamp(min(newest, now.timestamp()), UTC),
     )
 
 
-def _check_systemic(refused: int, good: int, codes: str) -> None:
-    """Fail the run, holding the watermark, instead of skipping nearly everything."""
+def _check_systemic(fetched: _Fetched, faults: Counter[str], *, unusable: int) -> None:
+    """Fail the run, holding the watermark, instead of skipping nearly everything.
+
+    Refusals by the API schema and by the database count together, against every
+    project that was fine, already decided ones included.
+    """
+    refused = fetched.rejected + faults.total()
+    good = fetched.readable - unusable
     if refused >= _MIN_SYSTEMIC and refused > good:
-        raise SystemicFaultError(f"{refused} projects refused, {good} usable ({codes})")
+        codes = sorted(faults) + (["schema"] if fetched.rejected else [])
+        raise SystemicFaultError(f"{refused} projects refused, {good} usable ({', '.join(codes)})")
 
 
 def _fetch(reader: DiscoveryReader, config: AppConfig, since: datetime) -> _Fetched:
@@ -188,6 +201,7 @@ def _fetch(reader: DiscoveryReader, config: AppConfig, since: datetime) -> _Fetc
     found: list[Project] = []
     seen: set[int] = set()
     newest_first = True
+    joined = True
     previous: int | None = None
     rejected = 0
     offset = 0
@@ -197,6 +211,7 @@ def _fetch(reader: DiscoveryReader, config: AppConfig, since: datetime) -> _Fetc
             skill_ids=config.discovery.skill_ids, limit=limit, offset=offset
         )
         rejected += page.rejected
+        joined = joined and (offset == 0 or any(p.id in seen for p in page.projects))
         for project in page.projects:
             # The overlap, and projects posted during the fetch, repeat some.
             if project.id in seen:
@@ -210,8 +225,13 @@ def _fetch(reader: DiscoveryReader, config: AppConfig, since: datetime) -> _Fetc
         past_the_window = newest_first and previous is not None and previous < start
         complete = len(page.projects) + page.rejected < limit or past_the_window
         if complete or offset + limit >= cap:
-            _check_systemic(rejected, len(seen), "schema")
-            return _Fetched(found, rejected, capped=not complete, newest_first=newest_first)
+            return _Fetched(
+                found,
+                readable=len(seen),
+                rejected=rejected,
+                capped=not complete,
+                settled=joined and (complete or newest_first),
+            )
         offset += limit - PAGE_OVERLAP
 
 

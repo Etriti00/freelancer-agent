@@ -248,6 +248,31 @@ class TestFiltering:
         with pytest.raises(SystemicFaultError, match="schema"):
             run(client, repo)
 
+    def test_api_and_database_refusals_count_together(
+        self, client: FreelancerClient, freelancer_stub: StubFreelancer, repo: Repository
+    ) -> None:
+        huge = [{"id": 2**40, "name": "x"}]
+        odd = [item(1, type="contest"), item(2, type="contest"), item(3, jobs=huge)]
+        freelancer_stub.reply(SEARCH, page(*odd, item(4), item(5)))
+        with pytest.raises(
+            SystemicFaultError, match=r"3 projects refused, 2 usable \(22003.*schema"
+        ):
+            run(client, repo)
+
+    def test_projects_decided_before_count_as_usable(
+        self, client: FreelancerClient, freelancer_stub: StubFreelancer, repo: Repository
+    ) -> None:
+        decided = [item(n) for n in (1, 2, 3)]
+        freelancer_stub.reply(SEARCH, page(*decided))
+        run(client, repo)
+        for project_id in (1, 2, 3):
+            repo.set_disposition(project_id, Disposition.REJECTED)
+        huge = [{"id": 2**40, "name": "x"}]
+        refused = [item(n, jobs=huge) for n in (4, 5, 6)]
+        freelancer_stub.reply(SEARCH, page(*decided, *refused, item(7)))
+        found = run(client, repo)
+        assert (ids(found), sum(found.faults.values())) == ([7], 3)
+
     def test_a_database_fault_is_not_mistaken_for_a_bad_project(
         self, client: FreelancerClient, freelancer_stub: StubFreelancer, repo: Repository, db: Conn
     ) -> None:
@@ -309,6 +334,35 @@ class TestWindow:
         after = listing[1:]  # the first one was awarded after page one was read
         freelancer_stub.reply(SEARCH, page(*listing[:100]), page(*after[95:195]))
         assert ids(run(client, repo)) == list(range(1, 151))
+
+    def test_a_gap_between_pages_holds_the_watermark(
+        self, client: FreelancerClient, freelancer_stub: StubFreelancer, repo: Repository
+    ) -> None:
+        listing = [item(n, minutes=n) for n in range(1, 151)]
+        after = listing[6:]  # more left than the pages overlap, so 101 is never seen
+        freelancer_stub.reply(SEARCH, page(*listing[:100]), page(*after[95:195]))
+        found = run(client, repo)
+        assert (101 in ids(found), found.capped, found.watermark) == (False, False, None)
+
+    def test_a_capped_fetch_within_the_overlap_is_capped_again(
+        self, client: FreelancerClient, freelancer_stub: StubFreelancer, repo: Repository
+    ) -> None:
+        config = make_config(discovery={"max_projects_fetched": 10})
+        freelancer_stub.reply(SEARCH, page(*(item(n, minutes=n) for n in range(1, 11))))
+        first = run(client, repo, config)
+        assert first.watermark is not None
+        repo.advance_watermark(first.watermark)
+        again = run(client, repo, config)
+        assert (again.capped, again.watermark) == (True, first.watermark)
+
+    def test_the_watermark_never_rests_on_an_unusable_project(
+        self, client: FreelancerClient, freelancer_stub: StubFreelancer, repo: Repository
+    ) -> None:
+        huge = [{"id": 2**40, "name": "x"}]
+        freelancer_stub.reply(
+            SEARCH, page(item(1, minutes=1, jobs=huge), item(2, minutes=30)), page()
+        )
+        assert run(client, repo).watermark == NOW - timedelta(minutes=30)
 
     def test_unordered_results_are_read_to_the_cap_and_hold_the_watermark(
         self, client: FreelancerClient, freelancer_stub: StubFreelancer, repo: Repository
