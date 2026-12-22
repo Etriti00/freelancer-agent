@@ -7,6 +7,7 @@ import json
 import random
 import time
 from decimal import Decimal
+from typing import Any
 
 import pytest
 import requests
@@ -31,6 +32,7 @@ from tests.fixtures.freelancer_stub import (
     Reply,
     StubFreelancer,
     bid_json,
+    client_json,
     project_json,
     self_json,
 )
@@ -39,6 +41,7 @@ TOKEN = "test-token-not-real-1234"  # noqa: S105 (fake token for the stub server
 ACTIVE = "projects/0.1/projects/active/"
 SELF = "users/0.1/self/"
 BIDS = "projects/0.1/bids/"
+CLIENT = "users/0.1/users/555/"
 
 
 class Sleeps:
@@ -355,6 +358,38 @@ class TestAllowlist:
         with pytest.raises(ValueError, match="positive integers"):
             client(freelancer_stub, Sleeps()).get_project(bad)
         assert freelancer_stub.requests == []
+
+
+class TestClientProfile:
+    def test_the_profile_is_read_with_its_details(self, freelancer_stub: StubFreelancer) -> None:
+        freelancer_stub.reply(CLIENT, Reply(body={"status": "success", "result": client_json()}))
+        profile = client(freelancer_stub, Sleeps()).get_client(555)
+        assert (profile.id, profile.username) == (555, "acme")
+        (request,) = freelancer_stub.requests
+        assert sorted(request.query) == [
+            ("employer_reputation", "true"),
+            ("location_details", "true"),
+            ("status", "true"),
+        ]
+
+    def test_a_bare_profile_is_accepted(self, freelancer_stub: StubFreelancer) -> None:
+        freelancer_stub.reply(CLIENT, Reply(body={"status": "success", "result": {"id": 555}}))
+        assert client(freelancer_stub, Sleeps()).get_client(555).username is None
+
+    @pytest.mark.parametrize(
+        "result",
+        [
+            client_json(id=556),
+            client_json(employer_reputation={"entire_history": {"overall": 5.1}}),
+            client_json(employer_reputation={"entire_history": {"reviews": -1}}),
+        ],
+    )
+    def test_a_wrong_or_impossible_profile_is_refused(
+        self, freelancer_stub: StubFreelancer, result: dict[str, Any]
+    ) -> None:
+        freelancer_stub.reply(CLIENT, Reply(body={"status": "success", "result": result}))
+        with pytest.raises(FreelancerApiError):
+            client(freelancer_stub, Sleeps()).get_client(555)
 
 
 class TestConstruction:

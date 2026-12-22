@@ -21,6 +21,38 @@ class _Response(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
 
+class Country(_Response):
+    code: str | None = None
+
+
+class Location(_Response):
+    country: Country | None = None
+
+
+class ReputationHistory(_Response):
+    overall: Decimal | None = Field(default=None, ge=0, le=5, allow_inf_nan=False)
+    reviews: Count | None = None
+
+
+class Reputation(_Response):
+    entire_history: ReputationHistory | None = None
+
+
+class UserStatus(_Response):
+    payment_verified: bool | None = None
+
+
+class ClientProfile(_Response):
+    """Everything but the id is optional: the shape of this answer is not verified yet,
+    and a client who hides a detail must not stop a draft."""
+
+    id: Id
+    username: str | None = None
+    location: Location | None = None
+    employer_reputation: Reputation | None = None
+    status: UserStatus | None = None
+
+
 class Currency(_Response):
     code: str = Field(pattern=r"^[A-Z]{3}$")
     exchange_rate: Decimal = Field(gt=0, allow_inf_nan=False)
