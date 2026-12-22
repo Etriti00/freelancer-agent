@@ -240,10 +240,12 @@ class TestMoveDraft:
         draft_id = insert_open_draft(db, 1, "submitting", claimed_ago=timedelta(hours=1))
         stale = only(repo, db)
         assert stale.stalled
-        # Released and claimed again: the status is the same, the submit is live.
+        # Released and claimed again: the status is the same, the claim is another one,
+        # old enough that only its time tells the two apart.
         db.execute("UPDATE drafts SET status = 'approved' WHERE id = %s", (draft_id,))
         db.execute(
-            "UPDATE drafts SET status = 'submitting', claimed_at = clock_timestamp() WHERE id = %s",
+            "UPDATE drafts SET status = 'submitting',"
+            " claimed_at = clock_timestamp() - interval '20 minutes' WHERE id = %s",
             (draft_id,),
         )
         assert repo.move_draft(stale, S.SUBMIT_UNKNOWN, R.OUTCOME_UNKNOWN) is False
