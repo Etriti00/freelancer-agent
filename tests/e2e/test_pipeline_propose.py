@@ -6,12 +6,13 @@ from __future__ import annotations
 
 import json
 import random
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+import psycopg
 import pytest
 from pydantic import SecretStr
 
@@ -24,12 +25,13 @@ from freelancer_agent.llm.gemini_adapter import GeminiAdapter
 from freelancer_agent.llm.service import RoleModel
 from freelancer_agent.llm.types import Role
 from freelancer_agent.pipeline.propose import STAGE_BUDGET_S, Proposed, Proposer
-from freelancer_agent.store.repository import Repository
+from freelancer_agent.store.repository import Repository, StoreError
 from tests.fixtures.config_factory import make_config
 from tests.fixtures.freelancer_stub import Reply as ApiReply
 from tests.fixtures.freelancer_stub import StubFreelancer, client_json, project_json
 from tests.fixtures.llm_service import Conn, Sleeps, llm_service, model_config
 from tests.fixtures.llm_stub import Reply, StubLLM, api_error, generation, message
+from tests.fixtures.postgres import DatabaseUrls, as_role, reset_role
 
 TRIAGE = "claude-haiku-5-5"
 ANALYST = "claude-sonnet-5-5"
@@ -389,3 +391,54 @@ class TestModelFailures:
         )
         assert (done.triaged, done.created) == (1, [])
         assert set(stage.decisions().values()) == {("new", None)}
+
+
+LOCKED, FREE = 9001, 9002
+
+
+@pytest.fixture
+def other_session(migrated_database: DatabaseUrls) -> Iterator[Conn]:
+    """Another connection with two committed projects. Ask for it before ``stage``, so
+    that the stage's rows are rolled back before these are deleted."""
+    with psycopg.connect(migrated_database.superuser_url) as connection:
+        store = Repository(connection)
+        for raw in (item(LOCKED), item(FREE, hours=2)):
+            store.upsert_project(Project.model_validate(raw))
+        connection.commit()
+        yield connection
+        connection.rollback()
+        connection.execute("DELETE FROM projects WHERE id = ANY(%s)", ([LOCKED, FREE],))
+
+
+def lock_first(other: Conn, stage: Stage) -> list[Project]:
+    """Let the other session hold the better project; both, as discovery finds them."""
+    raws = [item(LOCKED), item(FREE, hours=2)]
+    for raw in raws:
+        stage.api.success(path(raw["id"]), raw)
+    stage.db.execute("SET LOCAL lock_timeout = '200ms'")
+    other.execute("SELECT 1 FROM projects WHERE id = %s FOR UPDATE", (LOCKED,))
+    return [Project.model_validate(raw) for raw in raws]
+
+
+class TestDatabaseRefusals:
+    def test_a_locked_project_costs_only_itself(self, other_session: Conn, stage: Stage) -> None:
+        done = stage.run(lock_first(other_session, stage))
+        assert done.faults == {"store:55P03": 1}
+        assert len(done.created) == 1
+        assert stage.decisions()[LOCKED] == ("new", None)
+
+    def test_a_project_locked_while_it_is_decided_stays_open(
+        self, other_session: Conn, stage: Stage
+    ) -> None:
+        stage.claude.text(TRIAGE, rating(5))
+        done = stage.run(lock_first(other_session, stage))
+        assert done.faults == {"store:55P03": 1}
+        assert stage.decisions() == {LOCKED: ("new", None), FREE: ("skipped_low_fit", None)}
+
+    def test_a_missing_grant_ends_the_run(self, stage: Stage) -> None:
+        found = stage.store(item(1))
+        reset_role(stage.db)
+        stage.db.execute("REVOKE INSERT ON drafts FROM fa_drafter")
+        as_role(stage.db, "fa_drafter")
+        with pytest.raises(StoreError, match="42501"):
+            stage.run(found)

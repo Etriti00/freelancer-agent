@@ -84,11 +84,6 @@ _REFUSED_RETRYABLE = frozenset({"connect", "api_429"})
 # front of Telegram (matched by prefix).
 _UNCERTAIN = frozenset({"timeout", "connection", "bad_response"})
 _UNREACHABLE = _REFUSED_RETRYABLE | _UNCERTAIN
-# Database refusals that say something about one draft only: a lock not granted, a
-# statement out of time, a serialization failure, a deadlock; and by class, a value or
-# a constraint (22, 23).
-_ONE_DRAFT = frozenset({"55P03", "57014", "40001", "40P01"})
-_BAD_ROW = frozenset({"22", "23"})
 # Telegram's answer when the message to edit is gone or can no longer be edited.
 _EDIT_IMPOSSIBLE = "api_400"
 
@@ -319,8 +314,8 @@ class CardsService:
         try:
             return step()
         except StoreError as error:
-            if error.sqlstate not in _ONE_DRAFT and (error.sqlstate or "")[:2] not in _BAD_ROW:
-                raise  # The connection, a grant or the schema: the others would fail too.
+            if not error.about_one_row:
+                raise
             return CardOutcome(draft_id, CardResult.STORE_FAILED, error.sqlstate)
 
     def show(self, draft_id: str) -> CardOutcome:

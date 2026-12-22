@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any, LiteralString, cast
+from typing import Any, Final, LiteralString, cast
 
 import psycopg
 from psycopg import errors
@@ -113,6 +113,12 @@ class _Failure:
     detail: str | None = None
 
 
+# A lock not granted, a statement out of time, a serialization failure, a deadlock; and
+# by class, a value or a constraint (22, 23).
+_ONE_ROW: Final = frozenset({"55P03", "57014", "40001", "40P01"})
+_BAD_VALUE: Final = frozenset({"22", "23"})
+
+
 class StoreError(Exception):
     """A database operation failed; carries no row content and no chained error.
 
@@ -134,6 +140,16 @@ class StoreError(Exception):
         self.table = failure.table
         self.column = failure.column
         self.detail = failure.detail
+
+    @property
+    def about_one_row(self) -> bool:
+        """Whether only this row is refused, so that work on the others may go on.
+
+        False for a lost connection, a missing grant or a wrong schema: whatever
+        comes next would fail too, and the run must say so.
+        """
+        code = self.sqlstate or ""
+        return code in _ONE_ROW or code[:2] in _BAD_VALUE
 
 
 class UnstorableTextError(ValueError):

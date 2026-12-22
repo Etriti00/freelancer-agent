@@ -56,8 +56,6 @@ MAX_REFUSED: Final = 5
 MAX_REFUSALS_PER_PROJECT: Final = 3
 # No new project is started after this long, so the job's time limit is never hit.
 STAGE_BUDGET_S: Final = 600.0
-# SQLSTATE classes that blame the row, not the database.
-_ROW_FAULTS: Final = ("22", "23")
 _OPEN: Final = "active"
 _OUTAGE: Final = frozenset({"unavailable", "401", "403", "429"})
 _GONE: Final = "404"
@@ -139,9 +137,7 @@ class Proposer:
             except FreelancerApiError as error:
                 done.faults[f"project:{error.code}"] += 1
             except StoreError as error:
-                if not (error.sqlstate or "").startswith(_ROW_FAULTS):
-                    raise
-                done.faults[f"store:{error.sqlstate}"] += 1
+                self._row_refused(done, error)
         if done.skipped[SkipReason.UNKNOWN_COUNTRY] >= _MIN_NO_COUNTRY and not done.with_country:
             done.faults["client:no_country"] += 1
         return done
@@ -286,6 +282,13 @@ class Proposer:
             done.faults[f"llm:{error.code}"] += 1
         return True
 
+    @staticmethod
+    def _row_refused(done: Proposed, error: StoreError) -> None:
+        """Note a refusal about one project; any other ends the run."""
+        if not error.about_one_row:
+            raise error
+        done.faults[f"store:{error.sqlstate}"] += 1
+
     def _skip(self, done: Proposed, project_id: int, reason: SkipReason) -> None:
         if reason is SkipReason.ALREADY_BID:
             self._decide(done, project_id, Disposition.BID_EXISTS)
@@ -302,7 +305,11 @@ class Proposer:
         disposition: Disposition,
         reason: SkipReason | None = None,
     ) -> None:
-        decided = self._repo.decide_project(project_id, disposition, reason)
+        try:
+            decided = self._repo.decide_project(project_id, disposition, reason)
+        except StoreError as error:
+            self._row_refused(done, error)  # Still open, so the next run decides it.
+            return
         code = disposition.value if reason is None else reason.value
         done.skipped[code if decided else "conflict"] += 1
 
