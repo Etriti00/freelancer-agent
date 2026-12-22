@@ -421,3 +421,16 @@ class TestMappingIntoTheDomain:
         project = Project.model_validate(project_json(**changes))
         with pytest.raises(UnusableProjectError, match="unusable pricing"):
             pricing_context(project)
+
+
+def test_a_response_that_does_not_match_leaves_no_client_text_in_the_error(
+    freelancer_stub: StubFreelancer,
+) -> None:
+    broken = project_json(description="private client text", budget={"maximum": 5})
+    freelancer_stub.success("projects/0.1/projects/7/", broken)
+    client = FreelancerClient(freelancer_stub.base_url, SecretStr("test-token"))
+    with client, pytest.raises(FreelancerApiError) as caught:
+        client.get_project(7)
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    assert "private" not in str(caught.value)
