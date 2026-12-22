@@ -55,15 +55,13 @@ from freelancer_agent.store.repository import (
 MAX_FAILURES: Final = 3
 # The same for drafts, where each failure may follow several paid answers.
 MAX_FAILED_DRAFTS: Final = 2
-# Useless answers without a single usable one that point to our own setup.
-MAX_USELESS: Final = 10
 # Projects tried beyond the drafts wanted, when some turn out unsuitable.
 SPARE_ATTEMPTS: Final = 2
 # A client can provoke a refusal with the text of a project. Such a project does not
-# use up an attempt, or bait could block the projects behind it, but only so many are
-# paid for in one run and in one day, and one that keeps failing is given up.
-MAX_REFUSED: Final = 5
-MAX_REFUSED_PER_DAY: Final = 10
+# use up an attempt, or bait could block the projects behind it, but only so many in
+# one run and in one day are free like that, and one that keeps failing is given up.
+FREE_REFUSALS: Final = 5
+FREE_REFUSALS_PER_DAY: Final = 10
 MAX_FAILURES_PER_PROJECT: Final = 3
 # One client may have this many projects tried per run; the others wait.
 MAX_TRIED_PER_CLIENT: Final = 1
@@ -80,12 +78,13 @@ LAST_CALL_S: Final = 900.0
 # Drafting attempts without a single client country that point to a changed API.
 _MIN_NO_COUNTRY: Final = 2
 _MICROS: Final = 1_000_000
-# Audit events: how a project was rated, what the review said, and each failure that
-# the project itself caused.
+# Audit events: how a project was rated, what the review said, each failure that the
+# project itself caused, and a draft the time limit ended, which may be either's fault.
 TRIAGED: Final = "project_triaged"
 REVIEWED: Final = "proposal_reviewed"
 TRIAGE_FAILED: Final = "triage_failed"
 DRAFT_FAILED: Final = "draft_failed"
+DRAFT_CUT_OFF: Final = "draft_cut_off"
 
 
 class ProposeReader(ProjectReader, Protocol):
@@ -125,6 +124,8 @@ class _Run:
     already_bid: Collection[int]
     # How often each project made the models fail lately, this run included.
     failures: Counter[int]
+    # Projects that failed or were cut off in earlier runs; they come last.
+    behind: frozenset[int]
     # Drafts that failed that way in the last day, whatever the project.
     failed_drafts: int
     # Clients read that did show a country, and the projects whose client did not.
@@ -163,7 +164,9 @@ class Proposer:
             return done  # Nothing could come of it, so no model is paid.
         started = self._clock()
         allowance = Allowance(self._run_budget, lambda: self._late(started, LAST_CALL_S))
-        events = self._repo.runner_events([TRIAGE_FAILED, DRAFT_FAILED], now - RETRY_WINDOW)
+        events = self._repo.runner_events(
+            [TRIAGE_FAILED, DRAFT_FAILED, DRAFT_CUT_OFF], now - RETRY_WINDOW
+        )
         run = _Run(
             done=done,
             settle=Settler(self._repo, done),
@@ -172,14 +175,15 @@ class Proposer:
             llm=self._llm.within(allowance),
             allowance=allowance,
             already_bid=already_bid,
-            failures=Counter(project_id for _, project_id in events),
+            failures=Counter(p for event, p in events if event != DRAFT_CUT_OFF),
+            behind=frozenset(project_id for _, project_id in events),
             failed_drafts=sum(event == DRAFT_FAILED for event, _ in events),
         )
         projects = Waiting(self._repo, self._reader, self._config, done).choose(
             found,
             already_bid,
             now=now,
-            failed_before=run.failures.keys(),
+            failed_before=run.behind,
             late=lambda: self._late(started, TRIAGE_TIME_S),
         )
         self._draft_best(run, self._rank(run, self._triage(run, projects)), slots)
@@ -198,7 +202,7 @@ class Proposer:
         )
         llm = run.llm.within(share)
         rated: list[_Rated] = []
-        failures = useless = 0
+        failures = 0
         for project in projects:
             trace_id = uuid.uuid4().hex
             try:
@@ -214,9 +218,6 @@ class Proposer:
                     self._project_failed(
                         run, TRIAGE_FAILED, project.id, error, trace_id, share.usable
                     )
-                    useless += 1
-                    if useless == MAX_USELESS and not rated:
-                        break
                     continue
                 run.done.faults[f"llm:{error.code}"] += 1
                 failures += 1
@@ -237,7 +238,7 @@ class Proposer:
         for project_id in sorted(by_id.keys() - set(ranked)):
             self._note_rating(by_id[project_id], None)
             run.settle.low_fit(project_id)
-        ranked.sort(key=lambda project_id: project_id in run.failures)
+        ranked.sort(key=lambda project_id: project_id in run.behind or project_id in run.failures)
         for place, project_id in enumerate(ranked, start=1):
             self._note_rating(by_id[project_id], place)
         return [by_id[project_id] for project_id in ranked]
@@ -256,7 +257,6 @@ class Proposer:
             done.budget_reached
             or len(done.created) == slots
             or tries.attempts == slots + SPARE_ATTEMPTS
-            or tries.refused == MAX_REFUSED
             or tries.failures == MAX_FAILED_DRAFTS
             or tries.cut_off
         ):
@@ -290,7 +290,14 @@ class Proposer:
         except AllowanceUsedUpError as error:
             tries.cut_off = True
             if own.lost_replies or error.code == RUN_TIME:
-                # An outage or slow providers, not the project.
+                # Most likely an outage or slow providers, so the project is not given
+                # up; but a text can make a model slow too, so it waits behind others.
+                self._repo.record_audit(
+                    DRAFT_CUT_OFF,
+                    project_id=project_id,
+                    trace_id=rated.trace_id,
+                    details={"code": error.code},
+                )
                 done.faults[f"llm:{error.code}"] += 1
             else:
                 self._project_failed(run, DRAFT_FAILED, project_id, error, rated.trace_id)
@@ -303,7 +310,8 @@ class Proposer:
             self._project_failed(run, DRAFT_FAILED, project_id, error, rated.trace_id, usable)
             tries.refused += 1
             run.failed_drafts += 1
-            if run.failed_drafts <= MAX_REFUSED_PER_DAY:
+            free = tries.refused <= FREE_REFUSALS and run.failed_drafts <= FREE_REFUSALS_PER_DAY
+            if free:
                 tries.attempts -= 1
         except FreelancerApiError as error:
             done.faults[f"project:{error.code}"] += 1

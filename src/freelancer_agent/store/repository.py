@@ -70,6 +70,8 @@ LIVE_BID_STATUSES = (*BID_SPENDING_STATUSES, DraftStatus.SUBMITTED)
 _LIVE_BID: Final = [status.value for status in LIVE_BID_STATUSES]
 # How far the clocks of Freelancer and of the database may differ.
 _CLOCK_SKEW: Final = timedelta(hours=1)
+# How long the check before a draft waits for a laptop draft that is being stored.
+_PROBE_WAIT: Final = "500ms"
 
 # An original submit can still be on the wire about 3.5 minutes after its claim
 # (spec section 5, step 4); a claim this old can no longer reach Freelancer.
@@ -728,20 +730,32 @@ class Repository:
     def can_be_drafted(self, project_id: int) -> bool:
         """Whether a draft could be stored now; asked before the models are paid.
 
-        Raises ``StoreError`` (55P03) at once when another session holds the row,
-        which a laptop draft that is not committed yet does.
+        Inserts one and takes it back. Only that meets a laptop draft that is not
+        committed yet (``StoreError``, 55P03, after ``_PROBE_WAIT``). Locking the
+        project instead would also meet every other row the laptop role may write about
+        it, and of those it can hold any number.
         """
-        row = self._run(
-            "check project",
-            lambda: self._db.execute(
+
+        def work() -> bool:
+            row = self._db.execute(
                 "SELECT 1 FROM projects WHERE id = %s AND disposition = 'new'"
                 " AND purged_at IS NULL"
                 " AND NOT EXISTS (SELECT 1 FROM drafts WHERE project_id = projects.id"
-                " AND kind = 'bid' AND status = ANY(%s)) FOR UPDATE NOWAIT",
+                " AND kind = 'bid' AND status = ANY(%s))",
                 (project_id, _LIVE_BID),
-            ).fetchone(),
-        )
-        return row is not None
+            ).fetchone()
+            if row is None:
+                return False
+            with self._db.transaction(force_rollback=True):
+                self._db.execute("SELECT set_config('lock_timeout', %s, true)", (_PROBE_WAIT,))
+                self._db.execute(
+                    "INSERT INTO drafts (kind, project_id, source, expires_at)"
+                    " VALUES ('bid', %s, 'runner', now() + interval '1 hour')",
+                    (project_id,),
+                )
+            return True
+
+        return self._run("check project", work)
 
     # Bid allowance ---------------------------------------------------------
 

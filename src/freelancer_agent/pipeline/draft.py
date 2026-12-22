@@ -127,6 +127,7 @@ def write_proposal(
             user=_generator_request(project, analysed, config, rejection),
             schema=ProposalOutput,
             context=context,
+            fallback_when_answered=False,
         ).value.text
         # As it will be stored: some characters grow, which could pass the limit.
         text = normalize_text(written)
@@ -142,6 +143,7 @@ def write_proposal(
             user=_critic_request(project, analysed, config, text, report.warnings),
             schema=CriticOutput,
             context=CallContext(trace_id=trace_id, prompt_version=CRITIC.id, project_id=project.id),
+            fallback_when_answered=False,
         ).value
         if review.accepts:
             return Proposal(text, report.warnings, tuple(rejections))

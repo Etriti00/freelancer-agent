@@ -27,7 +27,6 @@ from freelancer_agent.llm.types import Role
 from freelancer_agent.pipeline.propose import (
     DRAFT_FAILED,
     LAST_CALL_S,
-    MAX_USELESS,
     REVIEWED,
     STAGE_BUDGET_S,
     TRIAGE_FAILED,
@@ -473,8 +472,8 @@ class TestModelFailures:
         stage.claude.reply(TRIAGE, cut)
         stage.store(*(item(n, **fresh) for n in range(1, 13)))
         for run in range(1, 5):
-            assert stage.run([], now=now).faults == {"llm:unavailable:max_tokens": MAX_USELESS}
-            assert stage.asked(TRIAGE) == run * MAX_USELESS
+            assert stage.run([], now=now).faults == {"llm:unavailable:max_tokens": 12}
+            assert stage.asked(TRIAGE) == run * 12
         assert set(stage.decisions().values()) == {("new", None)}
 
     @pytest.mark.parametrize(
@@ -553,10 +552,10 @@ class TestModelFailures:
         done = stage.run(stage.store(*(item(n, hours=n) for n in range(1, 7))), slots=1)
         assert (len(done.created), done.faults.total()) == (1, 4)
 
-    def test_only_so_many_refusals_are_paid_for_in_one_run(self, stage: Stage) -> None:
+    def test_only_so_many_refusals_are_free_in_one_run(self, stage: Stage) -> None:
         stage.claude.reply(ANALYST, Reply(body=message("", model=ANALYST, stop_reason="refusal")))
-        done = stage.run(stage.store(*(item(n) for n in range(1, 9))), slots=1)
-        assert (stage.asked(ANALYST), done.faults.total()) == (5, 5)
+        done = stage.run(stage.store(*(item(n) for n in range(1, 11))), slots=1)
+        assert (stage.asked(ANALYST), done.faults.total()) == (8, 8)  # Then three attempts.
 
     def test_a_project_the_models_keep_refusing_is_given_up(self, stage: Stage) -> None:
         stage.claude.reply(ANALYST, Reply(body=message("", model=ANALYST, stop_reason="refusal")))
@@ -599,6 +598,9 @@ class TestModelFailures:
             assert stage.run([], now=now, clock=clock).faults == {"llm:run_time": 1}
         assert stage.decisions() == {1: ("new", None)}
         assert not stage.repo.runner_events([DRAFT_FAILED], now - timedelta(hours=1))
+        # A post can make a model slow too, so the others get their turn first.
+        stage.run(stage.store(item(1), item(2, hours=5)), slots=1, now=now)
+        assert stage.decisions() == {1: ("new", None), 2: ("drafted", None)}
 
     @pytest.mark.parametrize(
         ("model", "limit", "asked"),
@@ -675,11 +677,31 @@ class TestRunLimits:
 
 
 class TestBait:
-    def test_a_refused_rating_is_not_bought_again_from_the_fallback(self, stage: Stage) -> None:
-        stage.claude.reply(TRIAGE, refusal(TRIAGE))
-        stage.claude.text(FALLBACK, rating())
-        stage.run(stage.store(item(1)), fallback=True)
-        assert stage.asked(FALLBACK) == 0
+    @pytest.mark.parametrize("model", [TRIAGE, ANALYST, GENERATOR])
+    def test_a_refusal_is_not_bought_again_from_the_fallback(
+        self, stage: Stage, model: str
+    ) -> None:
+        stage.claude.reply(model, refusal(model))
+        done = stage.run(stage.store(item(1)), fallback=True)
+        assert (stage.asked(model), stage.asked(FALLBACK)) == (1, 0)
+        assert done.faults.total() == 1
+
+    def test_a_useless_review_is_not_bought_again_from_the_fallback(self, stage: Stage) -> None:
+        stage.gemini.reply(CRITIC, review("odd"))
+        done = stage.run(stage.store(item(1)), fallback=True)
+        assert (stage.asked(FALLBACK), done.created) == (0, [])
+
+    def test_bait_cannot_stop_triage(self, stage: Stage) -> None:
+        good = Reply(body=message(rating(), model=TRIAGE))
+        stage.claude.reply(TRIAGE, *[refusal(TRIAGE)] * 12, good)
+        done = stage.run(stage.store(*(item(n, hours=n / 10) for n in range(1, 14))))
+        assert (done.triaged, stage.decisions()[13]) == (1, ("drafted", None))
+
+    def test_bait_cannot_stop_drafting(self, stage: Stage) -> None:
+        good = Reply(body=message(value(), model=ANALYST))
+        stage.claude.reply(ANALYST, *[refusal(ANALYST)] * 7, good)
+        done = stage.run(stage.store(*(item(n, hours=n / 10) for n in range(1, 11))), slots=1)
+        assert len(done.created) == 1
 
     def test_a_refusal_after_a_good_answer_counts_too(self, stage: Stage) -> None:
         now = datetime.now(UTC)
@@ -697,7 +719,7 @@ class TestBait:
         for start in (1, 11, 21):
             before = stage.asked(ANALYST)
             stage.run(stage.store(*(item(start + n, **fresh) for n in range(8))), slots=1, now=now)
-            assert stage.asked(ANALYST) - before == (5 if start < 21 else 3)
+            assert stage.asked(ANALYST) - before == {1: 8, 11: 5, 21: 3}[start]
 
     def test_one_client_cannot_fill_a_run(self, stage: Stage) -> None:
         flood = [item(n, hours=0.1, owner_id=1001) for n in range(1, 11)]
@@ -808,13 +830,36 @@ class TestDatabaseRefusals:
     ) -> None:
         found = lock_first(other_session, stage)
         other_session.rollback()
-        # What the uncommitted draft of the laptop does to its project.
-        other_session.execute("SELECT 1 FROM projects WHERE id = %s FOR KEY SHARE", (LOCKED,))
+        # A draft of the laptop that is not committed yet.
+        other_session.execute("SET LOCAL ROLE fa_mcp")
+        new_draft(other_session, LOCKED, source="mcp")
         stage.gemini.reply(CRITIC, review("revise"))
         found += stage.store(item(3, hours=1.5), item(4, hours=1.7))
         stage.run(found, slots=1)
         assert stage.asked(ANALYST) == 3  # All three others were tried.
         assert stage.decisions()[LOCKED] == ("new", None)
+
+    def test_the_laptop_cannot_block_projects_it_has_no_draft_for(
+        self, other_session: Conn, stage: Stage
+    ) -> None:
+        """It may write any number of analyses, and keep its transaction open."""
+        found = lock_first(other_session, stage)
+        other_session.rollback()
+        other_session.execute("SET LOCAL ROLE fa_mcp")
+        for project_id in (LOCKED, FREE):
+            other_session.execute(
+                "INSERT INTO project_analyses (project_id, fit_score, skill_overlap,"
+                " red_flags, prompt_versions, trace_id) VALUES (%s, 1, 0, '{}', 'x', 't')",
+                (project_id,),
+            )
+        done = stage.run(found)
+        assert (len(done.created), done.faults) == (2, {})
+
+    def test_the_check_before_a_draft_leaves_nothing_behind(self, stage: Stage) -> None:
+        stage.store(item(1))
+        assert stage.repo.can_be_drafted(1)
+        assert stage.repo.can_be_drafted(1)
+        assert stage.db.execute("SELECT id FROM drafts").fetchall() == []
 
     def test_a_missing_grant_ends_the_run(self, stage: Stage) -> None:
         found = stage.store(item(1))
