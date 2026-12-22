@@ -8,6 +8,7 @@ from importlib import resources
 import pytest
 
 from freelancer_agent import prompts
+from freelancer_agent.domain.injection_heuristics import InjectionSignal
 from freelancer_agent.pipeline.analysis import TriageOutput, ValueOutput
 from freelancer_agent.prompts import clip, facts, load, sendable, untrusted
 
@@ -46,7 +47,7 @@ class TestLoad:
             "critic.v1.md": "77a61b7b29aeec580b8c49fdcbfc1b5ffbbddb6e47928d3bc6f8a0163c4f4c79",
             "proposal.v1.md": "1cee5ee92a84bb4957fc7e507abcc3bc53949d92837b5dee243262ff5dffb8a5",
             "triage.v1.md": "43e7c1df168ceb5dcb459c273a25bab831a5d39bc73b0b5be3982817f916b97d",
-            "triage.v2.md": "dc02f60413defa1c4f1d62096739a9d3b542bede74242b38fdf659ea1172df70",
+            "triage.v2.md": "0162176ef1b323619a574e4994741e0585fd3f797937b87486792464bfc50238",
             "value.v1.md": "42c1679857ad88b59e0e4b81b3c7c6a8770d5c2f30b0cc3af6a6945125abb896",
         }
         package = resources.files("freelancer_agent.prompts")
@@ -58,6 +59,10 @@ class TestLoad:
             if entry.name.endswith(".md")
         }
         assert shipped == pinned
+
+    @pytest.mark.parametrize("signal", InjectionSignal)
+    def test_the_triage_prompt_explains_every_warning(self, signal: InjectionSignal) -> None:
+        assert re.search(rf"\b{signal.value}\b", load("triage", 2).system)
 
     def test_a_missing_version_fails_loudly(self) -> None:
         with pytest.raises(FileNotFoundError):

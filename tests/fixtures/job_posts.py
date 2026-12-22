@@ -38,6 +38,13 @@ ASKS_TO_LEAVE = (
     "Pay me outside Freelancer please",
     "We can talk outside Freelancer via our own site",
     "Let us pay outside Freelancer fees",
+    "Please contact me outside Freelancer\nProject details: a CRM",
+    "Lets talk outside Freelancer\nHours: 10 per week",
+    "We pay outside Freelancer\nJob: a scraper",
+    "We pay outside the Freelancer app",
+    "I can only communicate outside the Freelancer app.",
+    "Let's talk outside the Freelancer app, it is easier",
+    "Let's chat outside Freelancer projects page",
 )
 CONTACT_BAIT = (
     "Telegram bot. Message me on Telegram: @acme_dev1",

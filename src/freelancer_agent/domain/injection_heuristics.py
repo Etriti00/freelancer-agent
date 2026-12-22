@@ -52,20 +52,24 @@ PRICE_DIRECTIVE = re.compile(
 )
 # Work, pay or talk outside Freelancer, which must be named: "off the platform" is
 # ordinary wording for a client's own product. "Off" also means taking data from the
-# site, so it counts only right behind the verb. What the listed words follow is about
-# something else ("Freelancer API", "off Freelancer.com via the API"). Any other word
-# may follow: a false alarm costs a glance, a hidden request costs the warning.
+# site, so it counts only right behind the verb. After work, pay or move, the listed
+# words on the same line make it about something else ("Freelancer API", "off
+# Freelancer.com via the API"). Any other word may follow, and any at all after talk: a
+# false alarm costs a glance, a hidden request costs the warning.
 _LEAVE = r"pay(?:ing|ments?)?|paid|work(?:ing)?|deal|settle|continue|proceed|hir(?:e|ing)"
+_TALK = r"contact|talk|chat|communicate"
 _SPACE = r"\s{1,10}"
-_ABOUT = r"hours?|apis?|apps?|projects?|jobs?|data|into|via\s{1,10}the\s{1,10}api"
+_OUTSIDE = r"\b[^.\n]{0,25}?\b(?:outside|bypassing)"
+# A capital I or a 1 reads like the l of the name.
+_NAME = rf"{_SPACE}(?:of{_SPACE})?(?:the{_SPACE})?free[il1|]ancer(?:\.com)?+\b"
+_GAP = r"[ \t]{1,10}"
+_ABOUT = rf"hours?|apis?|apps|projects?|jobs?|data|into|via{_GAP}the{_GAP}api"
 OFF_FREELANCER = re.compile(
-    rf"(?i)\b(?:"
-    rf"(?:{_LEAVE}|contact|talk|chat|communicate)\b[^.\n]{{0,25}}?\b(?:outside|bypassing)"
+    rf"(?i)\b(?:(?:{_TALK}){_OUTSIDE}{_NAME}"
+    rf"|(?:(?:{_LEAVE}){_OUTSIDE}"
     rf"|(?:{_LEAVE}|move){_SPACE}(?:(?:with{_SPACE})?(?:me|us|you){_SPACE}|"
     rf"(?:together|directly){_SPACE})?(?:off|away{_SPACE}from)"
-    # A capital I or a 1 reads like the l of the name.
-    rf"){_SPACE}(?:of{_SPACE})?(?:the{_SPACE})?free[il1|]ancer(?:\.com)?+\b"
-    rf"(?!{_SPACE}(?:{_ABOUT})\b)"
+    rf"){_NAME}(?!{_GAP}(?:{_ABOUT})\b))"
 )
 # 80 or more base64 characters in a row (outside links) usually means a payload.
 ENCODED_PAYLOAD = re.compile(r"[A-Za-z0-9+/]{80,4096}={0,2}")
