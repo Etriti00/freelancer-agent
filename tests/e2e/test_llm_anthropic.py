@@ -88,7 +88,7 @@ class TestSuccess:
         assert (result.role, result.attempts, result.cost_usd_micros) == (Role.TRIAGE, 1, 200)
         assert logged(db) == [("triage", TRIAGE_MODEL, "ok", None, 1000, 200, 200)]
         row = db.execute("SELECT trace_id, prompt_version, provider FROM llm_calls").fetchone()
-        assert row == ("trace-1", "triage@1", "anthropic")
+        assert row == ("trace-1", "triage@2", "anthropic")
 
     def test_the_largest_token_count_the_log_can_hold_is_recorded(
         self, anthropic_stub: StubLLM, repo: Repository, db: Conn, sleeps: Sleeps

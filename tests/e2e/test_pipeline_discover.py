@@ -34,6 +34,7 @@ from tests.fixtures.freelancer_stub import (
     project_json,
     self_json,
 )
+from tests.fixtures.job_posts import EVERY_POST
 from tests.fixtures.llm_service import Conn
 
 SEARCH = "projects/0.1/projects/active/"
@@ -142,6 +143,22 @@ class TestFiltering:
         assert stored(db) == {1: ("new", None)}
         query = freelancer_stub.requests[0].query
         assert [value for name, value in query if name == "jobs[]"] == ["13", "9", "500"]
+
+    @pytest.mark.parametrize("field", ["title", "description"])
+    def test_no_wording_ever_drops_a_project(
+        self,
+        client: FreelancerClient,
+        freelancer_stub: StubFreelancer,
+        repo: Repository,
+        db: Conn,
+        field: str,
+    ) -> None:
+        posts = dict(enumerate(EVERY_POST, start=1))
+        freelancer_stub.reply(SEARCH, page(*({**item(n), field: posts[n]} for n in posts)))
+        found = run(client, repo)
+        assert sorted(ids(found)) == list(posts)
+        assert dict(found.skipped) == {}
+        assert stored(db) == dict.fromkeys(posts, ("new", None))
 
     def test_filtered_projects_are_stored_with_their_reason(
         self, client: FreelancerClient, freelancer_stub: StubFreelancer, repo: Repository, db: Conn
