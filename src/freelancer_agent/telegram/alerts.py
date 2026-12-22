@@ -1,0 +1,86 @@
+"""What the owner must know after an hourly run, as one Telegram message (spec section 9).
+
+Everything shown is a code, a number or our own run link, never text from a client
+or a model, so an alert cannot carry anything hostile.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Final
+
+from freelancer_agent.telegram.render import Card
+
+# With these the longest possible alert still fits one message.
+MAX_PROJECTS: Final = 20
+MAX_FAULTS: Final = 10
+_CODE = re.compile(r"[A-Za-z0-9_.:>+-]{1,128}")
+_RUN_URL = re.compile(
+    r"https://github\.com/[A-Za-z0-9_.-]{1,64}/[A-Za-z0-9_.-]{1,100}/actions/runs/[0-9]{1,19}"
+)
+_MAX_ID: Final = 2**63 - 1
+_MAX_COUNT: Final = 99_999
+
+
+@dataclass(frozen=True, slots=True)
+class RunReport:
+    # "ok", or the code of what stopped the run.
+    outcome: str
+    run_url: str | None
+    # Projects whose approved bid could not be confirmed on Freelancer.
+    unconfirmed_projects: tuple[int, ...] = ()
+    # Codes of failures that left something for the next run, with how often each came.
+    faults: Mapping[str, int] = field(default_factory=dict[str, int])
+    token_refused: bool = False
+    capped: bool = False
+    budget_reached: bool = False
+    allowance_unknown: bool = False
+
+    def __post_init__(self) -> None:
+        # A copy nobody else can change, so what is checked is what is shown.
+        object.__setattr__(self, "faults", MappingProxyType(dict(self.faults)))
+        for code in (self.outcome, *self.faults):
+            if not _CODE.fullmatch(code):
+                raise ValueError("an outcome or a fault must be a short code")
+        if any(type(n) is not int or not 0 < n <= _MAX_COUNT for n in self.faults.values()):
+            raise ValueError("a fault count must be a positive number")
+        if any(type(p) is not int or not 0 < p <= _MAX_ID for p in self.unconfirmed_projects):
+            raise ValueError("a project id must be a positive bigint")
+        if self.run_url is not None and not _RUN_URL.fullmatch(self.run_url):
+            raise ValueError("the run URL must be the link of an Actions run")
+
+
+def run_alert(report: RunReport) -> Card | None:
+    """The alert, or None when the run left nothing the owner has to know."""
+    lines: list[str] = []
+    if report.outcome != "ok":
+        lines.append(f"Hourly run failed: {report.outcome}")
+    projects = list(dict.fromkeys(report.unconfirmed_projects))
+    lines += [f"Could not confirm bid for #{p}, check Freelancer" for p in projects[:MAX_PROJECTS]]
+    if len(projects) > MAX_PROJECTS:
+        lines.append(f"More bids to check: {len(projects) - MAX_PROJECTS}")
+    if report.token_refused:
+        lines.append("Freelancer token rejected, rotate it")
+    if report.budget_reached:
+        lines.append("Daily LLM budget reached: no new drafts until tomorrow")
+    if report.allowance_unknown:
+        lines.append("Bid allowance could not be read: no new drafts this run")
+    if report.capped:
+        lines.append("Project search was cut at the configured maximum")
+    if report.faults:
+        lines.append(f"Problems left for the next run: {_faults(report.faults)}")
+    if not lines:
+        return None
+    if report.run_url is not None:
+        lines.append(f"Run: {report.run_url}")
+    return Card(text="\n".join(lines), buttons=())
+
+
+def _faults(faults: Mapping[str, int]) -> str:
+    shown = [f"{code} x{n}" if n > 1 else code for code, n in list(faults.items())[:MAX_FAULTS]]
+    if len(faults) > MAX_FAULTS:
+        shown.append(f"and {len(faults) - MAX_FAULTS} more")
+    return ", ".join(shown)
