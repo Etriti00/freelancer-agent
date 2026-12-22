@@ -56,9 +56,18 @@ class Project(_Response):
     owner_id: Id | None = None
 
 
+class RawProjectPage(_Response):
+    """The page envelope; each project is validated on its own afterwards."""
+
+    projects: tuple[object, ...]
+    total_count: Count
+
+
 class ProjectPage(_Response):
     projects: tuple[Project, ...]
     total_count: Count
+    # Entries the API returned that did not match ``Project`` and were left out.
+    rejected: Count = 0
 
 
 class MembershipPackage(_Response):
