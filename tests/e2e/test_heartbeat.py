@@ -68,6 +68,12 @@ def test_an_unsafe_url_is_refused_up_front_without_showing_it(base_url: str) -> 
     assert (caught.value.__cause__, caught.value.__context__) == (None, None)
 
 
+@pytest.mark.parametrize("timeout_s", [0.0, -1.0, float("nan"), float("inf")])
+def test_an_unusable_timeout_is_refused_up_front(timeout_s: float) -> None:
+    with pytest.raises(ConfigError, match="timeout"):
+        heartbeat("https://hc.example.com", timeout_s)
+
+
 def test_an_https_url_is_accepted() -> None:
     heartbeat("https://hc.example.com")
 

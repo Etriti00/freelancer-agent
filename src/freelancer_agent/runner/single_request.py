@@ -9,13 +9,22 @@ an exception from the HTTP library carries the whole request.
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Mapping
 
 import httpx2
 
+from freelancer_agent.config import ConfigError
 from freelancer_agent.llm.transport import isolated_transport
 
 _QUIET_LOGGERS = ("httpx2", "httpcore2")
+
+
+def checked_timeout(timeout_s: float) -> float:
+    """``timeout_s`` if a request can use it; checked when a sender is built."""
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise ConfigError("a timeout must be a finite number of seconds above zero")
+    return timeout_s
 
 
 def send_once(

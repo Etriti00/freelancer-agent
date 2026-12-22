@@ -11,7 +11,7 @@ import httpx2
 from pydantic import SecretStr
 
 from freelancer_agent.config import ConfigError
-from freelancer_agent.runner.single_request import send_once
+from freelancer_agent.runner.single_request import checked_timeout, send_once
 
 TIMEOUT_S = 10.0
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -25,7 +25,7 @@ class Heartbeat:
             # The value is never echoed: it is a credential.
             raise ConfigError("the heartbeat URL must be https, with a host and no credentials")
         self._url = url
-        self._timeout_s = timeout_s
+        self._timeout_s = checked_timeout(timeout_s)
 
     def ping(self) -> str | None:
         """Report success; None when it arrived, else a short code.

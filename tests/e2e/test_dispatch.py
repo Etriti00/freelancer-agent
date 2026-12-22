@@ -74,10 +74,43 @@ def test_a_malformed_repository_is_refused_up_front(repository: str) -> None:
         WorkflowDispatcher(repository, SecretStr(TOKEN))
 
 
-@pytest.mark.parametrize("draft_id", ["", "../x", DRAFT.upper(), DRAFT.replace("-", "")])
+@pytest.mark.parametrize(
+    "token", ["", "  ", "two parts", "line\nbreak", "ghs_\u00a0x", "ghs_\u200b"]
+)
+def test_a_malformed_token_is_refused_up_front_without_showing_it(token: str) -> None:
+    with pytest.raises(ConfigError, match="github_token") as caught:
+        WorkflowDispatcher("owner/repo", SecretStr(token))
+    assert not token.strip() or token not in str(caught.value)
+    assert caught.value.__context__ is None
+
+
+def test_a_token_pasted_with_a_trailing_newline_works(http_stub: StubHttp) -> None:
+    WorkflowDispatcher("owner/repo", SecretStr(TOKEN + "\n"), base_url=http_stub.base_url).submit(
+        DRAFT
+    )
+    assert http_stub.requests[0].headers["authorization"] == f"Bearer {TOKEN}"
+
+
+@pytest.mark.parametrize(
+    "base_url", ["", "not a url", "http://api.github.com", "https://u:p@host", "https://host/x"]
+)
+def test_an_unsafe_base_url_is_refused_up_front(base_url: str) -> None:
+    with pytest.raises(ConfigError, match="base URL"):
+        dispatcher(base_url)
+
+
+@pytest.mark.parametrize("timeout_s", [0.0, -1.0, float("nan"), float("inf")])
+def test_an_unusable_timeout_is_refused_up_front(timeout_s: float) -> None:
+    with pytest.raises(ConfigError, match="timeout"):
+        dispatcher("https://api.github.com", timeout_s)
+
+
+@pytest.mark.parametrize(
+    "draft_id", ["", "../x", DRAFT + "\n", DRAFT.upper(), DRAFT.replace("-", "")]
+)
 def test_anything_but_a_draft_id_is_refused_and_nothing_is_sent(
     http_stub: StubHttp, draft_id: str
 ) -> None:
-    with pytest.raises(ValueError, match="UUID"):
+    with pytest.raises(ValueError, match="lowercase UUID with dashes"):
         dispatcher(http_stub.base_url).submit(draft_id)
     assert http_stub.requests == []
