@@ -214,6 +214,10 @@ class CardSource:
     currency: str
     period_days: int
     floor_minor: int
+    ceiling_minor: int
+    # "runner" or "mcp": an MCP revision's floor and ceiling were written by the
+    # laptop, outside the trust boundary, and are shown as unverified.
+    source: str
     adjusted: bool
     injection_flag: bool
     telegram_message_id: int | None
@@ -355,6 +359,9 @@ def _require_storable(value: str | None, name: str) -> None:
 
 _SKIPPED = frozenset({Disposition.SKIPPED_FILTER, Disposition.SKIPPED_LOW_FIT})
 
+# At most this many cards are sent in one pass, so a backlog cannot hold a run.
+MAX_CARDS_PER_PASS = 20
+
 # The token actions of a draft card (the approval_tokens CHECK also allows the
 # pause and resume of control cards, which are not minted through a draft).
 _DRAFT_TOKEN_ACTIONS = frozenset({"approve", "edit_price", "edit_text", "reject"})
@@ -364,7 +371,7 @@ _DRAFT_TOKEN_ACTIONS = frozenset({"approve", "edit_price", "edit_text", "reject"
 # fa_mcp may insert analyses for any project (migration 0003).
 _CARD_SOURCE_SQL: LiteralString = """
 SELECT d.id::text AS draft_id, d.status, d.current_rev, r.content_hash, r.text,
-    r.amount_minor, r.currency, r.period_days, r.floor_minor,
+    r.amount_minor, r.currency, r.period_days, r.floor_minor, r.ceiling_minor, d.source,
     jsonb_array_length(r.policy_adjustments) > 0 AS adjusted,
     d.injection_flag, d.telegram_message_id,
     p.id AS project_id, p.title, p.type, p.currency AS project_currency,
@@ -754,6 +761,8 @@ class Repository:
             currency=row["currency"],
             period_days=row["period_days"],
             floor_minor=row["floor_minor"],
+            ceiling_minor=row["ceiling_minor"],
+            source=row["source"],
             adjusted=row["adjusted"],
             injection_flag=row["injection_flag"],
             telegram_message_id=row["telegram_message_id"],
@@ -775,6 +784,8 @@ class Repository:
         rev: int,
         content_hash: str,
         hashes: Iterable[tuple[str, str]],
+        *,
+        forget_message: bool = False,
     ) -> datetime:
         """Invalidate the draft's unused tokens and store a fresh set; one transaction.
 
@@ -783,6 +794,11 @@ class Repository:
         new tokens are bound to ``(rev, content_hash)`` and expire with the draft;
         the expiry is returned. Runs as the runner (fa_drafter) or decide
         (fa_approver).
+
+        ``forget_message`` also clears the recorded card message in the same
+        transaction, under the same guard: the cards service re renders that way,
+        so until the new card is recorded the draft counts as having none and a
+        failure or crash leaves it for reconcile.
 
         Lock order: the draft row first (``FOR NO KEY UPDATE``), then its
         ``approval_tokens`` rows. Decide must take the same order (lock the draft,
@@ -825,6 +841,10 @@ class Repository:
             if row is None:
                 raise DraftNotAwaitingError(f"draft {draft_id} is not awaiting approval on {rev}")
             expires_at: datetime = row[0]
+            if forget_message:
+                self._db.execute(
+                    "UPDATE drafts SET telegram_message_id = NULL WHERE id = %s", (draft_id,)
+                )
             self._db.execute(
                 "UPDATE approval_tokens SET used_at = now()"
                 " WHERE draft_id = %s AND used_at IS NULL",
@@ -866,6 +886,64 @@ class Repository:
             ),
         )
         return updated == 1
+
+    def refuse_card(self, draft_id: str, rev: int, reason: str) -> bool:
+        """Cancel a waiting draft whose card cannot be shown; False if it moved on.
+
+        The ``awaiting_approval -> cancelled`` edge for ``card_refused`` (the
+        caller checks it with ``check_transition``). A draft the cards service
+        refuses would otherwise stay first in the oldest first queue on every
+        pass and could hold back every other card (the laptop can write such
+        drafts). Its unused tokens are invalidated in the same transaction, so
+        no button of a card already shown stays live. ``reason`` is a short
+        code, kept in the ``card_refused`` audit event. Runner only.
+        """
+        details: dict[str, object] = {"rev": rev, "reason": reason}
+        _check_audit_details(details)
+
+        def work() -> bool:
+            cancelled = self._db.execute(
+                "UPDATE drafts SET status = 'cancelled' WHERE id = %s"
+                " AND status = 'awaiting_approval' AND current_rev = %s",
+                (draft_id, rev),
+            ).rowcount
+            if cancelled != 1:
+                return False
+            self._db.execute(
+                "UPDATE approval_tokens SET used_at = now()"
+                " WHERE draft_id = %s AND used_at IS NULL",
+                (draft_id,),
+            )
+            self._insert_audit("card_refused", draft_id, None, None, details)
+            return True
+
+        return self._run("refuse card", work)
+
+    def drafts_needing_cards(self, limit: int) -> list[str]:
+        """Waiting bid drafts whose card is missing or has no usable button, oldest first.
+
+        A draft needs a card when no message was recorded (a failed or unknown
+        send, or an MCP draft), or when no unused, unexpired token is left for
+        its current revision (a card whose tapped edit prompt failed). Reconcile
+        sends or re renders each with a fresh token set (spec 4.5 step 2).
+        """
+        if not 1 <= limit <= MAX_CARDS_PER_PASS:
+            raise ValueError(f"limit must be between 1 and {MAX_CARDS_PER_PASS}")
+        rows = self._run(
+            "list drafts needing cards",
+            lambda: self._db.execute(
+                "SELECT d.id::text FROM drafts d"
+                " WHERE d.kind = 'bid' AND d.status = 'awaiting_approval'"
+                " AND d.expires_at > clock_timestamp()"
+                " AND (d.telegram_message_id IS NULL OR NOT EXISTS ("
+                "   SELECT 1 FROM approval_tokens t WHERE t.draft_id = d.id"
+                "   AND t.rev = d.current_rev AND t.used_at IS NULL"
+                "   AND t.expires_at > clock_timestamp()))"
+                " ORDER BY d.created_at, d.id LIMIT %s",
+                (limit,),
+            ).fetchall(),
+        )
+        return [row[0] for row in rows]
 
     # Audit -----------------------------------------------------------------
 

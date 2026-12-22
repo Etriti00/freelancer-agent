@@ -42,6 +42,9 @@ class Reason(StrEnum):
     APPROVAL_EXPIRED = "approval_expired"
     PROJECT_CLOSED = "project_closed"
     BID_EXISTS = "bid_exists"
+    # The stored draft cannot be shown honestly (a hash, price, currency or text
+    # that submit would refuse), so it is never offered for approval.
+    CARD_REFUSED = "card_refused"
     PRICE_POLICY = "price_policy"
     # The stored revision no longer hashes to what the owner approved: no POST.
     APPROVAL_MISMATCH = "approval_mismatch"
@@ -65,7 +68,9 @@ ALLOWED: dict[tuple[DraftStatus, DraftStatus], frozenset[Reason]] = {
     (_S.AWAITING_APPROVAL, _S.APPROVED): frozenset({_R.OWNER_APPROVED}),
     (_S.AWAITING_APPROVAL, _S.REJECTED): frozenset({_R.OWNER_REJECTED}),
     (_S.AWAITING_APPROVAL, _S.EXPIRED): frozenset({_R.DRAFT_TTL}),
-    (_S.AWAITING_APPROVAL, _S.CANCELLED): frozenset({_R.PROJECT_CLOSED, _R.BID_EXISTS}),
+    (_S.AWAITING_APPROVAL, _S.CANCELLED): frozenset(
+        {_R.PROJECT_CLOSED, _R.BID_EXISTS, _R.CARD_REFUSED}
+    ),
     (_S.APPROVED, _S.SUBMITTING): frozenset({_R.CLAIMED}),
     (_S.APPROVED, _S.CANCELLED): frozenset({_R.PROJECT_CLOSED, _R.APPROVAL_EXPIRED}),
     (_S.SUBMITTING, _S.SUBMITTED): frozenset({_R.BID_PLACED, _R.OWN_BID_FOUND}),

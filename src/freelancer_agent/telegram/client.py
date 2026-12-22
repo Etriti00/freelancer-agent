@@ -27,6 +27,9 @@ TIMEOUT_S = 15.0
 MAX_RESPONSE_BYTES = 1024 * 1024
 _TOKEN = re.compile(r"^[0-9]{1,20}:[A-Za-z0-9_-]{20,100}$")
 _QUIET_LOGGERS = ("httpx2", "httpcore2")
+# The error code for editing a message to the content it already has.
+NOT_MODIFIED = "api_400_not_modified"
+_NOT_MODIFIED = "message is not modified"
 
 
 class TelegramError(Exception):
@@ -67,6 +70,8 @@ class _Envelope(_Wire):
     ok: StrictBool
     result: Any = None
     error_code: StrictInt | None = None
+    # Read only to recognise NOT_MODIFIED; never copied into an error.
+    description: str | None = None
     parameters: _Parameters | None = None
 
 
@@ -97,17 +102,31 @@ class TelegramClient:
             trust_env=False,
         )
 
+    @property
+    def owner_chat_id(self) -> int:
+        """The only chat this client sends to (and accepts replies from)."""
+        return self._chat_id
+
     def send_card(self, card: Card) -> int:
         """Send ``card`` to the owner; returns the new message id."""
         message = self._call("sendMessage", {"chat_id": self._chat_id, **_content(card)})
         return message.message_id
 
     def edit_card(self, message_id: int, card: Card) -> None:
-        """Replace a card's text and buttons; a card without buttons loses its keyboard."""
-        self._call(
-            "editMessageText",
-            {"chat_id": self._chat_id, "message_id": message_id, **_content(card)},
-        )
+        """Replace a card's text and buttons; a card without buttons loses its keyboard.
+
+        Telegram refuses an edit to the content the message already shows (as
+        after a repeated edit whose first attempt timed out but was applied);
+        that is the requested state, so it counts as done.
+        """
+        try:
+            self._call(
+                "editMessageText",
+                {"chat_id": self._chat_id, "message_id": message_id, **_content(card)},
+            )
+        except TelegramError as error:
+            if error.code != NOT_MODIFIED:
+                raise
 
     def _call(self, method: str, body: dict[str, Any]) -> _Message:
         outcome = self._post(method, body)
@@ -142,6 +161,9 @@ class TelegramClient:
         if not envelope.ok:
             retry = envelope.parameters.retry_after if envelope.parameters else None
             code = envelope.error_code if envelope.error_code is not None else status
+            if code == 400 and _NOT_MODIFIED in (envelope.description or "").casefold():
+                # An edit to the content the message already has: it is applied.
+                return TelegramError(NOT_MODIFIED)
             return TelegramError(
                 f"api_{code}" if 0 < code < 1000 else "api_other",
                 retry_after_s=None if retry is None else float(retry),
