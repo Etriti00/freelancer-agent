@@ -335,7 +335,6 @@ class TestGrants:
             "drafts_need_revision": (pinned, []),
             "drafts_laptop_limits": (pinned, []),
             "drafts_claim_guard": (pinned, []),
-            "laptop_cancel_draft": (pinned, ["fa_mcp"]),
         }
 
 
@@ -352,7 +351,7 @@ class TestRoleBehaviour:
         )
         db.execute(
             "INSERT INTO drafts (kind, project_id, source, expires_at)"
-            " VALUES ('bid', %s, 'mcp', now())",
+            " VALUES ('bid', %s, 'mcp', now() + interval '1 day')",
             (project,),
         )
 

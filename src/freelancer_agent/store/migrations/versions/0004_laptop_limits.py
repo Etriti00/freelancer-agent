@@ -9,32 +9,39 @@ or send anything, but it could stop others from doing so:
 
 * **Row locks.** ``UPDATE (status)`` on drafts also allowed ``SELECT ... FOR UPDATE``
   on every draft, so an open transaction could freeze card sending and approvals.
-  The privilege is gone. Cancelling its own waiting drafts goes through
-  ``laptop_cancel_draft``, which runs as the owner and touches nothing else. The
+  The privilege is gone, and with it cancelling: any way to change a committed draft
+  is a way to lock it. The owner rejects a laptop draft on its card. The laptop rule
+  in ``drafts_guard`` (0002) is now out of reach and no second safeguard. The
   revisions guard no longer locks the draft for this role.
 * **Drafts without a revision.** They have no card, yet held the one live bid slot of
   their project. A deferred constraint trigger refuses to commit any draft without
-  revision 1, for every role.
+  revision 1, for every role. Laptop drafts must also last 2 hours, since an expired
+  draft gets no card either.
 * **Floods.** At most 5 laptop drafts may wait and at most 20 may be created in 24
   hours, so bad drafts and their notices cannot bury the owner's cards. Writers take
   a transaction level advisory lock, so parallel transactions cannot each see room;
-  a snapshot older than that lock would, so this role must use READ COMMITTED.
+  a snapshot older than that lock would, so this role must use READ COMMITTED. The
+  creation time is the insert time, not the start of a transaction kept open.
 
-What a role can always do is hold locks on rows it has just written itself: its own
-drafts, the shared lock its foreign keys take on a project (which does not conflict
-with the runner's ``FOR NO KEY UPDATE``), and the unique index entry of an
-uncommitted draft. The connections of the other roles must bound that last wait with
-``lock_timeout``.
+What the role can still do is hold locks on rows it has just written itself: the
+shared lock its foreign keys take on a project (which does not conflict with ``FOR NO
+KEY UPDATE``), and the unique index entries of its at most 5 uncommitted drafts. The
+connections of the other roles must bound that last wait with ``lock_timeout``.
 
-For the runner, a claim is now stamped by the database and only a claim sets it, and
-an unknown outcome is judged only once the claim is 10 minutes old (the copy of
-``CLAIM_STALLED_AFTER``; a test keeps the two equal). A retry before that could place
-a second bid. A bid that was found settles the draft at any time.
+Claims are stamped by the database. An unknown outcome is judged, and a released
+draft is claimed again, only once the last claim is 10 minutes old (the copy of
+``CLAIM_STALLED_AFTER``; a test keeps the two equal): before that the first submit may
+still reach Freelancer, and a retry could place a second bid. A bid that was found
+settles the draft at any time.
 
-Refuses to run while an unfinished draft without a revision exists: such a draft
-needs a decision first. Takes short exclusive locks on drafts and draft_revisions;
-run it while no job is live. Reversible: downgrade restores the grant and the old
-guard and deletes no data.
+Refuses to run while an unfinished draft without a revision, or a claimed draft
+without a claim time, exists: such a draft needs a decision first.
+
+Upgrade and downgrade lock drafts and draft_revisions completely until they commit,
+and give up after the usual ``lock_timeout``: run them while no job is live. A later
+migration that inserts drafts and then alters the table must first run ``SET
+CONSTRAINTS drafts_need_revision IMMEDIATE``. Reversible: downgrade restores the grant
+and the old guard and deletes no data.
 """
 
 from __future__ import annotations
@@ -51,7 +58,9 @@ down_revision = "0003"
 branch_labels = None
 depends_on = None
 
+# Locked first: a writer still open must not slip in between the check and the triggers.
 PRECONDITIONS_SQL = """
+LOCK TABLE public.drafts, public.draft_revisions IN ACCESS EXCLUSIVE MODE;
 DO $$
 BEGIN
     IF EXISTS (
@@ -63,30 +72,17 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'an unfinished draft has no revision: cancel it before this upgrade';
     END IF;
+    IF EXISTS (
+        SELECT 1 FROM public.drafts
+        WHERE status IN ('submitting', 'submit_unknown') AND claimed_at IS NULL
+    ) THEN
+        RAISE EXCEPTION 'a claimed draft has no claim time: settle it before this upgrade';
+    END IF;
 END
 $$;
 """
 
-LOCKS_SQL = """
-REVOKE UPDATE (status) ON public.drafts FROM fa_mcp;
-
--- SECURITY DEFINER: the caller has no UPDATE on drafts. The conditions below are
--- the whole of what it may change.
-CREATE FUNCTION public.laptop_cancel_draft(draft uuid) RETURNS boolean
-    LANGUAGE sql
-    SECURITY DEFINER
-    SET search_path = pg_catalog, pg_temp
-BEGIN ATOMIC
-    WITH cancelled AS (
-        UPDATE public.drafts SET status = 'cancelled'
-        WHERE id = draft AND source = 'mcp' AND status = 'awaiting_approval'
-        RETURNING 1
-    )
-    SELECT EXISTS (SELECT 1 FROM cancelled);
-END;
-REVOKE ALL ON FUNCTION public.laptop_cancel_draft(uuid) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.laptop_cancel_draft(uuid) TO fa_mcp;
-"""
+LOCKS_SQL = "REVOKE UPDATE (status) ON public.drafts FROM fa_mcp"
 
 REVISIONS_GUARD_SQL = """
 CREATE OR REPLACE FUNCTION public.draft_revisions_guard() RETURNS trigger
@@ -237,7 +233,14 @@ BEGIN
         RAISE EXCEPTION 'laptop drafts must be created at READ COMMITTED'
             USING ERRCODE = 'insufficient_privilege', CONSTRAINT = 'draft_laptop_isolation';
     END IF;
+    IF NEW.expires_at < clock_timestamp() + interval '2 hours' THEN
+        RAISE EXCEPTION 'a laptop draft must last at least 2 hours'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'draft_laptop_expiry';
+    END IF;
+    -- An arbitrary key, reserved for counting laptop drafts; used nowhere else.
     PERFORM pg_advisory_xact_lock(4604, 1);
+    -- The column default is the start of the transaction, which can be days ago.
+    NEW.created_at := clock_timestamp();
     SELECT count(*) FILTER (WHERE status = 'awaiting_approval'),
         count(*) FILTER (WHERE created_at > clock_timestamp() - interval '24 hours')
     INTO waiting, recent
@@ -264,18 +267,20 @@ CREATE FUNCTION public.drafts_claim_guard() RETURNS trigger
     SET search_path = pg_catalog, pg_temp
 AS $$
 BEGIN
-    IF public.caller_is('fa_drafter') OR public.caller_is('fa_approver') THEN
+    IF ((OLD.status = 'approved' AND NEW.status = 'submitting')
+        OR (OLD.status = 'submit_unknown' AND NEW.status IN ('approved', 'failed')))
+        AND OLD.claimed_at > clock_timestamp() - interval '10 minutes' THEN
+        RAISE EXCEPTION 'the submit of the last claim may still reach Freelancer'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'draft_claim_too_fresh';
+    END IF;
+    -- The runner is the only role that may write claimed_at.
+    IF public.caller_is('fa_drafter') THEN
         IF OLD.status = 'approved' AND NEW.status = 'submitting' THEN
             NEW.claimed_at := clock_timestamp();
         ELSIF NEW.claimed_at IS DISTINCT FROM OLD.claimed_at THEN
             RAISE EXCEPTION 'only a claim sets the claim time'
                 USING ERRCODE = 'check_violation', CONSTRAINT = 'draft_claim_time';
         END IF;
-    END IF;
-    IF OLD.status = 'submit_unknown' AND NEW.status IN ('approved', 'failed')
-        AND OLD.claimed_at > clock_timestamp() - interval '10 minutes' THEN
-        RAISE EXCEPTION 'the submit of this claim may still reach Freelancer'
-            USING ERRCODE = 'check_violation', CONSTRAINT = 'draft_claim_too_fresh';
     END IF;
     RETURN NEW;
 END;
@@ -286,13 +291,13 @@ CREATE TRIGGER drafts_claim_guard BEFORE UPDATE ON public.drafts
 """
 
 DOWNGRADE_SQL = """
+LOCK TABLE public.drafts, public.draft_revisions IN ACCESS EXCLUSIVE MODE;
 DROP TRIGGER IF EXISTS drafts_claim_guard ON public.drafts;
 DROP TRIGGER IF EXISTS drafts_laptop_limits ON public.drafts;
 DROP TRIGGER IF EXISTS drafts_need_revision ON public.drafts;
 DROP TRIGGER IF EXISTS draft_revisions_guard ON public.draft_revisions;
 DROP FUNCTION IF EXISTS public.drafts_claim_guard(), public.drafts_laptop_limits(),
-    public.drafts_need_revision(), public.draft_revisions_guard(),
-    public.laptop_cancel_draft(uuid);
+    public.drafts_need_revision(), public.draft_revisions_guard();
 GRANT UPDATE (status) ON public.drafts TO fa_mcp;
 """
 

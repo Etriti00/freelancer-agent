@@ -4,7 +4,9 @@ connections, on a server of their own."""
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from typing import Any, LiteralString
 
@@ -18,7 +20,6 @@ from tests.e2e.test_store_guards import (
     Blocked,
     add_revision,
     approve,
-    laptop_cancels,
     new_draft,
     refusal,
     refused_with,
@@ -85,56 +86,82 @@ class TestNeedsRevision:
         db.execute("SET CONSTRAINTS ALL IMMEDIATE")
 
 
+INSERT: LiteralString = (
+    "INSERT INTO drafts (kind, project_id, source, expires_at)"
+    " VALUES ('bid', %s, 'runner', clock_timestamp() + %s)"
+)
+
+
 class TestLimits:
-    def fill(self, db: Conn, count: int, *, cancel: bool = False) -> None:
-        """``count`` laptop drafts, as the laptop makes them."""
+    def fill(self, db: Conn, count: int, *, reject: bool = False) -> None:
+        """``count`` laptop drafts, as the laptop makes them; the owner may reject each."""
         for number in range(count):
             reset_role(db)
             project = insert_project(db, 9000 + number)
             as_role(db, "fa_mcp")
             draft = laptop_draft(db, project)
-            if cancel:
-                assert laptop_cancels(db, draft)
-        reset_role(db)
+            reset_role(db)
+            if reject:
+                set_status(db, draft, "rejected")
 
-    def one_more(self, db: Conn, role: str = "fa_mcp") -> str | None:
+    def one_more(
+        self, db: Conn, role: str = "fa_mcp", lasts: timedelta = timedelta(days=1)
+    ) -> str | None:
         reset_role(db)
         project = insert_project(db, 8000)
         as_role(db, role)
-        query: LiteralString = (
-            "INSERT INTO drafts (kind, project_id, source, expires_at)"
-            " VALUES ('bid', %s, 'runner', now())"
-        )
-        return refusal(db, query, (project,))
+        return refusal(db, INSERT, (project, lasts))
 
     def test_five_laptop_drafts_may_wait(self, db: Conn) -> None:
         self.fill(db, 5)
         assert self.one_more(db) == "draft_laptop_waiting_limit"
 
-    def test_a_cancelled_draft_makes_room(self, db: Conn) -> None:
-        self.fill(db, 5)
-        draft = db.execute("SELECT id::text FROM drafts LIMIT 1").fetchone()
-        assert draft is not None
-        as_role(db, "fa_mcp")
-        assert laptop_cancels(db, draft[0])
+    def test_a_rejected_draft_makes_room(self, db: Conn) -> None:
+        self.fill(db, 4)
+        self.fill_one_rejected(db)
         assert self.one_more(db) is None
 
-    def test_twenty_laptop_drafts_may_be_made_in_a_day(self, db: Conn) -> None:
-        self.fill(db, 19, cancel=True)
-        reset_role(db)
+    def fill_one_rejected(self, db: Conn) -> None:
         project = insert_project(db, 7000)
         as_role(db, "fa_mcp")
-        laptop_cancels(db, laptop_draft(db, project))
+        draft = laptop_draft(db, project)
+        reset_role(db)
+        set_status(db, draft, "rejected")
+
+    def test_twenty_laptop_drafts_may_be_made_in_a_day(self, db: Conn) -> None:
+        self.fill(db, 19, reject=True)
+        self.fill_one_rejected(db)
         assert self.one_more(db) == "draft_laptop_daily_limit"
 
-    def test_yesterdays_drafts_do_not_count(self, db: Conn) -> None:
-        self.fill(db, 20, cancel=True)
-        db.execute("UPDATE drafts SET created_at = now() - interval '25 hours'")
-        assert self.one_more(db) is None
+    @pytest.mark.parametrize(
+        ("age", "outcome"),
+        [
+            (timedelta(hours=23, minutes=59), "draft_laptop_daily_limit"),
+            (timedelta(hours=24, minutes=1), None),
+        ],
+    )
+    def test_drafts_count_for_24_hours(self, db: Conn, age: timedelta, outcome: str | None) -> None:
+        self.fill(db, 20, reject=True)
+        db.execute("UPDATE drafts SET created_at = clock_timestamp() - %s", (age,))
+        assert self.one_more(db) == outcome
+
+    def test_a_draft_from_an_old_transaction_counts_from_its_insert(self, db: Conn) -> None:
+        db.execute("SELECT pg_sleep(0.3)")  # now() stays at the start of the transaction
+        self.fill(db, 1)
+        row = db.execute("SELECT created_at >= now() + interval '0.3 seconds' FROM drafts")
+        assert row.fetchone() == (True,)
+
+    def test_a_laptop_draft_lasts_long_enough_for_a_card(self, db: Conn) -> None:
+        assert self.one_more(db, lasts=timedelta(minutes=119)) == "draft_laptop_expiry"
+        with db.transaction(force_rollback=True):
+            reset_role(db)
+            project = insert_project(db, 8001)
+            as_role(db, "fa_mcp")
+            assert refusal(db, INSERT, (project, timedelta(minutes=121))) is None
 
     def test_the_runner_is_not_limited(self, db: Conn) -> None:
         self.fill(db, 5)
-        assert self.one_more(db, "fa_drafter") is None
+        assert self.one_more(db, "fa_drafter", timedelta(0)) is None
 
 
 class TestClaims:
@@ -150,7 +177,7 @@ class TestClaims:
 
     @pytest.mark.parametrize("value", ["NULL", "'2020-01-01'"])
     def test_a_claim_cannot_be_aged_by_hand(self, db: Conn, value: str) -> None:
-        draft = insert_open_draft(db, 1, "submit_unknown", claimed_ago=timedelta(0))
+        draft = insert_open_draft(db, 1, "submit_unknown", claimed_ago=2 * CLAIM_STALLED_AFTER)
         as_role(db, "fa_drafter")
         for change in ("", ", status = 'failed'"):
             query = sql.SQL("UPDATE drafts SET claimed_at = {}{} WHERE id = %s").format(
@@ -185,6 +212,23 @@ class TestClaims:
             )
             == outcome
         )
+
+    @pytest.mark.parametrize(
+        ("ago", "outcome"),
+        [
+            (CLAIM_STALLED_AFTER - timedelta(seconds=20), "draft_claim_too_fresh"),
+            (CLAIM_STALLED_AFTER, None),
+        ],
+    )
+    def test_a_released_draft_is_claimed_again_only_when_the_claim_is_dead(
+        self, db: Conn, ago: timedelta, outcome: str | None
+    ) -> None:
+        # The first job may still be sending when somebody releases its draft.
+        draft = insert_open_draft(db, 1, "submitting", claimed_ago=ago)
+        as_role(db, "fa_drafter")
+        set_status(db, draft, "approved")
+        claim: LiteralString = "UPDATE drafts SET status = 'submitting' WHERE id = %s"
+        assert refusal(db, claim, (draft,)) == outcome
 
 
 @pytest.fixture(scope="module")
@@ -226,6 +270,43 @@ class TestMigration:
             assert db.execute(GUARDS).fetchone() == before
             upgrade(server.owner_url)
             assert db.execute(GUARDS).fetchone() == after
+
+    def test_it_refuses_a_claimed_draft_without_a_claim_time(self, server: DatabaseUrls) -> None:
+        downgrade(server.owner_url, "0003")
+        with psycopg.connect(server.superuser_url) as db:
+            draft = insert_open_draft(db, 60002, "submit_unknown")
+        with pytest.raises(Exception, match="a claimed draft has no claim time"):
+            upgrade(server.owner_url)
+        with psycopg.connect(server.superuser_url) as db:
+            set_status(db, draft, "failed")
+        upgrade(server.owner_url)
+
+    def test_a_draft_committed_while_it_waits_is_still_checked(self, server: DatabaseUrls) -> None:
+        downgrade(server.owner_url, "0003")
+        with (
+            psycopg.connect(server.superuser_url) as laptop,
+            psycopg.connect(server.superuser_url, autocommit=True) as admin,
+            ThreadPoolExecutor(1) as pool,
+        ):
+            draft = new_draft(laptop, insert_project(laptop, 60003), source="mcp")
+            upgrading = pool.submit(upgrade, server.owner_url)
+            try:
+                wait_for_a_blocked_backend(admin)
+            finally:
+                laptop.commit()
+            with pytest.raises(Exception, match="an unfinished draft has no revision"):
+                upgrading.result(10)
+            set_status(admin, draft, "cancelled")
+        upgrade(server.owner_url)
+
+
+def wait_for_a_blocked_backend(admin: Conn) -> None:
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        if admin.execute("SELECT 1 FROM pg_locks WHERE NOT granted").fetchone():
+            return
+        time.sleep(0.02)
+    raise AssertionError("nothing waits for a lock")
 
 
 class TestRaces:

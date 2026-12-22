@@ -145,12 +145,6 @@ def refusal(db: Conn, query: Query, params: tuple[Any, ...] = ()) -> str | None:
     return None
 
 
-def laptop_cancels(db: Conn, draft: str) -> bool:
-    row = db.execute("SELECT laptop_cancel_draft(%s)", (draft,)).fetchone()
-    assert row is not None
-    return row[0]
-
-
 class TestStatusMachine:
     def test_the_database_allows_exactly_the_python_edges(self, db: Conn, ids: Ids) -> None:
         """All 72 moves between different statuses, compared with ALLOWED."""
@@ -436,12 +430,12 @@ class TestLaptopRole:
     @pytest.mark.parametrize(
         ("setup", "target"),
         [
-            ("awaiting_approval", "rejected"),  # an allowed edge, but not a cancel
+            ("awaiting_approval", "rejected"),
             ("awaiting_approval", "expired"),
-            ("approved", "cancelled"),  # a cancel, but no longer waiting
+            ("approved", "cancelled"),
         ],
     )
-    def test_the_laptop_only_cancels_its_own_waiting_drafts(
+    def test_the_laptop_cannot_move_its_own_drafts(
         self, db: Conn, ids: Ids, setup: str, target: str
     ) -> None:
         own = new_draft(db, ids.project(db), source="mcp")
@@ -454,23 +448,16 @@ class TestLaptopRole:
             refusal(db, "UPDATE drafts SET status = %s WHERE id = %s", (target, own))
             == "InsufficientPrivilege"
         )
-        assert laptop_cancels(db, own) is (setup == "awaiting_approval")
 
-    def test_the_laptop_cannot_cancel_runner_drafts_but_can_cancel_its_own(
-        self, db: Conn, ids: Ids
-    ) -> None:
+    def test_the_laptop_cancels_neither_runner_drafts_nor_its_own(self, db: Conn, ids: Ids) -> None:
         own = new_draft(db, ids.project(db), source="mcp")
         runner = new_draft(db, ids.project(db))
         as_role(db, "fa_mcp")
-        assert (
-            refusal(db, "UPDATE drafts SET status = 'cancelled' WHERE id = %s", (runner,))
-            == "InsufficientPrivilege"
-        )
-        assert laptop_cancels(db, runner) is False
-        assert laptop_cancels(db, own) is True
-        assert laptop_cancels(db, own) is False
-        rows = db.execute("SELECT id::text, status FROM drafts").fetchall()
-        assert dict(rows) == {own: "cancelled", runner: "awaiting_approval"}
+        for draft in (runner, own):
+            assert (
+                refusal(db, "UPDATE drafts SET status = 'cancelled' WHERE id = %s", (draft,))
+                == "InsufficientPrivilege"
+            )
 
     def test_the_laptop_cannot_rewrite_a_draft_without_changing_it(
         self, db: Conn, ids: Ids
@@ -515,6 +502,14 @@ class TestRealRoles:
         approve(db, draft, rev=2, content_hash=HASH_2)
         set_status(db, draft, "approved")
 
+    def age_claim(self, db: Conn, draft: str) -> None:
+        reset_role(db)
+        db.execute(
+            "UPDATE drafts SET claimed_at = claimed_at - interval '10 minutes' WHERE id = %s",
+            (draft,),
+        )
+        as_role(db, "fa_drafter")
+
     def test_runner_claims_submits_and_recovers(self, db: Conn, ids: Ids) -> None:
         draft = draft_in(db, ids, "approved")
         as_role(db, "fa_drafter")
@@ -524,14 +519,10 @@ class TestRealRoles:
             (draft,),
         )
         set_status(db, draft, "submit_unknown")
-        reset_role(db)
-        db.execute(
-            "UPDATE drafts SET claimed_at = claimed_at - interval '10 minutes' WHERE id = %s",
-            (draft,),
-        )
-        as_role(db, "fa_drafter")
+        self.age_claim(db, draft)
         set_status(db, draft, "approved", bump_recoveries=True)  # needs SELECT on approvals
         set_status(db, draft, "submitting")
+        self.age_claim(db, draft)
         set_status(db, draft, "approved")  # kill switch release
         set_status(db, draft, "submitting")
         db.execute(
