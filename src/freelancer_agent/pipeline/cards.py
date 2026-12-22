@@ -9,9 +9,10 @@ send_cards`` and reconcile all use this one path. For each draft it:
    a blocking proposal issue, a revision in another currency than the project,
    or a text the renderer refuses. Submit would refuse each of those, so the
    owner is never offered Approve on them, and cancelling keeps them from
-   holding the oldest first queue. The cancel invalidates the draft's unused
-   tokens, and the owner gets a notice (the card shown before is replaced by
-   it), built from the project id and the reason code only;
+   holding the queue (the runner's drafts first, then oldest first). The
+   cancel invalidates the draft's unused tokens, and the owner gets a notice
+   (the card shown before is replaced by it), built from the project id and the
+   reason code only;
 2. mints a fresh token set, which invalidates every unused token of the draft
    and, when a card was shown before, clears its recorded message in the same
    transaction, so a failure from here on leaves the draft for reconcile;
@@ -25,8 +26,10 @@ a fresh card, whose new tokens disable any copy that did arrive. An edit is
 repeated, since an edit to the content already shown counts as done. A card
 left on screen after a failed edit keeps buttons whose tokens were invalidated;
 decide answers their taps with "This draft changed". ``close`` settles the card of a
-draft that stopped waiting without the owner's tap. Raw tokens go only into the
-card's buttons (spec 8); the MCP server never imports this module (ADR 0007).
+draft that stopped waiting without the owner's tap. In a pass over many drafts each
+stands alone: a database refusal about one is reported and the rest go on. Raw
+tokens go only into the card's buttons (spec 8); the MCP server never imports this
+module (ADR 0007).
 """
 
 from __future__ import annotations
@@ -36,6 +39,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from enum import StrEnum
+from functools import partial
 from typing import Protocol
 
 from freelancer_agent.domain.content_hash import ApprovedContent
@@ -53,6 +57,7 @@ from freelancer_agent.store.repository import (
     CardSource,
     DraftNotAwaitingError,
     Repository,
+    StoreError,
 )
 from freelancer_agent.telegram.client import TelegramError
 from freelancer_agent.telegram.render import (
@@ -98,6 +103,11 @@ class CardResult(StrEnum):
     STALE = "stale"
     # The card shows how the draft ended and has no buttons.
     CLOSED = "closed"
+    # The database refused a step for this draft, for example a lock somebody else
+    # kept. A waiting draft gets a fresh card in the next pass, which also disables the
+    # buttons of a card that was delivered but not recorded. An ended draft is not
+    # tried again: its old card stays, with buttons whose tokens are invalid.
+    STORE_FAILED = "store_failed"
     # Not tried: Telegram was down or the pass was out of time.
     SKIPPED = "skipped"
 
@@ -106,7 +116,8 @@ class CardResult(StrEnum):
 class CardOutcome:
     draft_id: str
     result: CardResult
-    # A short code (a Telegram error code or a refusal reason), never free text.
+    # A short code (a Telegram error code, a refusal reason or an SQLSTATE), never
+    # free text.
     detail: str | None = None
     # For a refusal: the Telegram error code if the owner's notice was not delivered.
     notice_error: str | None = None
@@ -273,12 +284,13 @@ class CardsService:
         endings: Sequence[tuple[str, StatusNote]] = (),
     ) -> list[CardOutcome]:
         """Close the cards of the drafts in ``endings``, then send or re render every
-        waiting draft that needs a card, oldest first.
+        waiting draft that needs a card, the runner's first, then oldest first.
 
         Stops starting new cards once ``PASS_BUDGET_S`` has passed; the rest wait
         for the next run. Refused drafts are cancelled, so they never hold the
         front of the queue. When Telegram cannot be reached for an ending, nothing
-        more is tried: each call would wait for its own retries to run out.
+        more is tried: each call would wait for its own retries to run out. A draft
+        whose row the database will not give up is reported and the rest go on.
         """
         started = self._clock()
         outcomes: list[CardOutcome] = []
@@ -287,15 +299,24 @@ class CardsService:
             if down or self._clock() - started > PASS_BUDGET_S:
                 outcomes.append(CardOutcome(draft_id, CardResult.SKIPPED))
                 continue
-            outcomes.append(self.close(draft_id, note))
+            outcomes.append(self._alone(draft_id, partial(self.close, draft_id, note)))
             down = _is_outage(outcomes[-1])
         if down:
             return outcomes
         for draft_id in self._repo.drafts_needing_cards(limit):
             if self._clock() - started > PASS_BUDGET_S:
                 break
-            outcomes.append(self.show(draft_id))
+            outcomes.append(self._alone(draft_id, partial(self.show, draft_id)))
         return outcomes
+
+    @staticmethod
+    def _alone(draft_id: str, step: Callable[[], CardOutcome]) -> CardOutcome:
+        try:
+            return step()
+        except StoreError as error:
+            if not error.about_one_row:
+                raise
+            return CardOutcome(draft_id, CardResult.STORE_FAILED, error.sqlstate)
 
     def show(self, draft_id: str) -> CardOutcome:
         """Show one draft's current revision to the owner with fresh tokens."""
