@@ -353,6 +353,29 @@ class TestRaces:
                 blocked.finish()
         assert refused_with(blocked) == "draft_laptop_waiting_limit"
 
+    def test_the_wait_for_the_limit_counts_against_the_lifetime(self, server: DatabaseUrls) -> None:
+        url = server.superuser_url
+        with psycopg.connect(url) as setup:
+            insert_project(setup, 61020)
+            insert_project(setup, 61021)
+        with (
+            psycopg.connect(url) as first,
+            psycopg.connect(url) as second,
+            psycopg.connect(url, autocommit=True) as admin,
+        ):
+            as_role(first, "fa_mcp")
+            as_role(second, "fa_mcp")
+            laptop_draft(first, 61020)
+            lasts = timedelta(hours=2, milliseconds=500)
+            blocked = Blocked(second, lambda c: c.execute(INSERT, (61021, lasts)) and None)
+            try:
+                wait_until_blocked(admin, second.info.backend_pid)
+                admin.execute("SELECT pg_sleep(0.6)")
+                first.commit()
+            finally:
+                blocked.finish()
+        assert refused_with(blocked) == "draft_laptop_expiry"
+
     @pytest.mark.parametrize(
         "level", [psycopg.IsolationLevel.REPEATABLE_READ, psycopg.IsolationLevel.SERIALIZABLE]
     )

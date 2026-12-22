@@ -233,14 +233,14 @@ BEGIN
         RAISE EXCEPTION 'laptop drafts must be created at READ COMMITTED'
             USING ERRCODE = 'insufficient_privilege', CONSTRAINT = 'draft_laptop_isolation';
     END IF;
-    IF NEW.expires_at < clock_timestamp() + interval '2 hours' THEN
-        RAISE EXCEPTION 'a laptop draft must last at least 2 hours'
-            USING ERRCODE = 'check_violation', CONSTRAINT = 'draft_laptop_expiry';
-    END IF;
     -- An arbitrary key, reserved for counting laptop drafts; used nowhere else.
     PERFORM pg_advisory_xact_lock(4604, 1);
     -- The column default is the start of the transaction, which can be days ago.
     NEW.created_at := clock_timestamp();
+    IF NEW.expires_at < NEW.created_at + interval '2 hours' THEN
+        RAISE EXCEPTION 'a laptop draft must last at least 2 hours'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'draft_laptop_expiry';
+    END IF;
     SELECT count(*) FILTER (WHERE status = 'awaiting_approval'),
         count(*) FILTER (WHERE created_at > clock_timestamp() - interval '24 hours')
     INTO waiting, recent
