@@ -7,7 +7,7 @@ too long or lost their project, and starting lost submit runs (journeys 10 and 2
 from __future__ import annotations
 
 from collections.abc import Iterator
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -15,8 +15,9 @@ from pydantic import SecretStr
 
 from freelancer_agent.domain.transitions import DraftStatus, Reason
 from freelancer_agent.freelancer.client import FreelancerClient
-from freelancer_agent.pipeline.cards import CardResult, CardsService
+from freelancer_agent.pipeline.cards import MAX_ATTEMPTS, CardResult, CardsService
 from freelancer_agent.pipeline.reconcile import (
+    CLOCK_MARGIN,
     MAX_FAILED_READS,
     MAX_PROJECT_CHECKS,
     Moved,
@@ -35,8 +36,8 @@ from tests.fixtures.freelancer_stub import (
     self_json,
 )
 from tests.fixtures.llm_service import Conn
-from tests.fixtures.postgres import as_role, reset_role
-from tests.fixtures.telegram_stub import BOT_TOKEN, OWNER_CHAT_ID, StubTelegram
+from tests.fixtures.postgres import as_role, insert_draft, insert_project, reset_role
+from tests.fixtures.telegram_stub import BOT_TOKEN, OWNER_CHAT_ID, StubTelegram, api_error
 
 SELF = "users/0.1/self/"
 BIDS = "projects/0.1/bids/"
@@ -99,6 +100,11 @@ def status(db: Conn, draft_id: str) -> str:
     return row[0]
 
 
+def bid(project_id: int, *, ago: timedelta = timedelta(0), **changes: Any) -> dict[str, Any]:
+    submitted = int((datetime.now(UTC) - ago).timestamp())
+    return {**bid_json(project_id), "time_submitted": submitted, **changes}
+
+
 def give_card(db: Conn, draft_id: str) -> None:
     reset_role(db)
     db.execute("UPDATE drafts SET telegram_message_id = 101 WHERE id = %s", (draft_id,))
@@ -116,7 +122,7 @@ class TestRecovery:
     ) -> None:
         draft_id = insert_open_draft(db, 7, "submitting", claimed_ago=STALLED)
         give_card(db, draft_id)
-        freelancer_stub.success(BIDS, {"bids": [bid_json(6), bid_json(7)]})
+        freelancer_stub.success(BIDS, {"bids": [bid(6), bid(7)]})
         done = run(reconciler, db)
         assert done.moved == [
             Moved(draft_id, 7, S.SUBMIT_UNKNOWN, R.OUTCOME_UNKNOWN),
@@ -126,13 +132,16 @@ class TestRecovery:
         assert row == (bid_json(7)["id"],)
         assert telegram_stub.calls[0].body["text"] == "Draft for project #7: Submitted"
         assert (submits.started, done.faults, done.unconfirmed) == ([], [], [])
+        # All own bids are read: a project filter that failed would look like absence.
+        (query,) = [r.query for r in freelancer_stub.requests if r.path == BIDS]
+        assert [name for name, _ in query if name.endswith("[]")] == ["bidders[]"]
 
     def test_a_dead_submit_whose_bid_never_arrived_is_retried_once_in_its_own_run(
         self, reconciler: Reconciler, db: Conn, freelancer_stub: StubFreelancer, submits: Submits
     ) -> None:
         draft_id = insert_open_draft(db, 7, "submitting", approved_ago=STALLED, claimed_ago=STALLED)
         is_open(freelancer_stub, 7)
-        freelancer_stub.success(BIDS, {"bids": [bid_json(6)]})
+        freelancer_stub.success(BIDS, {"bids": [bid(6)]})
         done = run(reconciler, db)
         assert [m.reason for m in done.moved] == [R.OUTCOME_UNKNOWN, R.PROVEN_ABSENT]
         assert (submits.started, done.dispatched) == ([draft_id], [draft_id])
@@ -150,10 +159,96 @@ class TestRecovery:
     def test_a_retracted_bid_is_never_placed_again(
         self, reconciler: Reconciler, db: Conn, freelancer_stub: StubFreelancer, submits: Submits
     ) -> None:
-        draft_id = insert_open_draft(db, 7, "submit_unknown", approved_ago=STALLED)
-        freelancer_stub.success(BIDS, {"bids": [bid_json(7, retracted=True)]})
+        draft_id = insert_open_draft(
+            db, 7, "submit_unknown", approved_ago=STALLED, claimed_ago=STALLED
+        )
+        freelancer_stub.success(BIDS, {"bids": [bid(7, retracted=True)]})
         run(reconciler, db)
         assert (status(db, draft_id), submits.started) == ("submitted", [])
+
+    def test_a_bid_from_before_the_claim_is_not_taken_for_its_outcome(
+        self, reconciler: Reconciler, db: Conn, freelancer_stub: StubFreelancer, submits: Submits
+    ) -> None:
+        draft_id = insert_open_draft(
+            db, 7, "submit_unknown", approved_ago=STALLED, claimed_ago=STALLED
+        )
+        old = bid(7, ago=STALLED + CLOCK_MARGIN + timedelta(minutes=1), retracted=True)
+        freelancer_stub.success(BIDS, {"bids": [old]})
+        done = run(reconciler, db)
+        assert done.moved == [Moved(draft_id, 7, S.FAILED, R.OUTCOME_UNKNOWN)]
+        assert (done.unconfirmed, submits.started) == ([7], [])
+
+    def test_a_clock_that_runs_behind_does_not_hide_a_bid(
+        self, reconciler: Reconciler, db: Conn, freelancer_stub: StubFreelancer
+    ) -> None:
+        draft_id = insert_open_draft(db, 7, "submit_unknown", claimed_ago=STALLED)
+        behind = STALLED + CLOCK_MARGIN - timedelta(minutes=1)
+        freelancer_stub.success(BIDS, {"bids": [bid(7, ago=behind)]})
+        run(reconciler, db)
+        assert status(db, draft_id) == "submitted"
+
+    def test_the_newest_bid_on_the_project_is_the_outcome(
+        self, reconciler: Reconciler, db: Conn, freelancer_stub: StubFreelancer
+    ) -> None:
+        insert_open_draft(db, 7, "submit_unknown", claimed_ago=STALLED)
+        old = bid(7, ago=timedelta(days=9), id=1, retracted=True)
+        freelancer_stub.success(BIDS, {"bids": [old, bid(7, id=2), old | {"id": 3}]})
+        run(reconciler, db)
+        assert db.execute("SELECT submitted_remote_id FROM drafts").fetchone() == (2,)
+
+    def test_a_list_with_other_bidders_proves_nothing(
+        self, reconciler: Reconciler, db: Conn, freelancer_stub: StubFreelancer, submits: Submits
+    ) -> None:
+        draft_id = insert_open_draft(
+            db, 7, "submit_unknown", approved_ago=STALLED, claimed_ago=STALLED
+        )
+        freelancer_stub.success(BIDS, {"bids": [bid(7, bidder_id=5)]})
+        done = run(reconciler, db)
+        assert (done.unconfirmed, done.faults) == ([7], ["own_bids:foreign_bids"])
+        assert (status(db, draft_id), submits.started) == ("submit_unknown", [])
+
+    @pytest.mark.parametrize(
+        ("bids", "expected"), [([], "submit_unknown"), ([bid(7)], "submitted")]
+    )
+    def test_a_submit_that_may_still_arrive_is_settled_only_by_its_bid(  # noqa: PLR0913, PLR0917
+        self,
+        reconciler: Reconciler,
+        db: Conn,
+        freelancer_stub: StubFreelancer,
+        submits: Submits,
+        bids: list[Any],
+        expected: str,
+    ) -> None:
+        draft_id = insert_open_draft(
+            db, 7, "submit_unknown", approved_ago=OVERDUE, claimed_ago=timedelta(minutes=1)
+        )
+        freelancer_stub.success(BIDS, {"bids": bids})
+        done = run(reconciler, db)
+        assert (status(db, draft_id), submits.started, done.unconfirmed) == (expected, [], [])
+
+    def test_the_kill_switch_does_not_stop_a_recovery_but_its_retry(
+        self, reconciler: Reconciler, db: Conn, freelancer_stub: StubFreelancer, submits: Submits
+    ) -> None:
+        draft_id = insert_open_draft(
+            db, 7, "submit_unknown", approved_ago=STALLED, claimed_ago=STALLED
+        )
+        is_open(freelancer_stub, 7)
+        done = run(reconciler, db, submits_allowed=False)
+        assert (status(db, draft_id), submits.started, done.dispatched) == ("approved", [], [])
+
+    def test_a_retry_without_a_valid_approval_ends_and_the_others_go_on(
+        self, reconciler: Reconciler, db: Conn, submits: Submits
+    ) -> None:
+        broken = insert_open_draft(db, 7, "submit_unknown", claimed_ago=STALLED)
+        other = insert_open_draft(db, 8, "submit_unknown", claimed_ago=STALLED)
+        # The guards make this impossible, so they have to be off to build it.
+        db.execute("SET session_replication_role = replica")
+        db.execute("UPDATE approvals SET content_hash = %s WHERE draft_id = %s", ("d" * 64, broken))
+        db.execute("SET session_replication_role = origin")
+        done = run(reconciler, db, submits_allowed=False)
+        assert (status(db, broken), status(db, other)) == ("failed", "approved")
+        assert done.unconfirmed == [7]
+        assert done.faults[0] == "transition:proven_absent"
 
     def test_a_live_submit_is_left_alone(
         self, reconciler: Reconciler, db: Conn, freelancer_stub: StubFreelancer
@@ -241,6 +336,45 @@ class TestRetiring:
         done = run(reconciler, db)
         assert done.faults == ["project:404"]
         assert (status(db, first), status(db, second)) == ("approved", "cancelled")
+
+    def test_deleted_projects_do_not_end_the_checks(
+        self, reconciler: Reconciler, db: Conn, freelancer_stub: StubFreelancer
+    ) -> None:
+        for project_id in range(1, MAX_FAILED_READS + 1):
+            insert_open_draft(db, project_id, "awaiting_approval")
+            freelancer_stub.reply(project_path(project_id), Reply(status=404))
+        last = insert_open_draft(db, 9, "awaiting_approval")
+        freelancer_stub.success(project_path(9), project_json(id=9, status="closed"))
+        done = run(reconciler, db)
+        assert done.faults == ["project:404"] * MAX_FAILED_READS
+        assert status(db, last) == "cancelled"
+
+    def test_the_runners_drafts_are_checked_before_the_laptops(
+        self, reconciler: Reconciler, db: Conn, freelancer_stub: StubFreelancer
+    ) -> None:
+        reset_role(db)
+        for project_id in (1, 2):
+            insert_draft(db, insert_project(db, project_id), source="mcp")
+        insert_open_draft(db, 3, "awaiting_approval")
+        is_open(freelancer_stub, 1, 2, 3)
+        run(reconciler, db)
+        paths = [request.path for request in freelancer_stub.requests]
+        assert paths == [project_path(n) for n in (3, 1, 2)]
+
+    def test_a_telegram_outage_is_reported_and_stops_no_draft(
+        self, reconciler: Reconciler, db: Conn, telegram_stub: StubTelegram
+    ) -> None:
+        for project_id in (1, 2):
+            draft_id = insert_open_draft(db, project_id, "awaiting_approval")
+            db.execute("UPDATE drafts SET expires_at = now() - interval '1 second'")
+            give_card(db, draft_id)
+        waiting = insert_open_draft(db, 3, "awaiting_approval")
+        telegram_stub.queue("editMessageText", *[api_error(500, "x")] * MAX_ATTEMPTS)
+        done = run(reconciler, db)
+        assert [m.target for m in done.moved] == [S.EXPIRED, S.EXPIRED]
+        assert [card.result for card in done.cards] == [CardResult.SEND_FAILED, CardResult.SKIPPED]
+        assert len(telegram_stub.calls) == MAX_ATTEMPTS
+        assert status(db, waiting) == "awaiting_approval"
 
     def test_project_checks_stop_once_the_api_is_down(
         self, reconciler: Reconciler, db: Conn, freelancer_stub: StubFreelancer

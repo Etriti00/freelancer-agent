@@ -639,6 +639,29 @@ class TestClosedCards:
         assert outcome == CardOutcome(draft_id, result, detail)
         assert [call.method for call in telegram_stub.calls] == ["editMessageText"] * calls
 
+    def test_endings_and_waiting_cards_share_one_time_budget(
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        endings = [(self.ended(repo, db, project_id=n), StatusNote.EXPIRED) for n in (1, 2)]
+        waiting = mcp_draft(repo, db, project_id=3)
+        late = cards.PASS_BUDGET_S + 1
+        ticks = iter([0.0, 0.0, late, late])
+        client = TelegramClient(BOT_TOKEN, OWNER_CHAT_ID, base_url=telegram_stub.base_url)
+        svc = CardsService(repo, client, (), sleep=sleeps, clock=lambda: next(ticks))
+        results = [outcome.result for outcome in svc.show_pending(endings=endings)]
+        assert results == [CardResult.CLOSED, CardResult.SKIPPED]
+        assert repo.drafts_needing_cards(5) == [waiting]
+
+    def test_an_ending_that_cannot_be_edited_does_not_stop_the_pass(
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        ended = self.ended(repo, db, project_id=1)
+        mcp_draft(repo, db, project_id=2)
+        telegram_stub.queue("editMessageText", api_error(400, "message can't be edited"))
+        svc = service(repo, telegram_stub, sleeps)
+        results = [o.result for o in svc.show_pending(endings=[(ended, StatusNote.EXPIRED)])]
+        assert results == [CardResult.SEND_FAILED, CardResult.SENT]
+
     def test_only_an_ended_draft_with_a_card_has_one_to_close(
         self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
     ) -> None:

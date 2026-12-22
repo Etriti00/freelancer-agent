@@ -32,7 +32,7 @@ card's buttons (spec 8); the MCP server never imports this module (ADR 0007).
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from enum import StrEnum
@@ -78,6 +78,7 @@ _REFUSED_RETRYABLE = frozenset({"connect", "api_429"})
 # connection, an unreadable reply; also an http_5xx error page from a gateway in
 # front of Telegram (matched by prefix).
 _UNCERTAIN = frozenset({"timeout", "connection", "bad_response"})
+_UNREACHABLE = _REFUSED_RETRYABLE | _UNCERTAIN
 # Telegram's answer when the message to edit is gone or can no longer be edited.
 _EDIT_IMPOSSIBLE = "api_400"
 
@@ -97,6 +98,8 @@ class CardResult(StrEnum):
     STALE = "stale"
     # The card shows how the draft ended and has no buttons.
     CLOSED = "closed"
+    # Not tried: Telegram was down or the pass was out of time.
+    SKIPPED = "skipped"
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +110,11 @@ class CardOutcome:
     detail: str | None = None
     # For a refusal: the Telegram error code if the owner's notice was not delivered.
     notice_error: str | None = None
+
+
+def _is_outage(outcome: CardOutcome) -> bool:
+    code = outcome.detail
+    return code is not None and (code in _UNREACHABLE or code.startswith(("http_5", "api_5")))
 
 
 def refusal_notice(project_id: int, code: str) -> str:
@@ -258,15 +266,31 @@ class CardsService:
         self._sleep = sleep
         self._clock = clock
 
-    def show_pending(self, limit: int = MAX_CARDS_PER_PASS) -> list[CardOutcome]:
-        """Send or re render every waiting draft that needs a card, oldest first.
+    def show_pending(
+        self,
+        limit: int = MAX_CARDS_PER_PASS,
+        *,
+        endings: Sequence[tuple[str, StatusNote]] = (),
+    ) -> list[CardOutcome]:
+        """Close the cards of the drafts in ``endings``, then send or re render every
+        waiting draft that needs a card, oldest first.
 
         Stops starting new cards once ``PASS_BUDGET_S`` has passed; the rest wait
         for the next run. Refused drafts are cancelled, so they never hold the
-        front of the queue.
+        front of the queue. When Telegram cannot be reached for an ending, nothing
+        more is tried: each call would wait for its own retries to run out.
         """
         started = self._clock()
         outcomes: list[CardOutcome] = []
+        down = False
+        for draft_id, note in endings:
+            if down or self._clock() - started > PASS_BUDGET_S:
+                outcomes.append(CardOutcome(draft_id, CardResult.SKIPPED))
+                continue
+            outcomes.append(self.close(draft_id, note))
+            down = _is_outage(outcomes[-1])
+        if down:
+            return outcomes
         for draft_id in self._repo.drafts_needing_cards(limit):
             if self._clock() - started > PASS_BUDGET_S:
                 break

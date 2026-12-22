@@ -436,6 +436,7 @@ class OpenDraft:
     draft_id: str
     project_id: int
     status: DraftStatus
+    from_runner: bool
     claimed_at: datetime | None
     unknown_recoveries: int
     # Waited for the owner, since the owner's approval, or (an unknown outcome)
@@ -1021,7 +1022,8 @@ class Repository:
         rows = self._run(
             "list open drafts",
             lambda: self._db.execute(
-                "SELECT d.id::text, d.project_id, d.status, d.claimed_at, d.unknown_recoveries,"
+                "SELECT d.id::text, d.project_id, d.status, d.source = 'runner', d.claimed_at,"
+                " d.unknown_recoveries,"
                 " CASE d.status"
                 "   WHEN 'awaiting_approval' THEN d.expires_at <= clock_timestamp()"
                 "   WHEN 'submit_unknown' THEN"
@@ -1052,11 +1054,12 @@ class Repository:
                 draft_id=row[0],
                 project_id=row[1],
                 status=DraftStatus(row[2]),
-                claimed_at=row[3],
-                unknown_recoveries=row[4],
-                lapsed=row[5],
-                stalled=row[6],
-                overdue=row[7],
+                from_runner=row[3],
+                claimed_at=row[4],
+                unknown_recoveries=row[5],
+                lapsed=row[6],
+                stalled=row[7],
+                overdue=row[8],
             )
             for row in rows
         ]
