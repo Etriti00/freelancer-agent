@@ -186,8 +186,6 @@ class TestFiltering:
         "broken",
         [
             {"budget": {"minimum": 100}},
-            {"budget": {"maximum": 100}},
-            {"type": "contest"},
             {"budget": {"minimum": 900, "maximum": 100}},
             {"currency": {"code": "USD", "exchange_rate": 5000}},
             {"bid_stats": {"bid_count": 3, "bid_avg": 1e30}},
@@ -195,8 +193,6 @@ class TestFiltering:
         ],
         ids=[
             "no maximum",
-            "no minimum",
-            "new type",
             "inverted budget",
             "absurd rate",
             "absurd average",
@@ -215,6 +211,16 @@ class TestFiltering:
         found = run(client, repo)
         assert (ids(found), dict(found.skipped)) == ([2], {"unusable": 1})
         assert stored(db) == {2: ("new", None)}
+
+    def test_an_entry_the_schema_refuses_is_counted_apart_and_hides_no_other(
+        self, client: FreelancerClient, freelancer_stub: StubFreelancer, repo: Repository, db: Conn
+    ) -> None:
+        odd = [item(1, type="contest"), item(2, budget={"maximum": 100})]
+        freelancer_stub.reply(SEARCH, page(*odd, item(3), item(4)))
+        found = run(client, repo)
+        assert (ids(found), found.seen, found.rejected) == ([3, 4], 2, 2)
+        assert dict(found.skipped) == {}
+        assert stored(db) == {3: ("new", None), 4: ("new", None)}
 
     def test_a_row_the_database_refuses_leaves_its_code(
         self, client: FreelancerClient, freelancer_stub: StubFreelancer, repo: Repository

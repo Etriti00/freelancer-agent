@@ -94,6 +94,10 @@ class Discovery:
     # Rows the database refused, by sqlstate and constraint or column name; they
     # are part of the ``UNUSABLE`` count.
     faults: Mapping[str, int]
+    # Search entries that did not match the API schema, on every page read. They
+    # have no usable id or submit time, so this may include entries outside the
+    # window or repeated by the page overlap; not part of ``seen`` or ``skipped``.
+    rejected: int
     capped: bool
     # Where the watermark may move once every candidate is processed or can be
     # found again in the store; None when nothing was found or the fetch was
@@ -135,7 +139,7 @@ def discover(
     projects = fetched.projects
     known = repo.dispositions([project.id for project in projects])
     candidates: list[Project] = []
-    skipped: Counter[str] = Counter({UNUSABLE: fetched.rejected} if fetched.rejected else {})
+    skipped: Counter[str] = Counter()
     faults: Counter[str] = Counter()
     stored = 0
     for project in projects:
@@ -162,6 +166,7 @@ def discover(
         seen=len(projects),
         skipped=skipped,
         faults=faults,
+        rejected=fetched.rejected,
         capped=fetched.capped,
         # A submit time in the future would hide every project posted until then.
         watermark=None
