@@ -491,8 +491,6 @@ class TestPendingPass:
         shown = new_draft(repo)
         service(repo, telegram_stub, sleeps).show(shown)
         waiting = [mcp_draft(repo, db, project_id=project_id) for project_id in (41, 42)]
-        reset_role(db)
-        as_role(db, "fa_drafter")
         rejected = mcp_draft(repo, db, project_id=43)
         lapsed = mcp_draft(repo, db, project_id=44)
         reset_role(db)
