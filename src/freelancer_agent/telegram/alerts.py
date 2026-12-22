@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Final
 
 from freelancer_agent.telegram.render import Card
@@ -21,6 +22,7 @@ _RUN_URL = re.compile(
     r"https://github\.com/[A-Za-z0-9_.-]{1,64}/[A-Za-z0-9_.-]{1,100}/actions/runs/[0-9]{1,19}"
 )
 _MAX_ID: Final = 2**63 - 1
+_MAX_COUNT: Final = 99_999
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,10 +40,14 @@ class RunReport:
     allowance_unknown: bool = False
 
     def __post_init__(self) -> None:
+        # A copy nobody else can change, so what is checked is what is shown.
+        object.__setattr__(self, "faults", MappingProxyType(dict(self.faults)))
         for code in (self.outcome, *self.faults):
             if not _CODE.fullmatch(code):
                 raise ValueError("an outcome or a fault must be a short code")
-        if any(not 0 < project_id <= _MAX_ID for project_id in self.unconfirmed_projects):
+        if any(type(n) is not int or not 0 < n <= _MAX_COUNT for n in self.faults.values()):
+            raise ValueError("a fault count must be a positive number")
+        if any(type(p) is not int or not 0 < p <= _MAX_ID for p in self.unconfirmed_projects):
             raise ValueError("a project id must be a positive bigint")
         if self.run_url is not None and not _RUN_URL.fullmatch(self.run_url):
             raise ValueError("the run URL must be the link of an Actions run")

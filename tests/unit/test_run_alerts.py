@@ -118,6 +118,10 @@ def test_the_longest_alert_fits_one_message() -> None:
         {"faults": {"": 1}},
         {"unconfirmed_projects": (0,)},
         {"unconfirmed_projects": (2**63,)},
+        {"unconfirmed_projects": (True,)},
+        {"faults": {"a:1": 0}},
+        {"faults": {"a:1": 100_000}},
+        {"faults": {"a:1": True}},
         {"run_url": "http://github.com/a/b/actions/runs/1"},
         {"run_url": "https://github.com.evil.example/a/b/actions/runs/1"},
         {"run_url": "https://github.com/a/b/issues/1"},
@@ -127,3 +131,12 @@ def test_the_longest_alert_fits_one_message() -> None:
 def test_anything_but_codes_numbers_and_our_link_is_refused(report: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match="must be"):
         text(**report)
+
+
+def test_a_report_does_not_change_after_its_check() -> None:
+    faults = {"a:1": 1}
+    report = RunReport("ok", None, faults=faults)
+    faults["free text"] = 1
+    card = run_alert(report)
+    assert card is not None
+    assert card.text == "Problems left for the next run: a:1"
