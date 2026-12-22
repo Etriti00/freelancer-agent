@@ -83,7 +83,7 @@ def analysis() -> AnalysisRecord:
         budget_realism="realistic",
         competition_summary="3 bids, avg 1050 INR",
         red_flags=("vague scope",),
-        prompt_versions="triage@1,value@1",
+        prompt_versions="triage@2,value@1",
     )
 
 

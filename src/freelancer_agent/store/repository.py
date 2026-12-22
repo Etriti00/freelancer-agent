@@ -504,7 +504,10 @@ class Repository:
 
         def work() -> None:
             row = self._db.execute(
-                "SELECT purged_at IS NOT NULL FROM projects WHERE id = %s FOR UPDATE",
+                # Enough to keep a purge, which updates or deletes the row, from
+                # landing after this check. FOR UPDATE would also wait for every open
+                # insert that references the project, such as the laptop's.
+                "SELECT purged_at IS NOT NULL FROM projects WHERE id = %s FOR NO KEY UPDATE",
                 (project.id,),
             ).fetchone()
             purged = row is not None and bool(row[0])
@@ -1030,8 +1033,8 @@ class Repository:
         send, or an MCP draft), or when no unused, unexpired token is left for
         its current revision (a card whose tapped edit prompt failed). Reconcile
         sends or re renders each with a fresh token set (spec 4.5 step 2). A draft
-        that has nothing to show (the laptop stored it without a revision, or its
-        project was purged) is left out, so it cannot hold the front of the queue.
+        that has nothing to show, because its project was purged, is left out, so it
+        cannot hold the front of the queue.
         """
         if not 1 <= limit <= MAX_CARDS_PER_PASS:
             raise ValueError(f"limit must be between 1 and {MAX_CARDS_PER_PASS}")

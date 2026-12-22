@@ -17,7 +17,7 @@ from tests.fixtures.postgres import as_role
 
 Conn = psycopg.Connection[Any]
 VALID = '{"fit_score": 82, "reasons": ["python", "scraping"]}'
-CONTEXT = CallContext(trace_id="trace-1", prompt_version="triage@1")
+CONTEXT = CallContext(trace_id="trace-1", prompt_version="triage@2")
 
 
 class Triage(BaseModel):

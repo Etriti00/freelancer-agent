@@ -460,6 +460,7 @@ def test_a_draft_the_database_refuses_to_move_does_not_stop_the_others(
     stuck = insert_open_draft(db, 1, "awaiting_approval")
     other = insert_open_draft(db, 2, "awaiting_approval")
     db.execute("UPDATE drafts SET expires_at = now() - interval '1 second'")
+    db.execute("SET CONSTRAINTS ALL IMMEDIATE")  # a table with pending checks cannot change
     db.execute(
         "ALTER TABLE drafts ADD CONSTRAINT stuck CHECK (project_id <> 1 OR status <> 'expired')"
     )
