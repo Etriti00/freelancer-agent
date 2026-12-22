@@ -316,37 +316,36 @@ class CardsService:
         if not self._repo.refuse_card(source.draft_id, source.rev, code):
             return CardOutcome(source.draft_id, CardResult.NOT_WAITING)
         notice = Card(text=refusal_notice(source.project_id, code), buttons=())
-        shown = source.telegram_message_id
-        try:
-            if shown is None:
-                self._sender.send_card(notice)
-            else:
-                # Replaces the card and removes its (already invalidated) buttons.
-                self._sender.edit_card(shown, notice)
-        except TelegramError as error:
-            # One attempt: the draft is already cancelled and its tokens dead,
-            # so a lost notice costs information, never safety.
-            return CardOutcome(source.draft_id, CardResult.REFUSED, code, notice_error=error.code)
-        return CardOutcome(source.draft_id, CardResult.REFUSED, code)
+        # Replaces the card shown before and removes its (already invalidated)
+        # buttons. Nothing resends a notice later, since a cancelled draft never
+        # needs a card again: one still lost after the retries is reported.
+        put = self._put(source.telegram_message_id, notice)
+        lost = put.error.code if isinstance(put, _Failure) else None
+        return CardOutcome(source.draft_id, CardResult.REFUSED, code, notice_error=lost)
 
     def _deliver(self, source: CardSource, card: Card) -> CardOutcome:
         """Edit the card shown before, or send a new one, and record the message."""
         draft_id = source.draft_id
         shown = source.telegram_message_id
+        put = self._put(shown, card)
+        if isinstance(put, _Failure):
+            result = CardResult.SEND_UNKNOWN if put.uncertain else CardResult.SEND_FAILED
+            return CardOutcome(draft_id, result, put.error.code)
+        return self._record(source, put, CardResult.RERENDERED if put == shown else CardResult.SENT)
+
+    def _put(self, shown: int | None, card: Card) -> int | _Failure:
+        """Show ``card`` in place of message ``shown``, or as a new message; its message id.
+
+        A new message follows an edit only when Telegram definitely refused it:
+        an edit that may have applied already shows this content.
+        """
         if shown is not None:
             edited = self._attempt(lambda: self._sender.edit_card(shown, card), repeatable=True)
             if not isinstance(edited, _Failure):
-                return self._record(source, shown, CardResult.RERENDERED)
-            if edited.uncertain:
-                # The edit may have shown this card: a new one could duplicate it.
-                return CardOutcome(draft_id, CardResult.SEND_UNKNOWN, edited.error.code)
-            if edited.error.code != _EDIT_IMPOSSIBLE:
-                return CardOutcome(draft_id, CardResult.SEND_FAILED, edited.error.code)
-        sent = self._attempt(lambda: self._sender.send_card(card), repeatable=False)
-        if isinstance(sent, _Failure):
-            result = CardResult.SEND_UNKNOWN if sent.uncertain else CardResult.SEND_FAILED
-            return CardOutcome(draft_id, result, sent.error.code)
-        return self._record(source, sent, CardResult.SENT)
+                return shown
+            if edited.uncertain or edited.error.code != _EDIT_IMPOSSIBLE:
+                return edited
+        return self._attempt(lambda: self._sender.send_card(card), repeatable=False)
 
     def _record(self, source: CardSource, message_id: int, result: CardResult) -> CardOutcome:
         recorded = self._repo.record_card_message(

@@ -263,6 +263,40 @@ class TestRefusals:
         assert svc.show(draft_id).result is CardResult.REFUSED
         assert usable_hashes(db, draft_id) == set()
 
+    def test_a_notice_whose_card_is_gone_arrives_as_a_new_message(
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        draft_id = new_draft(repo)
+        svc = service(repo, telegram_stub, sleeps)
+        assert svc.show(draft_id).result is CardResult.SENT
+        as_owner(db, "UPDATE projects SET currency = 'USD' WHERE id = 40810453", ())
+        telegram_stub.queue("editMessageText", api_error(400, "message to edit not found"))
+        outcome = svc.show(draft_id)
+        assert outcome == CardOutcome(draft_id, CardResult.REFUSED, "currency_mismatch")
+        edit, sent = telegram_stub.calls[-2:]
+        assert (edit.method, sent.method) == ("editMessageText", "sendMessage")
+        assert sent.body["text"] == cards.refusal_notice(40810453, "currency_mismatch")
+        assert sent.body["reply_markup"] == {"inline_keyboard": []}
+
+    def test_a_notice_waits_out_flood_control(
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        draft_id = mcp_draft(repo, db, content_hash="c" * 64)
+        telegram_stub.queue("sendMessage", api_error(429, "Too Many Requests", retry_after=3))
+        outcome = service(repo, telegram_stub, sleeps).show(draft_id)
+        assert outcome == CardOutcome(draft_id, CardResult.REFUSED, "content_hash_mismatch")
+        assert [call.method for call in telegram_stub.calls] == ["sendMessage", "sendMessage"]
+        assert sleeps.calls == [3]
+
+    def test_a_notice_that_may_have_arrived_is_not_sent_twice(
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        draft_id = mcp_draft(repo, db, content_hash="c" * 64)
+        telegram_stub.queue("sendMessage", TelegramReply(status=502, body="<html>bad gateway"))
+        outcome = service(repo, telegram_stub, sleeps).show(draft_id)
+        assert (outcome.result, outcome.notice_error) == (CardResult.REFUSED, "http_502")
+        assert len(telegram_stub.calls) == 1
+
     def test_a_lost_notice_is_reported_and_the_draft_stays_cancelled(
         self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
     ) -> None:
