@@ -16,7 +16,13 @@ from pydantic import SecretStr
 from freelancer_agent.domain.transitions import DraftStatus, Reason
 from freelancer_agent.freelancer.client import FreelancerClient
 from freelancer_agent.pipeline.cards import CardResult, CardsService
-from freelancer_agent.pipeline.reconcile import MAX_PROJECT_CHECKS, Moved, Reconciled, Reconciler
+from freelancer_agent.pipeline.reconcile import (
+    MAX_FAILED_READS,
+    MAX_PROJECT_CHECKS,
+    Moved,
+    Reconciled,
+    Reconciler,
+)
 from freelancer_agent.store.repository import Repository
 from freelancer_agent.telegram.client import TelegramClient
 from tests.fixtures.config_factory import make_config
@@ -139,6 +145,7 @@ class TestRecovery:
         again = run(reconciler, db)
         assert [m.reason for m in again.moved] == [R.OUTCOME_UNKNOWN, R.RETRY_EXHAUSTED]
         assert (status(db, draft_id), submits.started) == ("failed", [draft_id])
+        assert (done.unconfirmed, again.unconfirmed) == ([], [7])
 
     def test_a_retracted_bid_is_never_placed_again(
         self, reconciler: Reconciler, db: Conn, freelancer_stub: StubFreelancer, submits: Submits
@@ -234,6 +241,18 @@ class TestRetiring:
         done = run(reconciler, db)
         assert done.faults == ["project:404"]
         assert (status(db, first), status(db, second)) == ("approved", "cancelled")
+
+    def test_project_checks_stop_once_the_api_is_down(
+        self, reconciler: Reconciler, db: Conn, freelancer_stub: StubFreelancer
+    ) -> None:
+        # One readable project in between starts the count again.
+        for project_id in range(1, 9):
+            insert_open_draft(db, project_id, "approved")
+            freelancer_stub.reply(project_path(project_id), Reply(status=403))
+        is_open(freelancer_stub, 3)
+        done = run(reconciler, db)
+        assert done.faults == ["project:403"] * (2 + MAX_FAILED_READS)
+        assert done.moved == []
 
     def test_approved_drafts_are_checked_before_a_flood_of_waiting_ones(
         self, reconciler: Reconciler, db: Conn, freelancer_stub: StubFreelancer

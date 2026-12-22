@@ -39,6 +39,9 @@ from freelancer_agent.telegram.render import StatusNote
 # Bounds the API calls of one pass. Approved drafts are checked first; the submit
 # preflight checks the project again, so a draft left out is only found out later.
 MAX_PROJECT_CHECKS: Final = 40
+# Each failed read has already been retried, so this many in a row mean the API is
+# down, and going on would only use up the job's time.
+MAX_FAILED_READS: Final = 3
 # The status of a project that still takes bids.
 _OPEN: Final = "active"
 _NOTES: Final = {
@@ -70,7 +73,8 @@ class Reconciled:
     """What one pass did, for the run record and the owner's alerts; codes and ids only."""
 
     moved: list[Moved] = field(default_factory=list[Moved])
-    # Projects whose bid could not be confirmed or ruled out: the owner must look.
+    # Projects whose approved bid the owner must look at on Freelancer: it could not
+    # be confirmed or ruled out, or its one retry did not arrive either.
     unconfirmed: list[int] = field(default_factory=list[int])
     # Drafts a new submit run was started for.
     dispatched: list[str] = field(default_factory=list[str])
@@ -138,6 +142,7 @@ class Reconciler:
             elif draft.unknown_recoveries < MAX_UNKNOWN_RECOVERIES:
                 self._move(done, draft, DraftStatus.APPROVED, Reason.PROVEN_ABSENT)
             else:
+                done.unconfirmed.append(draft.project_id)
                 self._move(done, draft, DraftStatus.FAILED, Reason.RETRY_EXHAUSTED)
 
     def _retire(self, done: Reconciled) -> None:
@@ -150,13 +155,18 @@ class Reconciler:
                 self._move(done, draft, DraftStatus.CANCELLED, Reason.APPROVAL_EXPIRED)
             elif draft.lapsed:
                 self._move(done, draft, DraftStatus.EXPIRED, Reason.DRAFT_TTL)
+        failed_reads = 0
         for draft in [draft for draft in idle if not draft.lapsed][:MAX_PROJECT_CHECKS]:
             try:
                 project = self._reader.get_project(draft.project_id)
             except FreelancerApiError as error:
                 # Not proof that it closed: the draft keeps its status.
                 done.faults.append(_api_code("project", error))
+                failed_reads += 1
+                if failed_reads == MAX_FAILED_READS:
+                    return
                 continue
+            failed_reads = 0
             if project.status != _OPEN:
                 self._move(done, draft, DraftStatus.CANCELLED, Reason.PROJECT_CLOSED)
 
