@@ -29,10 +29,10 @@ KEY UPDATE``), and the unique index entries of its at most 5 uncommitted drafts.
 connections of the other roles must bound that last wait with ``lock_timeout``.
 
 Only the runner claims, and the database stamps the claim. An unknown outcome is
-judged, and a released draft is claimed again, only once the last claim is 10 minutes old (the copy of
-``CLAIM_STALLED_AFTER``; a test keeps the two equal): before that the first submit may
-still reach Freelancer, and a retry could place a second bid. A bid that was found
-settles the draft at any time.
+judged, and a released draft is claimed again, only once the last claim is 10 minutes
+old (the copy of ``CLAIM_STALLED_AFTER``; a test keeps the two equal): before that the
+first submit may still reach Freelancer, and a retry could place a second bid. A bid
+that was found settles the draft at any time.
 
 Refuses to run while an unfinished draft without a revision, or a claimed draft
 without a claim time, exists: such a draft needs a decision first.
