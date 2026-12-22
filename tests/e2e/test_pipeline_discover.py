@@ -143,25 +143,22 @@ class TestFiltering:
         query = freelancer_stub.requests[0].query
         assert [value for name, value in query if name == "jobs[]"] == ["13", "9", "500"]
 
-    def test_contact_bait_in_description_is_skipped(
+    def test_a_post_that_asks_to_leave_the_platform_is_skipped(
         self, client: FreelancerClient, freelancer_stub: StubFreelancer, repo: Repository, db: Conn
     ) -> None:
         freelancer_stub.reply(
             SEARCH,
             page(
-                item(1, description="Write me at jobs@example.com"),
-                item(2, title="Contact me at jobs@example.com for details"),
-                item(3),
+                item(1, description="Good rate, we pay outside of Freelancer."),
+                item(2, title="Long job, let us continue off Freelancer"),
+                item(3, description="Telegram bot. Message me on Telegram: @acme_dev1"),
+                item(4, description="Send Slack alerts and email to ops@example.com"),
             ),
         )
         found = run(client, repo)
-        assert ids(found) == [3]
-        assert dict(found.skipped) == {"contact_bait": 2}
-        assert stored(db) == {
-            1: ("skipped_filter", "contact_bait"),
-            2: ("skipped_filter", "contact_bait"),
-            3: ("new", None),
-        }
+        assert ids(found) == [3, 4]
+        assert dict(found.skipped) == {"off_platform": 2}
+        assert stored(db)[1] == stored(db)[2] == ("skipped_filter", "off_platform")
 
     def test_filtered_projects_are_stored_with_their_reason(
         self, client: FreelancerClient, freelancer_stub: StubFreelancer, repo: Repository, db: Conn

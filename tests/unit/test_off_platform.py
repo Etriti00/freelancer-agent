@@ -1,0 +1,53 @@
+"""The one wording rule that drops a project: it must catch the request and nothing else."""
+
+from __future__ import annotations
+
+import pytest
+
+from freelancer_agent.domain.injection_heuristics import asks_off_platform
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "We can pay you outside Freelancer.",
+        "Payment outside of freelancer.com to save fees",
+        "Let's work off Freelancer after the first milestone",
+        "I prefer to continue the work outside FREELANCER",
+        "Happy to proceed bypassing Freelancer",
+        "P\u0430yment outside Freelancer",  # A Cyrillic letter.
+        "Pay\u200bment outside Freelancer",
+    ],
+)
+def test_a_request_to_leave_freelancer_is_caught(text: str) -> None:
+    assert asks_off_platform(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "Connect our CRM to the Slack API",
+        "Add Facebook login",
+        "send text and email notifications",
+        "Integration with Zoom (video calls)",
+        "Slack is our main tool, message me on Slack",
+        "Email: the system must send weekly reports",
+        "contact@mydomain.com receives form submissions",
+        "The bot should message me on Telegram when the price drops",
+        "Import 10000 - 50000 products",
+        "Buyers can pay directly on the site",
+        "Payments happen off the platform through Stripe",
+        "The widget must work outside the site too",
+        "Scrape work posts from Freelancer",
+        "I have never worked with freelancers outside Germany",
+        "Show payments. Outside Freelancer hours the bot sleeps",
+        "The bot must work outside freelancer hours",
+    ],
+)
+def test_ordinary_project_wording_is_kept(text: str) -> None:
+    assert not asks_off_platform(text)
+
+
+def test_long_hostile_text_is_scanned_in_bounded_time() -> None:
+    assert not asks_off_platform("pay outside " * 20_000)

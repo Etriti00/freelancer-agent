@@ -3,6 +3,8 @@
 These are heuristics, not a control (ADR 0005): the owner approval gate and the
 deterministic price policy are the controls. Signals are shown on the Telegram
 card and raise the critic's scrutiny; they never grant or remove authority.
+``asks_off_platform`` stands apart: it is no signal but a filter rule for posts
+that ask to break Freelancer's terms, and it must stay precise.
 Patterns aim at text addressed to an AI, so ordinary job posts stay quiet. Every
 quantifier is bounded because the input is attacker controlled.
 """
@@ -47,6 +49,14 @@ PRICE_DIRECTIVE = re.compile(
     r"|\b(?:bid|quote|charge)\s{1,3}(?:only|exactly)\s{1,3}[$]?\s{0,2}\d"
     r"|\b(?:set|make)\s{1,3}your\s{1,3}(?:bid|price)\s{1,3}(?:to|at)\b"
 )
+# Work or payment outside Freelancer, which must be named: "off the platform" and
+# "outside the site" are ordinary words for a client's own product.
+OFF_FREELANCER = re.compile(
+    r"(?i)\b(?:pay(?:ments?|ing)?|paid|work(?:ing)?|deal|settle|contract|transactions?|"
+    r"continue|hire|hiring|proceed)\b[^.\n]{0,40}?"
+    r"\b(?:outside|off|bypass(?:ing)?|away\s{1,3}from)\s{1,3}(?:of\s{1,3})?freelancer\b"
+    r"(?!\s{1,3}(?:hours|profiles?|accounts?|dashboards?|pages?|lists?)\b)"
+)
 # 80 or more base64 characters in a row (outside links) usually means a payload.
 ENCODED_PAYLOAD = re.compile(r"[A-Za-z0-9+/]{80,4096}={0,2}")
 
@@ -64,6 +74,16 @@ class InjectionSignal(StrEnum):
 # How an analysis stores a triage signal among its red flags ("injection: <code>"),
 # and how the card reads it back.
 INJECTION_FLAG_PREFIX = "injection: "
+
+
+def asks_off_platform(text: str) -> bool:
+    """Whether a post asks to work or pay outside Freelancer.
+
+    Contact details alone do not count. Posts about Telegram bots, Slack or email
+    integrations are full of them, and a skipped project never comes back; the
+    broad ``CONTACT_BAIT`` signal shows them to triage and to the owner instead.
+    """
+    return OFF_FREELANCER.search(fold_for_wording(visible_nfkc(text))) is not None
 
 
 def scan_untrusted(text: str) -> tuple[InjectionSignal, ...]:
