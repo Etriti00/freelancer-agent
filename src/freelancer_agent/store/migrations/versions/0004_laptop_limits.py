@@ -28,8 +28,8 @@ shared lock its foreign keys take on a project (which does not conflict with ``F
 KEY UPDATE``), and the unique index entries of its at most 5 uncommitted drafts. The
 connections of the other roles must bound that last wait with ``lock_timeout``.
 
-Claims are stamped by the database. An unknown outcome is judged, and a released
-draft is claimed again, only once the last claim is 10 minutes old (the copy of
+Only the runner claims, and the database stamps the claim. An unknown outcome is
+judged, and a released draft is claimed again, only once the last claim is 10 minutes old (the copy of
 ``CLAIM_STALLED_AFTER``; a test keeps the two equal): before that the first submit may
 still reach Freelancer, and a retry could place a second bid. A bid that was found
 settles the draft at any time.
@@ -273,7 +273,13 @@ BEGIN
         RAISE EXCEPTION 'the submit of the last claim may still reach Freelancer'
             USING ERRCODE = 'check_violation', CONSTRAINT = 'draft_claim_too_fresh';
     END IF;
-    -- The runner is the only role that may write claimed_at.
+    -- Only the runner submits. No other application role could stamp its claim, and
+    -- a claim without a time counts as dead at once.
+    IF OLD.status = 'approved' AND NEW.status = 'submitting'
+        AND public.caller_is('fa_approver') THEN
+        RAISE EXCEPTION 'only the runner claims a draft'
+            USING ERRCODE = 'insufficient_privilege', CONSTRAINT = 'draft_claim_runner_only';
+    END IF;
     IF public.caller_is('fa_drafter') THEN
         IF OLD.status = 'approved' AND NEW.status = 'submitting' THEN
             NEW.claimed_at := clock_timestamp();

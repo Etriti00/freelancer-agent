@@ -175,6 +175,12 @@ class TestClaims:
         ).fetchone()
         assert row == (True,)
 
+    def test_the_approver_cannot_claim(self, db: Conn) -> None:
+        draft = insert_open_draft(db, 1, "approved")
+        as_role(db, "fa_approver")
+        claim: LiteralString = "UPDATE drafts SET status = 'submitting' WHERE id = %s"
+        assert refusal(db, claim, (draft,)) == "draft_claim_runner_only"
+
     @pytest.mark.parametrize("value", ["NULL", "'2020-01-01'"])
     def test_a_claim_cannot_be_aged_by_hand(self, db: Conn, value: str) -> None:
         draft = insert_open_draft(db, 1, "submit_unknown", claimed_ago=2 * CLAIM_STALLED_AFTER)
@@ -291,7 +297,7 @@ class TestMigration:
             draft = new_draft(laptop, insert_project(laptop, 60003), source="mcp")
             upgrading = pool.submit(upgrade, server.owner_url)
             try:
-                wait_for_a_blocked_backend(admin)
+                wait_for_the_table_lock(admin)
             finally:
                 laptop.commit()
             with pytest.raises(Exception, match="an unfinished draft has no revision"):
@@ -300,13 +306,17 @@ class TestMigration:
         upgrade(server.owner_url)
 
 
-def wait_for_a_blocked_backend(admin: Conn) -> None:
+def wait_for_the_table_lock(admin: Conn) -> None:
+    """Until the upgrade waits for its lock on drafts."""
     deadline = time.monotonic() + 4
     while time.monotonic() < deadline:
-        if admin.execute("SELECT 1 FROM pg_locks WHERE NOT granted").fetchone():
+        if admin.execute(
+            "SELECT 1 FROM pg_locks WHERE NOT granted AND relation = 'drafts'::regclass"
+            " AND mode = 'AccessExclusiveLock'"
+        ).fetchone():
             return
         time.sleep(0.02)
-    raise AssertionError("nothing waits for a lock")
+    raise AssertionError("the upgrade never waited for drafts")
 
 
 class TestRaces:
