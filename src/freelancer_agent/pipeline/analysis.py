@@ -17,7 +17,11 @@ from typing import Annotated, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from freelancer_agent.config import AppConfig
-from freelancer_agent.domain.injection_heuristics import InjectionSignal, scan_untrusted
+from freelancer_agent.domain.injection_heuristics import (
+    INJECTION_FLAG_PREFIX,
+    InjectionSignal,
+    scan_untrusted,
+)
 from freelancer_agent.domain.money import MINOR_PER_UNIT
 from freelancer_agent.domain.pricing_policy import (
     MAX_AMOUNT,
@@ -190,7 +194,7 @@ def analyse(
         red_flags=(
             *triaged.red_flags,
             *(f"scope: {risk}" for risk in value.scope_risks),
-            *(f"injection: {signal.value}" for signal in triaged.signals),
+            *(INJECTION_FLAG_PREFIX + signal.value for signal in triaged.signals),
         ),
         prompt_versions=f"{TRIAGE.id},{VALUE.id}",
         price_rationale=value.price.rationale,

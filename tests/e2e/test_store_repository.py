@@ -496,6 +496,9 @@ def tokens_of(db: Conn, draft_id: str) -> list[tuple[Any, ...]]:
     ).fetchall()
 
 
+SENT: LiteralString = "SELECT telegram_chat_id, telegram_message_id FROM drafts WHERE id = %s"
+
+
 def set_status(db: Conn, draft_id: str, status: str) -> None:
     reset_role(db)
     db.execute("UPDATE drafts SET status = %s WHERE id = %s", (status, draft_id))
@@ -525,6 +528,8 @@ class TestCards:
             currency="INR",
             period_days=5,
             floor_minor=467990,
+            ceiling_minor=1875000,
+            source="runner",
             adjusted=False,
             injection_flag=False,
             telegram_message_id=None,
@@ -741,6 +746,45 @@ class TestCards:
     ) -> None:
         with pytest.raises(ValueError, match=reason):
             repo.replace_card_tokens("01900000-0000-7000-8000-000000000000", 1, "a" * 64, bad)
+
+    def test_a_refused_card_cancels_only_a_draft_still_waiting_on_that_revision(
+        self, repo: Repository, db: Conn
+    ) -> None:
+        stored = project()
+        repo.upsert_project(stored)
+        created = repo.create_bid_draft(bid_draft(stored))
+        assert repo.refuse_card(created.draft_id, 2, "render") is False
+        assert repo.refuse_card(created.draft_id, 1, "render") is True
+        assert repo.refuse_card(created.draft_id, 1, "render") is False
+        assert one(db, "SELECT status FROM drafts WHERE id = %s", (created.draft_id,)) == (
+            "cancelled",
+        )
+        assert one(
+            db,
+            "SELECT count(*) FROM audit_log WHERE draft_id = %s AND event = 'card_refused'",
+            (created.draft_id,),
+        ) == (1,)
+        with pytest.raises(ValueError, match="not free text"):
+            repo.refuse_card(created.draft_id, 1, "not a code")
+
+    def test_minting_can_forget_the_shown_message_under_the_same_guard(
+        self, repo: Repository, db: Conn
+    ) -> None:
+        stored = project()
+        repo.upsert_project(stored)
+        created = repo.create_bid_draft(bid_draft(stored))
+        assert repo.record_card_message(created.draft_id, 1, 424242, 9001)
+        repo.replace_card_tokens(created.draft_id, 1, created.content_hash, hashes().items())
+        assert one(db, SENT, (created.draft_id,)) == (424242, 9001)
+        repo.replace_card_tokens(
+            created.draft_id, 1, created.content_hash, hashes("b").items(), forget_message=True
+        )
+        assert one(db, SENT, (created.draft_id,)) == (424242, None)
+        set_status(db, created.draft_id, "rejected")
+        with pytest.raises(DraftNotAwaitingError):
+            repo.replace_card_tokens(
+                created.draft_id, 1, created.content_hash, hashes("c").items(), forget_message=True
+            )
 
     def test_the_sent_message_is_recorded_only_for_the_waiting_revision(
         self, repo: Repository, db: Conn

@@ -61,6 +61,11 @@ class InjectionSignal(StrEnum):
     OVERSIZED = "oversized"
 
 
+# How an analysis stores a triage signal among its red flags ("injection: <code>"),
+# and how the card reads it back.
+INJECTION_FLAG_PREFIX = "injection: "
+
+
 def scan_untrusted(text: str) -> tuple[InjectionSignal, ...]:
     """Every signal found in ``text``, in a stable order. Empty tuple means none."""
     visible = visible_nfkc(text)

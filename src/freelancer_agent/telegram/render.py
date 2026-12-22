@@ -32,6 +32,7 @@ from freelancer_agent.domain.text_scan import utf16_length
 MAX_MESSAGE_UNITS = 4096
 ELLIPSIS = "\u2026"
 END_MARKER = "--- End of proposal ---"
+NOT_ANALYSED = "not analysed"
 
 
 class StatusNote(StrEnum):
@@ -83,18 +84,26 @@ class ClientView:
 
 @dataclass(frozen=True, slots=True)
 class CardView:
-    """Everything one card shows; amounts are decimals in the project currency."""
+    """Everything one card shows; amounts are decimals in the project currency.
+
+    ``fit_score``, ``risks`` and ``injection_signals`` are None when the draft
+    has no analysis (an MCP draft, or one whose analysis was purged): the card
+    then says so instead of showing empty, clean looking lists.
+    ``injection_flag`` is the draft's own flag, shown even without signals.
+    ``floor_verified`` is false when the floor was written outside the trust
+    boundary (an MCP revision). ``budget_max`` is None for an open budget.
+    """
 
     project_id: int
     title: str
     project_type: str
     currency: str
-    fit_score: int
+    fit_score: int | None
     bid_count: int
     bid_avg: Decimal | None
     client: ClientView | None
     budget_min: Decimal
-    budget_max: Decimal
+    budget_max: Decimal | None
     worth_low: Decimal | None
     worth_high: Decimal | None
     hours_low: Decimal | None
@@ -102,9 +111,11 @@ class CardView:
     amount: Decimal
     period_days: int
     floor: Decimal
+    floor_verified: bool
     adjusted: bool
-    risks: tuple[str, ...]
-    injection_signals: tuple[InjectionSignal, ...]
+    risks: tuple[str, ...] | None
+    injection_signals: tuple[InjectionSignal, ...] | None
+    injection_flag: bool
     warnings: tuple[ProposalWarning, ...]
     price_rationale: str
     rev: int
@@ -181,18 +192,31 @@ def _lines(view: CardView) -> list[_Line]:
     cur = view.currency
     avg = "no average" if view.bid_avg is None else f"avg {_money(view.bid_avg)} {cur}"
     kind = "hourly rate" if view.project_type == "hourly" else "fixed"
+    fit = NOT_ANALYSED if view.fit_score is None else f"{view.fit_score}/100"
+    floor_note = "" if view.floor_verified else " (unverified)"
+    budget = (
+        f"from {_money(view.budget_min)}"
+        if view.budget_max is None
+        else f"{_money(view.budget_min)} to {_money(view.budget_max)}"
+    )
+    risks = (
+        _Line(f"Risks: {NOT_ANALYSED}")
+        if view.risks is None
+        else _Line(f"Risks ({len(view.risks)}): ", "; ".join(view.risks) or "none", _RISKS)
+    )
     lines = [
         _Line(f"Project #{view.project_id}: ", view.title, _TITLE),
-        _Line(f"Fit {view.fit_score}/100 | Competition: {view.bid_count} bids, {avg}"),
+        _Line(f"Fit {fit} | Competition: {view.bid_count} bids, {avg}"),
         _client_line(view.client),
-        _Line(f"Budget: {_money(view.budget_min)} to {_money(view.budget_max)} {cur} ({kind})"),
+        _Line(f"Budget: {budget} {cur} ({kind})"),
         _Line(_worth(view)),
         _Line(
             f"Suggested: {_money(view.amount)} {cur} in {view.period_days} days | "
-            f"Floor: {_money(view.floor)} {cur} | Adjusted by policy: {_yes(view.adjusted)}"
+            f"Floor: {_money(view.floor)} {cur}{floor_note} | "
+            f"Adjusted by policy: {_yes(view.adjusted)}"
         ),
-        _Line(f"Risks ({len(view.risks)}): ", "; ".join(view.risks) or "none", _RISKS),
-        _Line(_codes("Injection signals", view.injection_signals)),
+        risks,
+        _Line(_signals(view)),
         _Line(_codes("Check warnings", view.warnings)),
         _Line("Why this price: ", view.price_rationale, _RATIONALE),
     ]
@@ -213,6 +237,15 @@ def _client_line(client: ClientView | None) -> _Line:
     country = client.country or "country unknown"
     prefix = "Client: " + "".join(f"{fact} | " for fact in facts)
     return _Line(prefix, f"{name} | {country}", _CLIENT)
+
+
+def _signals(view: CardView) -> str:
+    flagged = ", draft flagged" if view.injection_flag else ""
+    if view.injection_signals is None:
+        return f"Injection signals: {NOT_ANALYSED}{flagged}"
+    if view.injection_flag and not view.injection_signals:
+        return "Injection signals: none stored, draft flagged"
+    return _codes("Injection signals", view.injection_signals)
 
 
 def _codes(label: str, codes: tuple[StrEnum, ...]) -> str:

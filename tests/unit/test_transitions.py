@@ -77,6 +77,13 @@ def test_a_hash_mismatch_at_submit_cancels_without_a_post() -> None:
     assert R.APPROVAL_MISMATCH not in ALLOWED[(S.SUBMITTING, S.FAILED)]
 
 
+def test_a_refused_card_cancels_only_a_waiting_draft() -> None:
+    check_transition(S.AWAITING_APPROVAL, S.CANCELLED, R.CARD_REFUSED, OK)
+    for current in (S.APPROVED, S.SUBMITTING):
+        with pytest.raises(InvalidTransitionError, match="card_refused"):
+            check_transition(current, S.CANCELLED, R.CARD_REFUSED, OK)
+
+
 def test_nothing_reaches_submitted_without_a_bid_outcome() -> None:
     reasons = {reason for _, dst, reason in ALL_EDGES if dst is S.SUBMITTED}
     assert reasons == {R.BID_PLACED, R.OWN_BID_FOUND}
