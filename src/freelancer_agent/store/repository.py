@@ -372,7 +372,9 @@ _DRAFT_TOKEN_ACTIONS = frozenset({"approve", "edit_price", "edit_text", "reject"
 _CARD_SOURCE_SQL: LiteralString = """
 SELECT d.id::text AS draft_id, d.status, d.current_rev, r.content_hash, r.text,
     r.amount_minor, r.currency, r.period_days, r.floor_minor, r.ceiling_minor, d.source,
-    jsonb_array_length(r.policy_adjustments) > 0 AS adjusted,
+    -- fa_mcp writes this column and may store any JSON: anything but an empty list
+    -- counts as adjusted, and none of it can make the query fail.
+    r.policy_adjustments <> '[]'::jsonb AS adjusted,
     d.injection_flag, d.telegram_message_id,
     p.id AS project_id, p.title, p.type, p.currency AS project_currency,
     p.budget_min_minor, p.budget_max_minor,
@@ -925,7 +927,9 @@ class Repository:
         A draft needs a card when no message was recorded (a failed or unknown
         send, or an MCP draft), or when no unused, unexpired token is left for
         its current revision (a card whose tapped edit prompt failed). Reconcile
-        sends or re renders each with a fresh token set (spec 4.5 step 2).
+        sends or re renders each with a fresh token set (spec 4.5 step 2). A draft
+        that has nothing to show (the laptop stored it without a revision, or its
+        project was purged) is left out, so it cannot hold the front of the queue.
         """
         if not 1 <= limit <= MAX_CARDS_PER_PASS:
             raise ValueError(f"limit must be between 1 and {MAX_CARDS_PER_PASS}")
@@ -933,7 +937,10 @@ class Repository:
             "list drafts needing cards",
             lambda: self._db.execute(
                 "SELECT d.id::text FROM drafts d"
+                " JOIN draft_revisions r ON r.draft_id = d.id AND r.rev = d.current_rev"
+                " JOIN projects p ON p.id = d.project_id"
                 " WHERE d.kind = 'bid' AND d.status = 'awaiting_approval'"
+                " AND p.purged_at IS NULL AND p.title IS NOT NULL"
                 " AND d.expires_at > clock_timestamp()"
                 " AND (d.telegram_message_id IS NULL OR NOT EXISTS ("
                 "   SELECT 1 FROM approval_tokens t WHERE t.draft_id = d.id"
