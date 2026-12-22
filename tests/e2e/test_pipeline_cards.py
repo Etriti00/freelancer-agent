@@ -147,13 +147,18 @@ class TestSending:
         stored = project()
         repo.upsert_project(stored)
         new = bid_draft(stored, PROPOSAL)
-        flags = ("vague scope", "injection: price_directive", "injection: future_code")
+        flags = (
+            "vague scope",
+            "injection: contact_bait",
+            "injection: off_platform",
+            "injection: future_code",
+        )
         new = replace(new, analysis=replace(new.analysis, red_flags=flags))
         draft_id = repo.create_bid_draft(new).draft_id
         service(repo, telegram_stub, sleeps).show(draft_id)
         text = telegram_stub.calls[0].body["text"]
         assert "\nRisks (2): vague scope; injection: future_code\n" in text
-        assert "\nInjection signals (1): price_directive\n" in text
+        assert "\nInjection signals (2): contact_bait, off_platform\n" in text
 
 
 class TestRefusals:

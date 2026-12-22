@@ -61,7 +61,6 @@ def facts(**changes: object) -> ProjectFacts:
         language="en",
         client_country="DE",
         already_bid=False,
-        off_platform=False,
     )
     return replace(base, **changes)  # pyright: ignore[reportArgumentType]
 
@@ -128,14 +127,6 @@ class TestPrefilter:
 
     def test_already_bid_wins_over_other_reasons(self) -> None:
         assert prefilter(facts(already_bid=True, language="de"), CONFIG) is SkipReason.ALREADY_BID
-
-    def test_a_request_to_leave_the_platform_is_skipped(self) -> None:
-        assert prefilter(facts(off_platform=True), CONFIG) is SkipReason.OFF_PLATFORM
-
-    def test_a_plain_reason_wins_over_the_wording_rule(self) -> None:
-        # So the stored reason shows exactly the projects the wording rule dropped.
-        too_many = facts(off_platform=True, bid_count=CONFIG.discovery.max_competing_bids + 1)
-        assert prefilter(too_many, CONFIG) is SkipReason.TOO_MANY_BIDS
 
 
 def cand(project_id: int, fit: int, overlap: str = "1", bids: int = 10, age: int = 1) -> Candidate:

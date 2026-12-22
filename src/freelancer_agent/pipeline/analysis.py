@@ -41,7 +41,7 @@ from freelancer_agent.llm.types import Role
 from freelancer_agent.prompts import clip, facts, load, sendable, untrusted
 from freelancer_agent.store.repository import AnalysisRecord
 
-TRIAGE = load("triage", 1)
+TRIAGE = load("triage", 2)
 VALUE = load("value", 1)
 # UTF-8 bytes of client text per call: triage reads a summary, the value analysis
 # up to about 40,000 bytes of the post. With the system rules, the facts and a
@@ -126,9 +126,18 @@ def triage(llm: LLMService, project: Project, config: AppConfig, *, trace_id: st
     own = frozenset(config.discovery.skill_ids)
     required = frozenset(job.id for job in project.jobs)
     overlap = skill_overlap(required, own)
+    signals = scan_untrusted(f"{project.title}\n{project.description or ''}")
+    warnings = ", ".join(signal.value for signal in signals) or "none"
     user = "\n\n".join(
         (
-            facts("facts", [*project_lines(project), _skills_line(project, own)]),
+            facts(
+                "facts",
+                [
+                    *project_lines(project),
+                    _skills_line(project, own),
+                    f"wording warnings: {warnings}",
+                ],
+            ),
             untrusted("project_title", clip(project.title, TITLE_BYTES)),
             untrusted("project_description", clip(project.description, TRIAGE_DESCRIPTION_BYTES)),
         )
@@ -146,7 +155,7 @@ def triage(llm: LLMService, project: Project, config: AppConfig, *, trace_id: st
         skill_overlap=overlap,
         reasons=tuple(output.reasons),
         red_flags=tuple(output.red_flags),
-        signals=scan_untrusted(f"{project.title}\n{project.description or ''}"),
+        signals=signals,
     )
 
 

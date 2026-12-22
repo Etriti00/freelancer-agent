@@ -32,7 +32,6 @@ FRESHNESS_HORIZON_HOURS = Decimal(24)
 class SkipReason(StrEnum):
     ALREADY_BID = "already_bid"
     LANGUAGE = "language"
-    OFF_PLATFORM = "off_platform"
     UNSUPPORTED_CURRENCY = "unsupported_currency"
     EXCLUDED_COUNTRY = "excluded_country"
     NO_SKILL_OVERLAP = "no_skill_overlap"
@@ -55,7 +54,6 @@ class ProjectFacts:
     language: str
     client_country: str | None
     already_bid: bool
-    off_platform: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,7 +135,6 @@ def _prefilter_checks(facts: ProjectFacts, config: AppConfig) -> Iterator[tuple[
         SkipReason.BUDGET_ABOVE_MAX,
         is_fixed and pricing.to_usd(pricing.budget_min) > discovery.max_budget_usd,
     )
-    yield SkipReason.OFF_PLATFORM, facts.off_platform
     yield SkipReason.FLOOR_ABOVE_CEILING, _no_acceptable_price(facts, config)
 
 

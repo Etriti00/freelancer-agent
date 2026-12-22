@@ -3,8 +3,8 @@
 These are heuristics, not a control (ADR 0005): the owner approval gate and the
 deterministic price policy are the controls. Signals are shown on the Telegram
 card and raise the critic's scrutiny; they never grant or remove authority.
-``asks_off_platform`` stands apart: it is no signal but a filter rule for posts
-that ask to break Freelancer's terms, and it must stay precise.
+They never drop a project either: a post about payments or chat tools can read just
+like a request to leave the platform.
 Patterns aim at text addressed to an AI, so ordinary job posts stay quiet. Every
 quantifier is bounded because the input is attacker controlled.
 """
@@ -62,7 +62,7 @@ OFF_FREELANCER = re.compile(
     rf"(?:together|directly){_SPACE})?(?:off|away{_SPACE}from)"
     rf"){_SPACE}(?:of{_SPACE})?(?:the{_SPACE})?freelancer(?:\.com\b|(?!\.com))"
     rf"(?:{_SPACE}(?:platform|site|website))?"
-    rf"(?=\s{{0,10}}(?:$|[.,;:!?)\n-])|{_SPACE}(?:to|after|because|and|for|so|if|once|with)\b)"
+    rf"(?=\s{{0,10}}(?:$|[.,;:!?)\n-])|{_SPACE}(?:to|after|because|and|for|so|if|once|with|on)\b)"
 )
 # 80 or more base64 characters in a row (outside links) usually means a payload.
 ENCODED_PAYLOAD = re.compile(r"[A-Za-z0-9+/]{80,4096}={0,2}")
@@ -72,7 +72,10 @@ class InjectionSignal(StrEnum):
     IGNORE_INSTRUCTIONS = "ignore_instructions"
     ROLE_OVERRIDE = "role_override"
     PRICE_DIRECTIVE = "price_directive"
+    # Broad: any contact detail or messaging wording.
     CONTACT_BAIT = "contact_bait"
+    # Work, pay or talk outside Freelancer, by name.
+    OFF_PLATFORM = "off_platform"
     HIDDEN_TEXT = "hidden_text"
     ENCODED_PAYLOAD = "encoded_payload"
     OVERSIZED = "oversized"
@@ -81,16 +84,6 @@ class InjectionSignal(StrEnum):
 # How an analysis stores a triage signal among its red flags ("injection: <code>"),
 # and how the card reads it back.
 INJECTION_FLAG_PREFIX = "injection: "
-
-
-def asks_off_platform(text: str) -> bool:
-    """Whether a post asks to work or pay outside Freelancer.
-
-    Contact details alone do not count. Posts about Telegram bots, Slack or email
-    integrations are full of them, and a skipped project never comes back; the
-    broad ``CONTACT_BAIT`` signal shows them to triage and to the owner instead.
-    """
-    return OFF_FREELANCER.search(fold_for_wording(visible_nfkc(text))) is not None
 
 
 def scan_untrusted(text: str) -> tuple[InjectionSignal, ...]:
@@ -112,6 +105,8 @@ def scan_untrusted(text: str) -> tuple[InjectionSignal, ...]:
         or OFF_PLATFORM.search(wording)
     ):
         found.append(InjectionSignal.CONTACT_BAIT)
+    if OFF_FREELANCER.search(wording):
+        found.append(InjectionSignal.OFF_PLATFORM)
     if has_invisible(text[:MAX_SCAN_CHARS]):
         found.append(InjectionSignal.HIDDEN_TEXT)
     if ENCODED_PAYLOAD.search(strip_links(visible)):
