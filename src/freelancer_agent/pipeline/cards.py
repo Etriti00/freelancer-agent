@@ -199,7 +199,7 @@ def card_view(source: CardSource, allowed_links: tuple[AllowedLink, ...]) -> Car
         amount=amount,
         period_days=source.period_days,
         floor=from_minor(source.floor_minor),
-        floor_verified=source.source == "runner",
+        policy_verified=source.source == "runner",
         adjusted=source.adjusted,
         risks=risks,
         injection_signals=signals,
