@@ -510,6 +510,19 @@ class TestPendingPass:
             with pytest.raises(ValueError, match="between"):
                 repo.drafts_needing_cards(limit)
 
+    def test_the_runners_drafts_come_before_older_laptop_drafts(
+        self, repo: Repository, db: Conn
+    ) -> None:
+        laptop = [mcp_draft(repo, db, project_id=project_id) for project_id in (41, 42)]
+        runner = new_draft(repo)
+        reset_role(db)
+        db.execute(
+            "UPDATE drafts SET created_at = now() + interval '1 hour' WHERE id = %s", (runner,)
+        )
+        as_role(db, "fa_drafter")
+        assert repo.drafts_needing_cards(5) == [runner, *laptop]
+        assert repo.drafts_needing_cards(1) == [runner]
+
     def test_drafts_without_a_revision_do_not_hold_the_queue(
         self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
     ) -> None:

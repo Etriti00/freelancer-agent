@@ -368,6 +368,21 @@ def connection_detail(message: str) -> str | None:
     return "; ".join(found) or None
 
 
+def store_failure(error: psycopg.Error) -> _Failure:
+    """What may be kept of ``error``: codes and names, never its message."""
+    connection_level = error.sqlstate is None and isinstance(
+        error, psycopg.OperationalError | psycopg.InterfaceError
+    )
+    return _Failure(
+        type(error).__name__,
+        error.sqlstate,
+        error.diag.constraint_name,
+        error.diag.table_name,
+        error.diag.column_name,
+        connection_detail(str(error)) if connection_level else None,
+    )
+
+
 def _require_aware(moment: datetime, name: str) -> None:
     if moment.tzinfo is None:
         raise ValueError(f"{name} must be timezone aware")
@@ -455,7 +470,9 @@ class Repository:
         self._db = connection
 
     def _run[T](self, operation: str, work: Callable[[], T]) -> T:
-        """Run ``work`` in its own savepoint and translate database failures.
+        """Run ``work`` in its own transaction and translate database failures.
+
+        Inside a transaction the caller has open it is a savepoint.
 
         The ``StoreError`` is raised after the ``try`` statement, where no exception
         is being handled, so it carries no ``__context__``: the original error and
@@ -473,17 +490,7 @@ class Repository:
             if isinstance(exc, errors.UniqueViolation) and diag.constraint_name == LIVE_BID_INDEX:
                 failure = _Failure("live_bid_conflict")
             else:
-                connection_level = exc.sqlstate is None and isinstance(
-                    exc, psycopg.OperationalError | psycopg.InterfaceError
-                )
-                failure = _Failure(
-                    type(exc).__name__,
-                    exc.sqlstate,
-                    diag.constraint_name,
-                    diag.table_name,
-                    diag.column_name,
-                    connection_detail(str(exc)) if connection_level else None,
-                )
+                failure = store_failure(exc)
         except UnicodeError as exc:  # parameter adaptation; the message quotes the value
             failure = _Failure(type(exc).__name__)
         if failure.error_class == "live_bid_conflict":
@@ -1027,7 +1034,8 @@ class Repository:
         return self._run("refuse card", work)
 
     def drafts_needing_cards(self, limit: int) -> list[str]:
-        """Waiting bid drafts whose card is missing or has no usable button, oldest first.
+        """Waiting bid drafts whose card is missing or has no usable button: the runner's
+        drafts first, so that laptop drafts cannot hold them up, then oldest first.
 
         A draft needs a card when no message was recorded (a failed or unknown
         send, or an MCP draft), or when no unused, unexpired token is left for
@@ -1051,7 +1059,7 @@ class Repository:
                 "   SELECT 1 FROM approval_tokens t WHERE t.draft_id = d.id"
                 "   AND t.rev = d.current_rev AND t.used_at IS NULL"
                 "   AND t.expires_at > clock_timestamp()))"
-                " ORDER BY d.created_at, d.id LIMIT %s",
+                " ORDER BY d.source = 'mcp', d.created_at, d.id LIMIT %s",
                 (limit,),
             ).fetchall(),
         )
