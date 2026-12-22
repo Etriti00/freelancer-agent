@@ -35,7 +35,14 @@ import requests
 import urllib3.exceptions
 from pydantic import BaseModel, SecretStr, ValidationError
 
-from freelancer_agent.freelancer.schemas import Bid, BidPage, Project, ProjectPage, SelfUser
+from freelancer_agent.freelancer.schemas import (
+    Bid,
+    BidPage,
+    Project,
+    ProjectPage,
+    RawProjectPage,
+    SelfUser,
+)
 
 AUTH_HEADER: Final = "freelancer-oauth-v1"
 
@@ -138,6 +145,8 @@ class FreelancerClient:
     def search_active_projects(
         self, *, skill_ids: Sequence[int], limit: int = 50, offset: int = 0
     ) -> ProjectPage:
+        """One page of active projects; entries that do not validate are only counted,
+        so one odd project cannot make its whole page unreadable."""
         if not 1 <= limit <= _MAX_PAGE or type(offset) is not int or offset < 0:
             raise ValueError(f"limit must be 1 to {_MAX_PAGE} and offset non negative")
         params: list[tuple[str, ParamValue]] = [
@@ -147,7 +156,14 @@ class FreelancerClient:
             ("full_description", "true"),
         ]
         params += [("jobs[]", _positive_id(skill)) for skill in skill_ids]
-        return _parse(ProjectPage, self._get("projects/0.1/projects/active/", params))
+        raw = _parse(RawProjectPage, self._get("projects/0.1/projects/active/", params))
+        parsed = [_valid_or_none(Project, entry) for entry in raw.projects]
+        projects = tuple(project for project in parsed if project is not None)
+        return ProjectPage(
+            projects=projects,
+            total_count=raw.total_count,
+            rejected=len(parsed) - len(projects),
+        )
 
     def get_project(self, project_id: int) -> Project:
         result = self._get(
@@ -370,7 +386,16 @@ def _result(path: str, raw: bytes) -> Mapping[str, object]:
 
 
 def _parse[ModelT: BaseModel](model: type[ModelT], result: Mapping[str, object]) -> ModelT:
+    parsed = _valid_or_none(model, result)
+    if parsed is None:
+        # Raised with no exception being handled, so nothing is chained: pydantic
+        # quotes the input, which is client text that must not reach logs.
+        raise FreelancerApiError(f"response did not match {model.__name__}")
+    return parsed
+
+
+def _valid_or_none[ModelT: BaseModel](model: type[ModelT], value: object) -> ModelT | None:
     try:
-        return model.model_validate(result)
-    except (ValidationError, RecursionError) as exc:
-        raise FreelancerApiError(f"response did not match {model.__name__}") from exc
+        return model.model_validate(value)
+    except (ValidationError, RecursionError):
+        return None

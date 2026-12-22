@@ -21,6 +21,7 @@ from freelancer_agent.pipeline.discover import (
     AllowanceUnknownError,
     BidAllowance,
     Discovery,
+    SystemicFaultError,
     bid_allowance,
     discover,
 )
@@ -96,7 +97,7 @@ class TestAllowance:
         self, client: FreelancerClient, freelancer_stub: StubFreelancer
     ) -> None:
         freelancer_stub.success(SELF, self_json())
-        bids = [bid(1, days=1), bid(2, days=29, retracted=True), bid(3, days=31)]
+        bids = [bid(1, days=1), bid(2, days=31, retracted=True), bid(3, days=33)]
         freelancer_stub.success(BIDS, {"bids": bids})
         # A retracted bid frees the project, but may well have cost a bid.
         expected = BidAllowance(remaining=4, already_bid=frozenset({1, 3}))
@@ -185,12 +186,22 @@ class TestFiltering:
         "broken",
         [
             {"budget": {"minimum": 100}},
+            {"budget": {"maximum": 100}},
+            {"type": "contest"},
             {"budget": {"minimum": 900, "maximum": 100}},
             {"currency": {"code": "USD", "exchange_rate": 5000}},
             {"bid_stats": {"bid_count": 3, "bid_avg": 1e30}},
             {"jobs": [{"id": 13, "name": "Python"}, {"id": 2**40, "name": "x"}]},
         ],
-        ids=["no maximum", "inverted budget", "absurd rate", "absurd average", "huge skill id"],
+        ids=[
+            "no maximum",
+            "no minimum",
+            "new type",
+            "inverted budget",
+            "absurd rate",
+            "absurd average",
+            "huge skill id",
+        ],
     )
     def test_one_unusable_project_does_not_stop_the_others(
         self,
@@ -204,6 +215,32 @@ class TestFiltering:
         found = run(client, repo)
         assert (ids(found), dict(found.skipped)) == ([2], {"unusable": 1})
         assert stored(db) == {2: ("new", None)}
+
+    def test_a_row_the_database_refuses_leaves_its_code(
+        self, client: FreelancerClient, freelancer_stub: StubFreelancer, repo: Repository
+    ) -> None:
+        huge = [{"id": 13, "name": "Python"}, {"id": 2**40, "name": "x"}]
+        freelancer_stub.reply(SEARCH, page(item(1, jobs=huge), item(2)))
+        found = run(client, repo)
+        assert [code.split(":")[0] for code in found.faults] == ["22003"]
+
+    def test_a_schema_that_refuses_most_projects_fails_the_run(
+        self, client: FreelancerClient, freelancer_stub: StubFreelancer, repo: Repository, db: Conn
+    ) -> None:
+        freelancer_stub.reply(SEARCH, page(item(1), item(2), item(3)))
+        db.execute("RESET ROLE")
+        db.execute("ALTER TABLE projects ADD CONSTRAINT projects_no CHECK (status = 'x')")
+        db.execute("SET LOCAL ROLE fa_drafter")
+        with pytest.raises(SystemicFaultError, match="23514:projects_no"):
+            run(client, repo)
+
+    def test_an_api_change_that_breaks_most_projects_fails_the_run(
+        self, client: FreelancerClient, freelancer_stub: StubFreelancer, repo: Repository
+    ) -> None:
+        odd = [item(n, type="contest") for n in (1, 2, 3)]
+        freelancer_stub.reply(SEARCH, page(*odd, item(4)))
+        with pytest.raises(SystemicFaultError, match="schema"):
+            run(client, repo)
 
     def test_a_database_fault_is_not_mistaken_for_a_bad_project(
         self, client: FreelancerClient, freelancer_stub: StubFreelancer, repo: Repository, db: Conn
@@ -244,18 +281,38 @@ class TestWindow:
         second = [*first[-2:], *(item(n, minutes=n * 20) for n in range(101, 199))]
         freelancer_stub.reply(SEARCH, page(*first), page(*second), page(item(999)))
         found = run(client, repo)
-        assert offsets(freelancer_stub) == [("0", "100"), ("100", "100")]
+        assert offsets(freelancer_stub) == [("0", "100"), ("95", "100")]
         assert (found.seen, found.capped) == (100, False)
+
+    def test_a_newest_first_fetch_cut_by_the_cap_still_moves_the_watermark(
+        self, client: FreelancerClient, freelancer_stub: StubFreelancer, repo: Repository
+    ) -> None:
+        config = make_config(discovery={"max_projects_fetched": 100})
+        freelancer_stub.reply(SEARCH, page(*(item(n, minutes=n) for n in range(1, 101))))
+        first = run(client, repo, config)
+        assert (first.capped, first.watermark) == (True, NOW - timedelta(minutes=1))
+        assert first.watermark is not None
+        repo.advance_watermark(first.watermark)
+        again = run(client, repo, config)  # the window now starts 16 minutes ago
+        assert (again.seen, again.capped) == (16, False)
+
+    def test_a_project_leaving_the_listing_between_pages_hides_no_other(
+        self, client: FreelancerClient, freelancer_stub: StubFreelancer, repo: Repository
+    ) -> None:
+        listing = [item(n, minutes=n) for n in range(1, 151)]
+        after = listing[1:]  # the first one was awarded after page one was read
+        freelancer_stub.reply(SEARCH, page(*listing[:100]), page(*after[95:195]))
+        assert ids(run(client, repo)) == list(range(1, 151))
 
     def test_unordered_results_are_read_to_the_cap_and_hold_the_watermark(
         self, client: FreelancerClient, freelancer_stub: StubFreelancer, repo: Repository
     ) -> None:
         old = [item(n, minutes=3000 - n) for n in range(1, 101)]
         fresh = [item(n, minutes=5) for n in range(101, 151)]
-        freelancer_stub.reply(SEARCH, page(*old), page(*fresh))
+        freelancer_stub.reply(SEARCH, page(*old), page(*old[95:], *fresh))
         config = make_config(discovery={"max_projects_fetched": 150})
         found = run(client, repo, config)
-        assert offsets(freelancer_stub) == [("0", "100"), ("100", "50")]
+        assert offsets(freelancer_stub) == [("0", "100"), ("95", "55")]
         assert (found.seen, found.capped, found.watermark) == (50, True, None)
 
     def test_a_failed_page_fails_discovery(

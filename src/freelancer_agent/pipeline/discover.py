@@ -8,11 +8,14 @@ Two facts about the API are not documented, and both are handled so that being
 wrong about them costs a skipped draft, never an overspent bid or a lost project:
 
 * How the allowance refills. Every bid of the last ``ALLOWANCE_WINDOW`` counts as
-  spent, retracted ones included, so the remaining count is never too high if
-  bids refill at least once per window.
+  spent, retracted ones included. The window is longer than any month, so the
+  remaining count is not too high for an allowance that resets monthly or refills
+  faster than that.
 * The order of the search results. The fetch stops at the window's start only
   while everything seen so far was newest first; otherwise it reads on to the end
-  or to the cap, and a capped fetch never moves the watermark.
+  or to the cap. A fetch cut short by the cap moves the watermark only if it was
+  newest first: what it missed is then older than all it read, and holding the
+  watermark would only make every later run hit the cap as well.
 """
 
 from __future__ import annotations
@@ -34,12 +37,15 @@ from freelancer_agent.freelancer.mapping import (
 from freelancer_agent.freelancer.schemas import BidPage, Project, ProjectPage, SelfUser
 from freelancer_agent.store.repository import Repository, StoreError
 
-ALLOWANCE_WINDOW: Final = timedelta(days=30)
+ALLOWANCE_WINDOW: Final = timedelta(days=32)
 # Projects can appear in the search a little after their submit time.
 WATERMARK_OVERLAP: Final = timedelta(minutes=15)
 # How far back the first run looks, before any watermark exists.
 FIRST_RUN_WINDOW: Final = timedelta(hours=24)
 PAGE_SIZE: Final = 100
+# Pages overlap, so projects that leave the listing between two requests (awarded
+# or closed) do not shift unread ones past the next offset.
+PAGE_OVERLAP: Final = 5
 
 # Counted in ``Discovery.skipped`` next to the ``SkipReason`` values, but never
 # stored: such a project has no row to hold a reason.
@@ -48,6 +54,9 @@ _UNSTORABLE: Final = frozenset({"amount_out_of_range", "time_out_of_range"})
 # SQLSTATE classes "data exception" and "integrity constraint violation": the
 # row is at fault, not the database.
 _ROW_FAULTS: Final = ("22", "23")
+# This many refused projects, outnumbering the good ones, point at our schema or
+# the API having changed, not at odd projects.
+_MIN_SYSTEMIC: Final = 3
 
 
 class DiscoveryReader(Protocol):
@@ -58,6 +67,10 @@ class DiscoveryReader(Protocol):
     def search_active_projects(
         self, *, skill_ids: Sequence[int], limit: int = 50, offset: int = 0
     ) -> ProjectPage: ...
+
+
+class SystemicFaultError(Exception):
+    """Most projects were refused for the same kind of reason; carries only codes."""
 
 
 class AllowanceUnknownError(Exception):
@@ -74,14 +87,26 @@ class BidAllowance:
 class Discovery:
     # Stored, undecided and past the filter: ready for triage.
     candidates: tuple[Project, ...]
-    # Projects inside the window, whatever became of them.
+    # Readable projects inside the window, whatever became of them.
     seen: int
     # Projects this run dropped, by ``SkipReason`` value or ``UNUSABLE``.
     skipped: Mapping[str, int]
+    # Rows the database refused, by sqlstate and constraint or column name; they
+    # are part of the ``UNUSABLE`` count.
+    faults: Mapping[str, int]
     capped: bool
-    # Where the watermark may move once the candidates are processed; None when
-    # the fetch was capped or found nothing.
+    # Where the watermark may move once every candidate is processed or can be
+    # found again in the store; None when nothing was found or the fetch was
+    # capped without being newest first.
     watermark: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Fetched:
+    projects: list[Project]
+    rejected: int
+    capped: bool
+    newest_first: bool
 
 
 def bid_allowance(reader: DiscoveryReader, config: AppConfig, now: datetime) -> BidAllowance:
@@ -106,49 +131,69 @@ def discover(
     """Fetch, dedupe and filter; the caller moves the watermark when it is done."""
     watermark = repo.runtime_state().last_discovery_watermark
     since = now - FIRST_RUN_WINDOW if watermark is None else watermark - WATERMARK_OVERLAP
-    projects, capped = _fetch(reader, config, since)
+    fetched = _fetch(reader, config, since)
+    projects = fetched.projects
     known = repo.dispositions([project.id for project in projects])
     candidates: list[Project] = []
-    skipped: Counter[str] = Counter()
+    skipped: Counter[str] = Counter({UNUSABLE: fetched.rejected} if fetched.rejected else {})
+    faults: Counter[str] = Counter()
+    stored = 0
     for project in projects:
         if not runner_may_draft(known.get(project.id)):
             continue
-        reason = _decide(repo, project, config, already_bid=project.id in already_bid)
+        try:
+            reason = _decide(repo, project, config, already_bid=project.id in already_bid)
+        except StoreError as error:
+            if not (error.sqlstate or "").startswith(_ROW_FAULTS):
+                raise
+            # One project with a figure no column can hold must not fail every run.
+            faults[f"{error.sqlstate}:{error.constraint or error.column or ''}"] += 1
+            skipped[UNUSABLE] += 1
+            continue
+        stored += reason != UNUSABLE
         if reason is None:
             candidates.append(project)
         else:
             skipped[reason] += 1
+    _check_systemic(faults.total(), stored, ", ".join(sorted(faults)))
     newest = max((project.time_submitted for project in projects), default=None)
     return Discovery(
         candidates=tuple(candidates),
         seen=len(projects),
         skipped=skipped,
-        capped=capped,
+        faults=faults,
+        capped=fetched.capped,
         # A submit time in the future would hide every project posted until then.
         watermark=None
-        if capped or newest is None
+        if newest is None or (fetched.capped and not fetched.newest_first)
         else datetime.fromtimestamp(min(newest, now.timestamp()), UTC),
     )
 
 
-def _fetch(
-    reader: DiscoveryReader, config: AppConfig, since: datetime
-) -> tuple[list[Project], bool]:
-    """Projects submitted at or after ``since``, and whether the cap cut the fetch short."""
+def _check_systemic(refused: int, good: int, codes: str) -> None:
+    """Fail the run, holding the watermark, instead of skipping nearly everything."""
+    if refused >= _MIN_SYSTEMIC and refused > good:
+        raise SystemicFaultError(f"{refused} projects refused, {good} usable ({codes})")
+
+
+def _fetch(reader: DiscoveryReader, config: AppConfig, since: datetime) -> _Fetched:
+    """Projects submitted at or after ``since``, read page by page up to the cap."""
     cap = config.discovery.max_projects_fetched
     start = since.timestamp()
     found: list[Project] = []
     seen: set[int] = set()
     newest_first = True
     previous: int | None = None
+    rejected = 0
     offset = 0
-    while offset < cap:
+    while True:
         limit = min(PAGE_SIZE, cap - offset)
         page = reader.search_active_projects(
             skill_ids=config.discovery.skill_ids, limit=limit, offset=offset
-        ).projects
-        for project in page:
-            # Projects posted during the fetch shift the pages, repeating some.
+        )
+        rejected += page.rejected
+        for project in page.projects:
+            # The overlap, and projects posted during the fetch, repeat some.
             if project.id in seen:
                 continue
             seen.add(project.id)
@@ -158,16 +203,20 @@ def _fetch(
             if submitted >= start:
                 found.append(project)
         past_the_window = newest_first and previous is not None and previous < start
-        if len(page) < limit or past_the_window:
-            return found, False
-        offset += limit
-    return found, True
+        complete = len(page.projects) + page.rejected < limit or past_the_window
+        if complete or offset + limit >= cap:
+            _check_systemic(rejected, len(seen), "schema")
+            return _Fetched(found, rejected, capped=not complete, newest_first=newest_first)
+        offset += limit - PAGE_OVERLAP
 
 
 def _decide(
     repo: Repository, project: Project, config: AppConfig, *, already_bid: bool
 ) -> str | None:
-    """Store the project and the filter's decision; the skip code, or None to keep it."""
+    """Store the project and the filter's decision; the skip code, or None to keep it.
+
+    A row the database refuses leaves as its ``StoreError``.
+    """
     try:
         # The client's country is unknown until the project is enriched, where the
         # excluded countries are checked.
@@ -177,8 +226,7 @@ def _decide(
     try:
         repo.upsert_project(project)
     except StoreError as error:
-        # One project with a figure no column can hold must not fail every run.
-        if error.error_class in _UNSTORABLE or (error.sqlstate or "").startswith(_ROW_FAULTS):
+        if error.error_class in _UNSTORABLE:
             return UNUSABLE
         raise
     reason = prefilter(facts, config)
