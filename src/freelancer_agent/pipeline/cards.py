@@ -36,6 +36,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from enum import StrEnum
+from functools import partial
 from typing import Protocol
 
 from freelancer_agent.domain.content_hash import ApprovedContent
@@ -53,6 +54,7 @@ from freelancer_agent.store.repository import (
     CardSource,
     DraftNotAwaitingError,
     Repository,
+    StoreError,
 )
 from freelancer_agent.telegram.client import TelegramError
 from freelancer_agent.telegram.render import (
@@ -98,6 +100,10 @@ class CardResult(StrEnum):
     STALE = "stale"
     # The card shows how the draft ended and has no buttons.
     CLOSED = "closed"
+    # The database refused a step, for example a lock somebody else kept; the next
+    # pass sends a fresh card. If only recording the message failed, a card was
+    # delivered, and the fresh one disables its buttons.
+    STORE_FAILED = "store_failed"
     # Not tried: Telegram was down or the pass was out of time.
     SKIPPED = "skipped"
 
@@ -106,7 +112,8 @@ class CardResult(StrEnum):
 class CardOutcome:
     draft_id: str
     result: CardResult
-    # A short code (a Telegram error code or a refusal reason), never free text.
+    # A short code (a Telegram error code, a refusal reason or an SQLSTATE), never
+    # free text.
     detail: str | None = None
     # For a refusal: the Telegram error code if the owner's notice was not delivered.
     notice_error: str | None = None
@@ -273,12 +280,13 @@ class CardsService:
         endings: Sequence[tuple[str, StatusNote]] = (),
     ) -> list[CardOutcome]:
         """Close the cards of the drafts in ``endings``, then send or re render every
-        waiting draft that needs a card, oldest first.
+        waiting draft that needs a card, the runner's first, then oldest first.
 
         Stops starting new cards once ``PASS_BUDGET_S`` has passed; the rest wait
         for the next run. Refused drafts are cancelled, so they never hold the
         front of the queue. When Telegram cannot be reached for an ending, nothing
-        more is tried: each call would wait for its own retries to run out.
+        more is tried: each call would wait for its own retries to run out. A draft
+        whose row the database will not give up is reported and the rest go on.
         """
         started = self._clock()
         outcomes: list[CardOutcome] = []
@@ -287,15 +295,24 @@ class CardsService:
             if down or self._clock() - started > PASS_BUDGET_S:
                 outcomes.append(CardOutcome(draft_id, CardResult.SKIPPED))
                 continue
-            outcomes.append(self.close(draft_id, note))
+            outcomes.append(self._alone(draft_id, partial(self.close, draft_id, note)))
             down = _is_outage(outcomes[-1])
         if down:
             return outcomes
         for draft_id in self._repo.drafts_needing_cards(limit):
             if self._clock() - started > PASS_BUDGET_S:
                 break
-            outcomes.append(self.show(draft_id))
+            outcomes.append(self._alone(draft_id, partial(self.show, draft_id)))
         return outcomes
+
+    @staticmethod
+    def _alone(draft_id: str, step: Callable[[], CardOutcome]) -> CardOutcome:
+        try:
+            return step()
+        except StoreError as error:
+            if error.sqlstate is None:
+                raise  # The connection is gone: nothing after this can work.
+            return CardOutcome(draft_id, CardResult.STORE_FAILED, error.sqlstate)
 
     def show(self, draft_id: str) -> CardOutcome:
         """Show one draft's current revision to the owner with fresh tokens."""

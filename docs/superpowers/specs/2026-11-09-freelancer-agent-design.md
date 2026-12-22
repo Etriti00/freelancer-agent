@@ -162,7 +162,7 @@ freelancer-agent/
 │   ├── pipeline/          # discover.py, analysis.py (triage, value and price, steps 6 to 9),
 │   │                      #   draft.py (persists drafts, never tokens),
 │   │                      #   cards.py (mints tokens, sends cards), submit.py, reconcile.py
-│   ├── store/             # migrations/ (Alembic), repository.py, roles.sql
+│   ├── store/             # migrations/ (Alembic), repository.py, connection.py, roles.sql
 │   ├── telegram/          # client.py, render.py, tokens.py (mint and consume; imported only by
 │   │                      #   pipeline/cards.py and the decide handler)
 │   ├── runner/            # hourly.py, telegram_event.py, mcp_task.py, __main__.py
