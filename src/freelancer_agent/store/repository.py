@@ -12,8 +12,8 @@ constraint name: psycopg's own message quotes the failing row, which holds clien
 text that must not reach logs or ``runs.error`` (spec sections 5 and 9).
 
 Card reads and approval token minting serve the cards service (plan item 9);
-decide, submit and reconcile access arrive with the services that need them
-(plan items 10 to 12).
+``open_bid_drafts`` and ``move_draft`` serve reconcile (item 10). Decide and
+submit access arrive with those services (items 11 and 12).
 """
 
 from __future__ import annotations
@@ -36,11 +36,20 @@ from freelancer_agent.domain.dispositions import Disposition
 from freelancer_agent.domain.money import exact_minor, rounded_minor
 from freelancer_agent.domain.pricing_policy import PolicyResult, ProjectType
 from freelancer_agent.domain.selection import SkipReason
-from freelancer_agent.domain.transitions import DraftStatus
+from freelancer_agent.domain.transitions import (
+    DraftStatus,
+    Reason,
+    TransitionContext,
+    check_transition,
+)
 from freelancer_agent.freelancer.schemas import Project
 from freelancer_agent.llm.types import LlmCallRecord
 
 Connection = psycopg.Connection[Any]
+
+# Lock order, for every transaction that takes more than one of these: the project,
+# then the draft, then its tokens. ``create_bid_draft`` holds the project while its
+# insert may wait for a draft, so taking a draft first can deadlock.
 
 LIVE_BID_INDEX = "drafts_one_live_bid_per_project_idx"
 
@@ -54,6 +63,35 @@ BID_SPENDING_STATUSES = (
     DraftStatus.SUBMITTING,
     DraftStatus.SUBMIT_UNKNOWN,
 )
+
+# An original submit can still be on the wire about 3.5 minutes after its claim
+# (spec section 5, step 4); a claim this old can no longer reach Freelancer.
+CLAIM_STALLED_AFTER = timedelta(minutes=10)
+
+# An approval starts its own submit run; after this long that run was lost.
+SUBMIT_OVERDUE_AFTER = timedelta(minutes=5)
+
+# What a draft's move says about its project. A closed project and a placed bid
+# are facts about the project itself; an expiry only settles the project of a
+# runner draft, so a laptop draft that lapses never takes one from the runner.
+_PROJECT_FACTS = {
+    Reason.PROJECT_CLOSED: Disposition.CLOSED,
+    Reason.OWN_BID_FOUND: Disposition.BID_SUBMITTED,
+}
+_DRAFT_LAPSED = frozenset({Reason.DRAFT_TTL, Reason.APPROVAL_EXPIRED})
+
+# The only moves reconcile makes. Claiming, card refusals and the rest write more
+# than ``move_draft`` does and have their own methods.
+_RECONCILE_REASONS = frozenset(
+    {
+        *_PROJECT_FACTS,
+        *_DRAFT_LAPSED,
+        Reason.OUTCOME_UNKNOWN,
+        Reason.PROVEN_ABSENT,
+        Reason.RETRY_EXHAUSTED,
+    }
+)
+_CLAIMED = frozenset({DraftStatus.SUBMITTING, DraftStatus.SUBMIT_UNKNOWN})
 
 # Audit details and run errors hold codes, ids, hashes, amounts and decisions,
 # never free text (spec section 5): strings are limited to this shape.
@@ -389,6 +427,25 @@ LEFT JOIN clients c ON c.id = p.client_id
 LEFT JOIN project_analyses a ON a.id = d.analysis_id AND a.project_id = d.project_id
 WHERE d.id = %s AND d.kind = 'bid'
 """
+
+
+@dataclass(frozen=True, slots=True)
+class OpenDraft:
+    """An unfinished bid draft as reconcile read it; ``move_draft`` acts only on this state."""
+
+    draft_id: str
+    project_id: int
+    status: DraftStatus
+    claimed_at: datetime | None
+    unknown_recoveries: int
+    # Waited for the owner, since the owner's approval, or (an unknown outcome)
+    # since the claim, longer than allowed.
+    lapsed: bool
+    # Its submit can no longer reach Freelancer. Until then a bid that cannot be seen
+    # proves nothing, also for a submit that reported its unknown outcome itself.
+    stalled: bool
+    # Approved long enough ago that the submit run the approval started was lost.
+    overdue: bool
 
 
 class Repository:
@@ -951,6 +1008,163 @@ class Repository:
             ).fetchall(),
         )
         return [row[0] for row in rows]
+
+    # Reconcile (spec 4.5 step 2) ---------------------------------------------
+
+    def open_bid_drafts(self, ttl: timedelta) -> list[OpenDraft]:
+        """Every bid draft that is not finished, oldest first, judged by the database clock.
+
+        No limit: the unique live bid index and the drafting caps keep these few.
+        """
+        if ttl <= timedelta(0):
+            raise ValueError("the draft lifetime must be positive")
+        rows = self._run(
+            "list open drafts",
+            lambda: self._db.execute(
+                "SELECT d.id::text, d.project_id, d.status, d.claimed_at, d.unknown_recoveries,"
+                " CASE d.status"
+                "   WHEN 'awaiting_approval' THEN d.expires_at <= clock_timestamp()"
+                "   WHEN 'submit_unknown' THEN"
+                "     coalesce(coalesce(d.claimed_at, a.approved_at) + %s"
+                "       <= clock_timestamp(), false)"
+                "   WHEN 'approved' THEN"
+                "     coalesce(a.approved_at + %s <= clock_timestamp(), false)"
+                "   ELSE false END,"
+                # Without a claim time the fence before the POST can never have passed.
+                " d.status = ANY(%s) AND"
+                "   coalesce(d.claimed_at + %s <= clock_timestamp(), true),"
+                " d.status = 'approved' AND"
+                "   coalesce(a.approved_at + %s <= clock_timestamp(), false)"
+                " FROM drafts d LEFT JOIN approvals a ON a.draft_id = d.id"
+                " WHERE d.kind = 'bid' AND d.status = ANY(%s) ORDER BY d.created_at, d.id",
+                (
+                    ttl,
+                    ttl,
+                    [status.value for status in _CLAIMED],
+                    CLAIM_STALLED_AFTER,
+                    SUBMIT_OVERDUE_AFTER,
+                    [status.value for status in BID_SPENDING_STATUSES],
+                ),
+            ).fetchall(),
+        )
+        return [
+            OpenDraft(
+                draft_id=row[0],
+                project_id=row[1],
+                status=DraftStatus(row[2]),
+                claimed_at=row[3],
+                unknown_recoveries=row[4],
+                lapsed=row[5],
+                stalled=row[6],
+                overdue=row[7],
+            )
+            for row in rows
+        ]
+
+    def move_draft(
+        self,
+        draft: OpenDraft,
+        target: DraftStatus,
+        reason: Reason,
+        *,
+        remote_id: int | None = None,
+    ) -> bool:
+        """Make one of reconcile's moves; False if the draft changed since it was read.
+
+        "Changed" includes a new claim: a draft released and claimed again looks
+        the same by status, but its submit may be on the wire, so the claim time
+        must match too. False also while a claimed draft's submit may still reach
+        Freelancer, unless its bid was found: only then can the outcome be judged,
+        and a retry before that could place a second bid. In the same transaction the
+        move invalidates the draft's unused tokens, settles the project's disposition
+        and is audited.
+
+        ``remote_id`` is the bid on Freelancer and belongs to ``submitted`` only.
+        """
+        if reason not in _RECONCILE_REASONS:
+            raise ValueError(f"{reason} is not a move reconcile makes")
+        if (remote_id is not None) != (target is DraftStatus.SUBMITTED):
+            raise ValueError("a submitted draft, and only that, has a remote id")
+        needs_dead_claim = draft.status in _CLAIMED and target is not DraftStatus.SUBMITTED
+
+        def work() -> bool:
+            self._db.execute(
+                "SELECT 1 FROM projects WHERE id = %s FOR NO KEY UPDATE", (draft.project_id,)
+            )
+            row = self._db.execute(
+                "SELECT d.current_rev, d.unknown_recoveries, EXISTS ("
+                "   SELECT 1 FROM approvals a JOIN draft_revisions r"
+                "   ON r.draft_id = a.draft_id AND r.rev = a.rev"
+                "   AND r.content_hash = a.content_hash"
+                "   WHERE a.draft_id = d.id AND a.rev = d.current_rev)"
+                " FROM drafts d WHERE d.id = %s AND d.status = %s"
+                " AND d.claimed_at IS NOT DISTINCT FROM %s"
+                " AND (NOT %s OR coalesce(d.claimed_at + %s <= clock_timestamp(), true))"
+                " FOR NO KEY UPDATE OF d",
+                (
+                    draft.draft_id,
+                    draft.status.value,
+                    draft.claimed_at,
+                    needs_dead_claim,
+                    CLAIM_STALLED_AFTER,
+                ),
+            ).fetchone()
+            if row is None:
+                return False
+            rev, recoveries, approval_valid = row
+            check_transition(
+                draft.status,
+                target,
+                reason,
+                TransitionContext(unknown_recoveries=recoveries, approval_valid=approval_valid),
+            )
+            self._db.execute(
+                "UPDATE drafts SET status = %s, unknown_recoveries = unknown_recoveries + %s,"
+                " submitted_remote_id = %s WHERE id = %s",
+                (target.value, int(reason is Reason.PROVEN_ABSENT), remote_id, draft.draft_id),
+            )
+            self._db.execute(
+                "UPDATE approval_tokens SET used_at = now()"
+                " WHERE draft_id = %s AND used_at IS NULL",
+                (draft.draft_id,),
+            )
+            self._settle_project(draft, reason)
+            details: dict[str, object] = {
+                "from": draft.status.value,
+                "to": target.value,
+                "reason": reason.value,
+                "rev": rev,
+            }
+            # The audit log outlives the draft, so it has to say which claim and bid.
+            if draft.claimed_at is not None:
+                details["claimed_at"] = draft.claimed_at.astimezone(UTC).isoformat()
+            if remote_id is not None:
+                details["remote_id"] = remote_id
+            self._insert_audit(
+                "draft_moved",
+                draft.draft_id,
+                draft.project_id,
+                None,
+                details,
+            )
+            return True
+
+        return self._run("move draft", work)
+
+    def _settle_project(self, draft: OpenDraft, reason: Reason) -> None:
+        fact = _PROJECT_FACTS.get(reason)
+        if fact is not None:
+            self._db.execute(
+                "UPDATE projects SET disposition = %s, skip_reason = NULL WHERE id = %s",
+                (fact.value, draft.project_id),
+            )
+        elif reason in _DRAFT_LAPSED:
+            self._db.execute(
+                "UPDATE projects SET disposition = 'expired'"
+                " WHERE id = %s AND disposition = 'drafted' AND EXISTS"
+                " (SELECT 1 FROM drafts WHERE id = %s AND source = 'runner')",
+                (draft.project_id, draft.draft_id),
+            )
 
     # Audit -----------------------------------------------------------------
 
