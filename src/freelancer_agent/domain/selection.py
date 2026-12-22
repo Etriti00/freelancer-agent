@@ -43,6 +43,8 @@ class SkipReason(StrEnum):
     FLOOR_ABOVE_CEILING = "floor_above_ceiling"
     # Both proposal attempts were blocked by the checks or rejected by the critic.
     PROPOSAL_REJECTED = "proposal_rejected"
+    # The models kept refusing or garbling their answers about this project.
+    MODEL_FAILED = "model_failed"
 
 
 @dataclass(frozen=True, slots=True)

@@ -1291,6 +1291,19 @@ class Repository:
             (since,),
         )
 
+    def unanswered_requests(self, project_id: int, since: datetime) -> int:
+        """Requests about a project that a model did answer, but never usably."""
+        _require_aware(since, "since")
+        return self._count(
+            "count unanswered requests",
+            "SELECT count(*) FROM (SELECT 1 FROM llm_calls"
+            " WHERE project_id = %s AND created_at >= %s GROUP BY trace_id, prompt_version"
+            " HAVING bool_or(outcome IN ('refusal', 'truncated', 'schema_invalid')"
+            "   OR (outcome = 'permanent' AND output_tokens IS NOT NULL))"
+            " AND NOT bool_or(outcome = 'ok')) AS failed",
+            (project_id, since),
+        )
+
     # Runtime state and runs ------------------------------------------------
 
     def runtime_state(self) -> RuntimeState:

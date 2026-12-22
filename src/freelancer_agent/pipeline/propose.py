@@ -49,6 +49,11 @@ RETRY_WINDOW: Final = timedelta(hours=24)
 MAX_FAILURES: Final = 3
 # Projects tried beyond the drafts wanted, when some turn out unsuitable.
 SPARE_ATTEMPTS: Final = 2
+# A client can provoke a refusal with the text of a project. Such a project does not
+# use up an attempt, only so many are paid for in one run, and one that keeps failing
+# is given up, so nobody can block the projects behind it.
+MAX_REFUSED: Final = 5
+MAX_REFUSALS_PER_PROJECT: Final = 3
 # No new project is started after this long, so the job's time limit is never hit.
 STAGE_BUDGET_S: Final = 600.0
 # SQLSTATE classes that blame the row, not the database.
@@ -110,17 +115,27 @@ class Proposer:
         if slots <= 0:
             return done  # Nothing could come of it, so no model is paid.
         deadline = self._clock() + STAGE_BUDGET_S
-        rated = self._triage(done, self._candidates(done, found, now), deadline)
+        rated = self._triage(done, self._candidates(done, found, now), deadline, now)
         ranked = self._rank(done, rated, now)
-        for project, result in ranked[: slots + SPARE_ATTEMPTS]:
-            if done.budget_reached or len(done.created) == slots or self._clock() > deadline:
+        attempts = refused = 0
+        for project, result in ranked:
+            if (
+                done.budget_reached
+                or len(done.created) == slots
+                or attempts == slots + SPARE_ATTEMPTS
+                or refused == MAX_REFUSED
+                or self._clock() > deadline
+            ):
                 break
+            attempts += 1
             try:
                 self._draft(done, project, result, already_bid=project.id in already_bid)
             except BudgetExceededError:
                 done.budget_reached = True
             except LLMUnavailableError as error:
-                done.faults[f"llm:{error.code}"] += 1
+                if self._model_failed(done, project.id, error, now):
+                    attempts -= 1
+                    refused += 1
             except FreelancerApiError as error:
                 done.faults[f"project:{error.code}"] += 1
             except StoreError as error:
@@ -161,7 +176,7 @@ class Proposer:
         return chosen
 
     def _triage(
-        self, done: Proposed, projects: Sequence[Project], deadline: float
+        self, done: Proposed, projects: Sequence[Project], deadline: float, now: datetime
     ) -> list[tuple[Project, Triaged]]:
         rated: list[tuple[Project, Triaged]] = []
         failures = 0
@@ -174,9 +189,7 @@ class Proposer:
                 done.budget_reached = True
                 break
             except LLMUnavailableError as error:
-                done.faults[f"llm:{error.code}"] += 1
-                # A client can provoke a refusal with the text of a project.
-                if not error.answered:
+                if not self._model_failed(done, project.id, error, now):
                     failures += 1
                     if failures == MAX_FAILURES:
                         break
@@ -215,7 +228,13 @@ class Proposer:
         if project.status != _OPEN:
             self._close(done, project.id)
             return
-        client = self._client(done, project)
+        try:
+            client = self._client(project)
+        except FreelancerApiError as error:
+            done.faults[f"client:{error.code}"] += 1
+            if self._config.discovery.excluded_countries:
+                return  # The country decides whether to bid.
+            client = None
         country = None if client is None else client.country
         done.with_country += country is not None
         try:
@@ -248,18 +267,24 @@ class Proposer:
             # Decided or drafted by someone else (the laptop) while this one was written.
             done.skipped["conflict"] += 1
 
-    def _client(self, done: Proposed, project: Project) -> ClientRecord | None:
-        """The client, or None if unknown; an API failure counts only if the client's
-        country decides whether to bid."""
+    def _client(self, project: Project) -> ClientRecord | None:
         if project.owner_id is None:
             return None
-        try:
-            return client_record(self._reader.get_client(project.owner_id))
-        except FreelancerApiError as error:
-            if self._config.discovery.excluded_countries:
-                raise
-            done.faults[f"client:{error.code}"] += 1
-            return None
+        return client_record(self._reader.get_client(project.owner_id))
+
+    def _model_failed(
+        self, done: Proposed, project_id: int, error: LLMUnavailableError, now: datetime
+    ) -> bool:
+        """Note the failure; True if it was about this project, not the provider."""
+        if not error.answered:
+            done.faults[f"llm:{error.code}"] += 1
+            return False
+        failures = self._repo.unanswered_requests(project_id, now - RETRY_WINDOW)
+        if failures >= MAX_REFUSALS_PER_PROJECT:
+            self._skip(done, project_id, SkipReason.MODEL_FAILED)
+        else:
+            done.faults[f"llm:{error.code}"] += 1
+        return True
 
     def _skip(self, done: Proposed, project_id: int, reason: SkipReason) -> None:
         if reason is SkipReason.ALREADY_BID:

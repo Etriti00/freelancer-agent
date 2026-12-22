@@ -166,7 +166,7 @@ class LLMService:
             if not isinstance(outcome, LLMError):
                 return outcome
             last_code = outcome.code
-            answered = outcome.usage is not None or isinstance(outcome, SchemaError)
+            answered = answered or outcome.usage is not None or isinstance(outcome, SchemaError)
         raise LLMUnavailableError(f"unavailable:{last_code}"[:64], answered=answered)
 
     def _run[T: BaseModel](self, role: Role, call: _Call[T]) -> LLMResult[T] | LLMError:

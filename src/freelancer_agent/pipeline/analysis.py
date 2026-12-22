@@ -161,6 +161,15 @@ def analyse(
     """
     if triaged.project_id != project.id:
         raise ValueError("the triage result belongs to another project")
+    # The client may have changed the text since triage read it.
+    signals = tuple(
+        dict.fromkeys(
+            (
+                *triaged.signals,
+                *scan_untrusted(f"{project.title}\n{project.description or ''}"),
+            )
+        )
+    )
     ctx = pricing_context(project)
     user = "\n\n".join(
         (
@@ -194,7 +203,7 @@ def analyse(
         red_flags=(
             *triaged.red_flags,
             *(f"scope: {risk}" for risk in value.scope_risks),
-            *(INJECTION_FLAG_PREFIX + signal.value for signal in triaged.signals),
+            *(INJECTION_FLAG_PREFIX + signal.value for signal in signals),
         ),
         prompt_versions=f"{TRIAGE.id},{VALUE.id}",
         price_rationale=value.price.rationale,
@@ -203,7 +212,7 @@ def analyse(
         record=record,
         policy=policy,
         period_days=value.price.period_days,
-        injection_flag=bool(triaged.signals),
+        injection_flag=bool(signals),
     )
 
 
