@@ -114,6 +114,8 @@ class DiscoveryConfig(_Strict):
 class FitConfig(_Strict):
     triage_threshold: StrictCount = Field(ge=0, le=100)
     final_threshold: StrictCount = Field(ge=0, le=100)
+    # Bounds the paid LLM calls one run may spend on triage.
+    max_triage_per_run: StrictCount = Field(default=40, ge=1, le=200)
 
     @model_validator(mode="after")
     def _final_not_below_triage(self) -> Self:
