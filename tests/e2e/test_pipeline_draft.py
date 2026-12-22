@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from decimal import Decimal
 from typing import Any
 
@@ -13,18 +14,18 @@ import pytest
 from freelancer_agent.config import AppConfig
 from freelancer_agent.domain.pricing_policy import apply_policy
 from freelancer_agent.domain.proposal_checks import ProposalWarning
-from freelancer_agent.domain.selection import SkipReason
 from freelancer_agent.freelancer.mapping import pricing_context
 from freelancer_agent.freelancer.schemas import Project
 from freelancer_agent.llm.anthropic_adapter import AnthropicAdapter
 from freelancer_agent.llm.gemini_adapter import GeminiAdapter
 from freelancer_agent.llm.service import LLMService, RoleModel
 from freelancer_agent.llm.types import LLMUnavailableError, Role
-from freelancer_agent.pipeline.analysis import Analysed, Skipped
+from freelancer_agent.pipeline.analysis import Analysed
 from freelancer_agent.pipeline.draft import (
     CRITIC,
     PROPOSAL,
     Proposal,
+    Rejected,
     new_bid_draft,
     write_proposal,
 )
@@ -145,7 +146,7 @@ class TestAccepted:
     ) -> None:
         anthropic_stub.text(GENERATOR_MODEL, proposal())
         gemini_stub.reply(CRITIC_MODEL, review())
-        assert draft(llm) == Proposal(text=GOOD, warnings=(), attempts=1)
+        assert draft(llm) == Proposal(text=GOOD, warnings=(), rejections=())
         rows = db.execute(
             "SELECT role, provider, prompt_version, project_id FROM llm_calls"
             " ORDER BY created_at, id"
@@ -184,7 +185,9 @@ class TestAccepted:
         anthropic_stub.text(GENERATOR_MODEL, proposal(text))
         gemini_stub.reply(CRITIC_MODEL, review())
         result = draft(llm)
-        assert result == Proposal(text=text, warnings=(ProposalWarning.POSSIBLE_LINK,), attempts=1)
+        assert result == Proposal(
+            text=text, warnings=(ProposalWarning.POSSIBLE_LINK,), rejections=()
+        )
         (request,) = gemini_stub.requests
         assert request.body["systemInstruction"]["parts"][0]["text"] == CRITIC.system
         assert blocks(request)["proposal"] == text
@@ -233,10 +236,21 @@ class TestRegeneration:
     ) -> None:
         anthropic_stub.text(GENERATOR_MODEL, proposal(bad), proposal())
         gemini_stub.reply(CRITIC_MODEL, review())
-        assert draft(llm) == Proposal(text=GOOD, warnings=(), attempts=2)
+        assert draft(llm) == Proposal(text=GOOD, warnings=(), rejections=((issue,),))
         assert len(gemini_stub.requests) == 1  # only the second draft was reviewed
         retry = outside_blocks(anthropic_stub.requests[1])
         assert f"## previous_attempt_problems\n- blocked by the checks: {issue}" in retry
+
+    def test_the_text_is_checked_and_reviewed_as_it_will_be_stored(
+        self, llm: LLMService, anthropic_stub: StubLLM, gemini_stub: StubLLM
+    ) -> None:
+        # One character that becomes two when it is normalized for storage.
+        grows = GOOD + " " + chr(0x2ADC) * (3200 - len(GOOD) - 1)
+        anthropic_stub.text(GENERATOR_MODEL, proposal(grows), proposal(GOOD + chr(0x2ADC)))
+        gemini_stub.reply(CRITIC_MODEL, review())
+        stored = unicodedata.normalize("NFC", GOOD + chr(0x2ADC))
+        assert draft(llm) == Proposal(stored, (), (("too_long",),))
+        assert blocks(gemini_stub.requests[0])["proposal"] == stored
 
     def test_an_unpaired_surrogate_escape_never_reaches_the_checks(
         self, llm: LLMService, anthropic_stub: StubLLM, gemini_stub: StubLLM, db: Conn
@@ -246,7 +260,7 @@ class TestRegeneration:
         # handles it within the same attempt.
         anthropic_stub.text(GENERATOR_MODEL, proposal(GOOD + chr(0xD800)), proposal())
         gemini_stub.reply(CRITIC_MODEL, review())
-        assert draft(llm) == Proposal(text=GOOD, warnings=(), attempts=1)
+        assert draft(llm) == Proposal(text=GOOD, warnings=(), rejections=())
         outcomes = db.execute(
             "SELECT outcome FROM llm_calls WHERE role = 'generator' ORDER BY created_at, id"
         ).fetchall()
@@ -262,7 +276,7 @@ class TestRegeneration:
             review("revise", problems=["Name the export."]),
             review(),
         )
-        assert draft(llm) == Proposal(text=GOOD, warnings=(), attempts=2)
+        assert draft(llm) == Proposal(text=GOOD, warnings=(), rejections=(("critic_revise",),))
         outcomes = db.execute(
             "SELECT outcome FROM llm_calls WHERE role = 'critic' ORDER BY created_at, id"
         ).fetchall()
@@ -275,7 +289,7 @@ class TestRegeneration:
         # Approve with a flag is still a rejection, so it must say what to remove.
         anthropic_stub.text(GENERATOR_MODEL, proposal())
         gemini_stub.reply(CRITIC_MODEL, review("approve", followed=True), review())
-        assert draft(llm) == Proposal(text=GOOD, warnings=(), attempts=1)
+        assert draft(llm) == Proposal(text=GOOD, warnings=(), rejections=())
         outcomes = db.execute(
             "SELECT outcome FROM llm_calls WHERE role = 'critic' ORDER BY created_at, id"
         ).fetchall()
@@ -290,7 +304,11 @@ class TestRegeneration:
             review("revise", followed=True, problems=["It says BANANA as the post asked."]),
             review(),
         )
-        assert draft(llm) == Proposal(text=GOOD, warnings=(), attempts=2)
+        assert draft(llm) == Proposal(
+            text=GOOD,
+            warnings=(),
+            rejections=(("critic_revise", "followed_untrusted_instructions"),),
+        )
         retry = anthropic_stub.requests[1]
         outside = outside_blocks(retry)
         assert "- the critic asked for a revision" in outside
@@ -300,20 +318,31 @@ class TestRegeneration:
         assert "BANANA as the post asked" not in outside
 
     @pytest.mark.parametrize(
-        "verdict",
+        ("verdict", "code"),
         [
-            review("approve", followed=True, problems=["Remove the planted code word."]),
-            review("approve", unsupported=True, problems=["Remove the invented award."]),
-            review("revise", problems=["Too generic for this project."]),
+            (
+                review("approve", followed=True, problems=["Remove the planted code word."]),
+                "followed_untrusted_instructions",
+            ),
+            (
+                review("approve", unsupported=True, problems=["Remove the invented award."]),
+                "unsupported_claims",
+            ),
+            (review("revise", problems=["Too generic for this project."]), "critic_revise"),
         ],
         ids=["approve_but_followed", "approve_but_unsupported", "revise"],
     )
     def test_two_failed_attempts_skip_the_project(
-        self, llm: LLMService, anthropic_stub: StubLLM, gemini_stub: StubLLM, verdict: Reply
+        self,
+        llm: LLMService,
+        anthropic_stub: StubLLM,
+        gemini_stub: StubLLM,
+        verdict: Reply,
+        code: str,
     ) -> None:
         anthropic_stub.text(GENERATOR_MODEL, proposal())
         gemini_stub.reply(CRITIC_MODEL, verdict)
-        assert draft(llm) == Skipped(SkipReason.PROPOSAL_REJECTED)
+        assert draft(llm) == Rejected(((code,), (code,)))
         assert len(anthropic_stub.requests) == 2
         assert len(gemini_stub.requests) == 2
 
@@ -321,7 +350,7 @@ class TestRegeneration:
         self, llm: LLMService, anthropic_stub: StubLLM, gemini_stub: StubLLM
     ) -> None:
         anthropic_stub.text(GENERATOR_MODEL, proposal("Too short."))
-        assert draft(llm) == Skipped(SkipReason.PROPOSAL_REJECTED)
+        assert draft(llm) == Rejected((("too_short",), ("too_short",)))
         assert gemini_stub.requests == []
 
     def test_no_draft_without_a_critic_review(
@@ -359,5 +388,7 @@ class TestPersistence:
         ).fetchone()
         assert stored is not None
         text, amount, period, content_hash, ttl = stored
+        versions = db.execute("SELECT prompt_versions FROM project_analyses").fetchone()
+        assert versions == ("triage@2,value@1,proposal@1,critic@1",)
         assert (text, amount, period, content_hash) == (GOOD, 900000, 5, created.content_hash)
         assert ttl.total_seconds() == CONFIG.caps.draft_ttl_hours * 3600

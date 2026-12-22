@@ -142,6 +142,7 @@ def triage(llm: LLMService, project: Project, config: AppConfig, *, trace_id: st
         user=user,
         schema=TriageOutput,
         context=CallContext(trace_id=trace_id, prompt_version=TRIAGE.id, project_id=project.id),
+        fallback_when_answered=False,
     ).value
     return Triaged(
         project_id=project.id,

@@ -64,6 +64,13 @@ BID_SPENDING_STATUSES = (
     DraftStatus.SUBMIT_UNKNOWN,
 )
 
+# A project gets no second bid draft while one of these exists. They are the ones of
+# the index drafts_one_live_bid_per_project_idx.
+LIVE_BID_STATUSES = (*BID_SPENDING_STATUSES, DraftStatus.SUBMITTED)
+_LIVE_BID: Final = [status.value for status in LIVE_BID_STATUSES]
+# How far the clocks of Freelancer and of the database may differ.
+_CLOCK_SKEW: Final = timedelta(hours=1)
+
 # An original submit can still be on the wire about 3.5 minutes after its claim
 # (spec section 5, step 4); a claim this old can no longer reach Freelancer.
 CLAIM_STALLED_AFTER = timedelta(minutes=10)
@@ -678,30 +685,6 @@ class Repository:
             ),
         )
 
-    def undecided_projects(self, since: datetime, limit: int) -> list[int]:
-        """Projects submitted since then that no run has decided on yet, newest first,
-        without those that have a live bid draft (see ``with_live_draft``).
-
-        The watermark moves past them, so this is how a later run finds them again.
-        """
-        _require_aware(since, "since")
-        if limit <= 0:
-            raise ValueError("the limit must be positive")
-        rows = self._run(
-            "list undecided projects",
-            lambda: self._db.execute(
-                "SELECT id FROM projects WHERE disposition = 'new' AND purged_at IS NULL"
-                " AND NOT EXISTS (SELECT 1 FROM drafts WHERE project_id = projects.id"
-                " AND kind = 'bid' AND status IN ('awaiting_approval', 'approved',"
-                " 'submitting', 'submit_unknown', 'submitted'))"
-                " AND submitted_at >= %s ORDER BY submitted_at DESC, id DESC LIMIT %s",
-                (since, limit),
-            ).fetchall(),
-        )
-        return [row[0] for row in rows]
-
-    # Bid allowance ---------------------------------------------------------
-
     def with_live_draft(self, project_ids: Collection[int]) -> set[int]:
         """Those that can get no draft now, since one of them is live or was sent.
 
@@ -710,14 +693,57 @@ class Repository:
         rows = self._run(
             "find live drafts",
             lambda: self._db.execute(
-                # The same drafts as the index drafts_one_live_bid_per_project_idx.
                 "SELECT project_id FROM drafts WHERE project_id = ANY(%s)"
-                " AND kind = 'bid' AND status IN ('awaiting_approval', 'approved',"
-                " 'submitting', 'submit_unknown', 'submitted')",
-                (list(project_ids),),
+                " AND kind = 'bid' AND status = ANY(%s)",
+                (list(project_ids), _LIVE_BID),
             ).fetchall(),
         )
         return {row[0] for row in rows}
+
+    def undecided_projects(self, since: datetime, limit: int, *, seed: int = 0) -> list[int]:
+        """Projects submitted since then that no run has decided on yet, without
+        those that have a live bid draft (see ``with_live_draft``).
+
+        The watermark moves past them, so this is how a later run finds them again.
+        They come in an order that differs with ``seed``: when there are more than
+        ``limit``, one client's flood of posts must not hide the others every time.
+        """
+        _require_aware(since, "since")
+        if limit <= 0:
+            raise ValueError("the limit must be positive")
+        rows = self._run(
+            "list undecided projects",
+            lambda: self._db.execute(
+                "SELECT id FROM projects WHERE disposition = 'new' AND purged_at IS NULL"
+                # Seen after it was submitted; this is the column with an index.
+                " AND first_seen_at >= %s AND submitted_at >= %s"
+                " AND NOT EXISTS (SELECT 1 FROM drafts WHERE project_id = projects.id"
+                " AND kind = 'bid' AND status = ANY(%s))"
+                " ORDER BY hashint8extended(id, %s), id LIMIT %s",
+                (since - _CLOCK_SKEW, since, _LIVE_BID, seed, limit),
+            ).fetchall(),
+        )
+        return [row[0] for row in rows]
+
+    def can_be_drafted(self, project_id: int) -> bool:
+        """Whether a draft could be stored now; asked before the models are paid.
+
+        Raises ``StoreError`` (55P03) at once when another session holds the row,
+        which a laptop draft that is not committed yet does.
+        """
+        row = self._run(
+            "check project",
+            lambda: self._db.execute(
+                "SELECT 1 FROM projects WHERE id = %s AND disposition = 'new'"
+                " AND purged_at IS NULL"
+                " AND NOT EXISTS (SELECT 1 FROM drafts WHERE project_id = projects.id"
+                " AND kind = 'bid' AND status = ANY(%s)) FOR UPDATE NOWAIT",
+                (project_id, _LIVE_BID),
+            ).fetchone(),
+        )
+        return row is not None
+
+    # Bid allowance ---------------------------------------------------------
 
     def drafts_pending(self) -> int:
         """Bid drafts that may still spend a bid (``BID_SPENDING_STATUSES``)."""
@@ -1339,18 +1365,19 @@ class Repository:
             (since,),
         )
 
-    def unanswered_requests(self, project_id: int, since: datetime) -> int:
-        """Requests about a project that a model did answer, but never usably."""
+    def runner_events(self, events: Collection[str], since: datetime) -> list[tuple[str, int]]:
+        """The runner's audit events of these kinds about projects, as (event, project)."""
         _require_aware(since, "since")
-        return self._count(
-            "count unanswered requests",
-            "SELECT count(*) FROM (SELECT 1 FROM llm_calls"
-            " WHERE project_id = %s AND created_at >= %s GROUP BY trace_id, prompt_version"
-            " HAVING bool_or(outcome IN ('refusal', 'truncated', 'schema_invalid')"
-            "   OR (outcome = 'permanent' AND output_tokens IS NOT NULL))"
-            " AND NOT bool_or(outcome = 'ok')) AS failed",
-            (project_id, since),
+        rows = self._run(
+            "list audit events",
+            lambda: self._db.execute(
+                # Every role may add rows, but the database sets the actor.
+                "SELECT event, project_id FROM audit_log WHERE actor = 'runner'"
+                " AND event = ANY(%s) AND at >= %s AND project_id IS NOT NULL",
+                (list(events), since),
+            ).fetchall(),
         )
+        return [(row[0], row[1]) for row in rows]
 
     # Runtime state and runs ------------------------------------------------
 

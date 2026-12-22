@@ -340,6 +340,22 @@ class TestNoRetry:
             NoRetryCase(
                 api_error(400, "invalid_request_error"), ("permanent", "http_400", None, None, 0)
             ),
+            NoRetryCase(
+                api_error(
+                    400,
+                    "invalid_request_error",
+                    message="Output blocked by content filtering policy",
+                ),
+                ("refusal", "refusal:content_filter", None, None, 0),
+            ),
+            NoRetryCase(
+                api_error(
+                    400,
+                    "invalid_request_error",
+                    message="Your credit balance is too low to access the Anthropic API.",
+                ),
+                ("permanent", "http_400", None, None, 0),
+            ),
             # Never followed: the prompt would go to the other host, and its reply
             # would be taken as the model's. Port 9 is dead, so following would
             # show up as a connection failure instead.
@@ -360,6 +376,8 @@ class TestNoRetry:
             "stop_free_text",
             "text_not_a_string",
             "bad_request",
+            "filtered_text",
+            "empty_balance",
             "redirect",
         ],
     )

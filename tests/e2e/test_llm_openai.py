@@ -245,6 +245,11 @@ class TestNoRetry:
             NoRetryCase(
                 openai_error(400, "invalid_request_error"), ("permanent", "http_400", None, None, 0)
             ),
+            # The text of the prompt was refused, which no other 400 says.
+            NoRetryCase(
+                openai_error(400, "invalid_request_error", code="invalid_prompt"),
+                ("refusal", "refusal:invalid_prompt", None, None, 0),
+            ),
             NoRetryCase(
                 openai_error(401, "authentication_error"), ("permanent", "http_401", None, None, 0)
             ),
@@ -268,6 +273,7 @@ class TestNoRetry:
             "no_message_content",
             "text_not_a_string",
             "bad_request",
+            "flagged_prompt",
             "bad_key",
             "redirect",
         ],

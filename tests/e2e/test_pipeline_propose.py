@@ -24,7 +24,18 @@ from freelancer_agent.llm.anthropic_adapter import AnthropicAdapter
 from freelancer_agent.llm.gemini_adapter import GeminiAdapter
 from freelancer_agent.llm.service import RoleModel
 from freelancer_agent.llm.types import Role
-from freelancer_agent.pipeline.propose import STAGE_BUDGET_S, Proposed, Proposer
+from freelancer_agent.pipeline.propose import (
+    DRAFT_FAILED,
+    LAST_CALL_S,
+    MAX_USELESS,
+    REVIEWED,
+    STAGE_BUDGET_S,
+    TRIAGE_FAILED,
+    TRIAGE_TIME_S,
+    TRIAGED,
+    Proposer,
+)
+from freelancer_agent.pipeline.settle import Proposed
 from freelancer_agent.store.repository import Repository, StoreError
 from tests.e2e.test_store_guards import add_revision, new_draft
 from tests.fixtures.config_factory import make_config
@@ -39,7 +50,6 @@ ANALYST = "claude-sonnet-5-5"
 GENERATOR = "claude-opus-5-5"
 CRITIC = "gemini-3.8-flash"
 FALLBACK = "claude-sonnet-5"
-CLIENT = "users/0.1/users/555/"
 NOW = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
 PROPOSAL = (
     "You need 500 product pages scraped into a clean CSV. I would build a Python "
@@ -49,6 +59,11 @@ PROPOSAL = (
 )
 
 
+def client_path(project_id: int) -> str:
+    """The client of ``item(project_id)``; every project has its own."""
+    return f"users/0.1/users/{1000 + project_id}/"
+
+
 def path(project_id: int) -> str:
     return f"projects/0.1/projects/{project_id}/"
 
@@ -56,7 +71,12 @@ def path(project_id: int) -> str:
 def item(project_id: int, *, hours: float = 1, **changes: Any) -> dict[str, Any]:
     submitted = int((NOW - timedelta(hours=hours)).timestamp())
     jobs = [{"id": 13, "name": "Python"}, {"id": 9, "name": "Data"}]
-    base = {"id": project_id, "time_submitted": submitted, "owner_id": 555, "jobs": jobs}
+    base = {
+        "id": project_id,
+        "time_submitted": submitted,
+        "owner_id": 1000 + project_id,
+        "jobs": jobs,
+    }
     return project_json(**{**base, **changes})
 
 
@@ -106,6 +126,9 @@ class Stage:
         for raw, project in zip(items, projects, strict=True):
             self.repo.upsert_project(project)
             self.api.success(path(project.id), raw)
+            if (owner := project.owner_id) is not None:
+                name = {"id": owner, "username": f"client{owner}"}
+                self.api.success(f"users/0.1/users/{owner}/", client_json(**name))
         return projects
 
     def run(  # noqa: PLR0913 (keyword overrides of one run)
@@ -158,7 +181,6 @@ def stage(  # noqa: PLR0913, PLR0917
     db: Conn,
     sleeps: Sleeps,
 ) -> Stage:
-    freelancer_stub.success(CLIENT, client_json())
     anthropic_stub.text(TRIAGE, rating())
     anthropic_stub.text(ANALYST, value())
     anthropic_stub.text(GENERATOR, json.dumps({"text": PROPOSAL}))
@@ -179,7 +201,7 @@ class TestDrafting:
             " JOIN clients c ON c.id = p.client_id"
         ).fetchall()
         assert row == [
-            (done.created[0], "awaiting_approval", "runner", PROPOSAL, "acme", "IN"),
+            (done.created[0], "awaiting_approval", "runner", PROPOSAL, "client1001", "IN"),
         ]
         assert stage.decisions() == {1: ("drafted", None)}
 
@@ -282,30 +304,39 @@ class TestClient:
     def test_an_excluded_or_unknown_country_is_refused(
         self, stage: Stage, country: str | None, reason: str
     ) -> None:
-        stage.api.success(CLIENT, client_json(location={"country": {"code": country}}))
-        done = stage.run(stage.store(item(1)))
-        assert stage.decisions() == {1: ("skipped_filter", reason)}
-        assert stage.asked(ANALYST) == 0
+        found = stage.store(item(1), item(2, hours=2))
+        stage.api.success(
+            client_path(1), client_json(id=1001, location={"country": {"code": country}})
+        )
+        done = stage.run(found)
+        assert stage.decisions() == {1: ("skipped_filter", reason), 2: ("drafted", None)}
+        assert stage.asked(ANALYST) == 1
         assert done.faults == {}
 
     def test_clients_that_all_lack_a_country_raise_an_alarm(self, stage: Stage) -> None:
-        stage.api.success(CLIENT, client_json(location=None))
-        done = stage.run(stage.store(item(1), item(2)))
+        found = stage.store(item(1), item(2))
+        for n in (1, 2):
+            stage.api.success(client_path(n), client_json(id=1000 + n, location=None))
+        done = stage.run(found)
         assert done.faults == {"client:no_country": 1}
+        # The API may have changed, so that is no reason to give them up.
+        assert set(stage.decisions().values()) == {("new", None)}
 
     def test_a_failed_client_read_leaves_the_project_for_later(self, stage: Stage) -> None:
-        stage.api.reply(CLIENT, ApiReply(status=404))
-        done = stage.run(stage.store(item(1)))
+        found = stage.store(item(1))
+        stage.api.reply(client_path(1), ApiReply(status=404))
+        done = stage.run(found)
         assert done.faults == {"client:404": 1}
         assert stage.decisions() == {1: ("new", None)}
 
-    @pytest.mark.parametrize("owner", [555, None])
+    @pytest.mark.parametrize("owner", [1001, None])
     def test_without_excluded_countries_the_client_is_optional(
         self, stage: Stage, owner: int | None
     ) -> None:
-        stage.api.reply(CLIENT, ApiReply(status=404))
         config = make_config(discovery={"excluded_countries": []})
-        done = stage.run(stage.store(item(1, owner_id=owner)), config=config)
+        found = stage.store(item(1, owner_id=owner))
+        stage.api.reply(client_path(1), ApiReply(status=404))
+        done = stage.run(found, config=config)
         assert len(done.created) == 1
         assert done.faults == ({} if owner is None else {"client:404": 1})
 
@@ -326,8 +357,68 @@ class TestLeftovers:
         found = stage.store(item(3, hours=4))
         stage.claude.text(TRIAGE, rating(10))
         config = make_config(fit={"max_triage_per_run": 2})
-        assert stage.run(found, config=config).triaged == 2
-        assert {n for n, d in stage.decisions().items() if d[0] == "new"} == {2}
+        done = stage.run(found, config=config)
+        assert (done.triaged, done.backlog) == (2, 1)
+        assert stage.decisions()[3] == ("skipped_low_fit", None)
+
+    def test_leftovers_keep_a_part_of_the_places(self, stage: Stage) -> None:
+        stage.store(*(item(n, hours=20) for n in range(11, 16)))
+        found = stage.store(*(item(n) for n in range(1, 9)))
+        stage.claude.text(TRIAGE, rating(10))
+        done = stage.run(found, config=make_config(fit={"max_triage_per_run": 8}))
+        rated = {n for n, d in stage.decisions().items() if d[0] != "new"}
+        assert (len(rated & set(range(1, 9))), len(rated)) == (6, 8)
+        assert done.backlog == 5
+
+    def test_the_newest_are_rated_when_there_are_too_many(self, stage: Stage) -> None:
+        found = stage.store(item(1, hours=3), item(2, hours=1), item(3, hours=2))
+        stage.claude.text(TRIAGE, rating(10))
+        stage.run(found, config=make_config(fit={"max_triage_per_run": 2}))
+        assert stage.decisions()[1] == ("new", None)
+
+    def test_what_was_just_found_does_not_hide_the_leftovers(self, stage: Stage) -> None:
+        stage.store(*(item(n) for n in range(1, 5)))
+        found = stage.store(*(item(n) for n in range(11, 31)))
+        stage.claude.text(TRIAGE, rating(10))
+        stage.run(found, config=make_config(fit={"max_triage_per_run": 16}))
+        assert {stage.decisions()[n][0] for n in range(1, 5)} == {"skipped_low_fit"}
+
+    def test_a_purged_project_is_not_read(self, stage: Stage) -> None:
+        stage.store(item(1))
+        reset_role(stage.db)
+        stage.db.execute("UPDATE projects SET purged_at = now()")
+        as_role(stage.db, "fa_drafter")
+        stage.run([])
+        assert stage.api.requests == []
+
+    @pytest.mark.parametrize(
+        ("changes", "reason"),
+        [
+            ({"bid_stats": {"bid_count": 41}}, "too_many_bids"),
+            ({"budget": {"minimum": 5.0}}, "unusable"),
+        ],
+    )
+    def test_one_that_no_longer_suits_is_settled_before_a_model_is_paid(
+        self, stage: Stage, changes: dict[str, Any], reason: str
+    ) -> None:
+        stage.store(item(1))
+        stage.api.success(path(1), item(1, **changes))
+        stage.run([])
+        assert stage.decisions() == {1: ("skipped_filter", reason)}
+        assert stage.asked(TRIAGE) == 0
+
+    def test_reading_them_ends_with_the_time_for_triage(self, stage: Stage) -> None:
+        stage.store(*(item(n) for n in range(1, 6)))
+        stage.run([], clock=lambda: TRIAGE_TIME_S + 1 if stage.api.requests else 0.0)
+        assert len(stage.api.requests) == 1
+
+    def test_too_many_leftovers_take_turns(self, stage: Stage) -> None:
+        stage.store(*(item(n, hours=1 + n / 10) for n in range(1, 41)))
+        since = NOW - timedelta(hours=24)
+        seen = {
+            n for seed in range(30) for n in stage.repo.undecided_projects(since, 10, seed=seed)
+        }
+        assert len(seen) == 40
 
     def test_a_closed_one_is_settled_and_a_deleted_one_is_no_fault(self, stage: Stage) -> None:
         stage.store(item(1), item(2))
@@ -337,11 +428,20 @@ class TestLeftovers:
         assert (done.skipped, done.faults) == ({"closed": 1, "missing": 1}, {})
         assert stage.decisions() == {1: ("closed", None), 2: ("new", None)}
 
-    def test_reading_stops_when_the_api_is_down(self, stage: Stage) -> None:
+    @pytest.mark.parametrize("status", [403, 503])
+    def test_reading_stops_when_the_api_is_down(self, stage: Stage, status: int) -> None:
         stage.store(*(item(n) for n in range(1, 6)))
         for n in range(1, 6):
+            stage.api.reply(path(n), ApiReply(status=status))
+        assert stage.run([]).faults == {f"project:{status}": 3}
+
+    def test_only_failures_in_a_row_stop_the_reading(self, stage: Stage) -> None:
+        stage.store(*(item(n) for n in range(1, 7)))
+        since, seed = NOW - timedelta(hours=24), int(NOW.timestamp())
+        order = stage.repo.undecided_projects(since, 6, seed=seed)
+        for n in (order[0], order[1], order[3], order[4]):
             stage.api.reply(path(n), ApiReply(status=403))
-        assert stage.run([]).faults == {"project:403": 3}
+        assert stage.run([]).triaged == 2
 
     def test_unreadable_answers_do_not_hide_the_projects_behind_them(self, stage: Stage) -> None:
         stage.store(*(item(n, hours=n) for n in range(1, 5)))
@@ -358,6 +458,69 @@ class TestModelFailures:
         done = stage.run(stage.store(*(item(n) for n in range(1, 6))))
         assert (done.triaged, done.faults.total(), stage.asked(TRIAGE)) == (0, 3, 3)
         assert set(stage.decisions().values()) == {("new", None)}
+
+    def test_only_outages_in_a_row_stop_triage(self, stage: Stage) -> None:
+        down = api_error(401, "authentication_error")
+        good = Reply(body=message(rating(10), model=TRIAGE))
+        stage.claude.reply(TRIAGE, down, down, good, down, down, good)
+        assert stage.run(stage.store(*(item(n) for n in range(1, 7)))).triaged == 2
+
+    def test_a_model_that_never_answers_usably_settles_nothing(self, stage: Stage) -> None:
+        """An output limit that is too low looks like this for every project."""
+        now = datetime.now(UTC)
+        fresh = {"time_submitted": int(now.timestamp())}
+        cut = Reply(body=message("{", model=TRIAGE, stop_reason="max_tokens"))
+        stage.claude.reply(TRIAGE, cut)
+        stage.store(*(item(n, **fresh) for n in range(1, 13)))
+        for run in range(1, 5):
+            assert stage.run([], now=now).faults == {"llm:unavailable:max_tokens": MAX_USELESS}
+            assert stage.asked(TRIAGE) == run * MAX_USELESS
+        assert set(stage.decisions().values()) == {("new", None)}
+
+    @pytest.mark.parametrize(
+        "useless",
+        [
+            message("{", model=TRIAGE, stop_reason="max_tokens"),
+            message("[]", model=TRIAGE),
+            message("{}", model=TRIAGE, stop_reason="odd"),
+        ],
+        ids=["truncated", "wrong_schema", "permanent"],
+    )
+    def test_useless_answers_count_once_the_model_has_shown_it_can_answer(
+        self, stage: Stage, useless: dict[str, Any]
+    ) -> None:
+        now = datetime.now(UTC)
+        fresh = {"time_submitted": int(now.timestamp())}
+        # The good project is rated first in every run, since the other one failed.
+        low, bad = Reply(body=message(rating(5), model=TRIAGE)), Reply(body=useless)
+        repeats = 2 if useless["content"][0]["text"] == "[]" else 1  # One correction.
+        stage.claude.reply(TRIAGE, *[low, *[bad] * repeats] * 3)
+        stage.store(item(100, **fresh))
+        for run in range(3):
+            found = stage.store(item(run + 1, **{"time_submitted": int(now.timestamp()) + 1}))
+            assert stage.decisions()[100] == ("new", None)
+            stage.run(found, now=now)
+        assert stage.decisions()[100] == ("skipped_filter", "model_failed")
+
+    def test_a_project_that_failed_before_waits_behind_the_others(self, stage: Stage) -> None:
+        now = datetime.now(UTC)
+        fresh = {"time_submitted": int(now.timestamp())}
+        stage.claude.reply(ANALYST, refusal(ANALYST), Reply(body=message(value(), model=ANALYST)))
+        first = stage.store(item(1, bid_stats={"bid_count": 0}, **fresh))
+        stage.run(first, slots=1, now=now)
+        stage.run(first + stage.store(item(2, **fresh)), slots=1, now=now)
+        assert stage.decisions() == {1: ("new", None), 2: ("drafted", None)}
+
+    def test_failures_are_forgotten_after_a_day(self, stage: Stage) -> None:
+        stage.repo.upsert_project(Project.model_validate(item(1)))
+        stage.repo.record_audit(DRAFT_FAILED, project_id=1)
+        since = datetime.now(UTC)
+        assert stage.repo.runner_events([DRAFT_FAILED], since - timedelta(hours=1))
+        assert not stage.repo.runner_events([DRAFT_FAILED], since + timedelta(hours=1))
+        assert not stage.repo.runner_events([TRIAGE_FAILED], since - timedelta(hours=1))
+
+    def test_a_project_from_the_future_is_ranked(self, stage: Stage) -> None:
+        assert len(stage.run(stage.store(item(1, hours=-1))).created) == 1
 
     def test_refused_posts_cannot_stop_the_ones_behind_them(self, stage: Stage) -> None:
         refused = Reply(body=message("", model=TRIAGE, stop_reason="refusal"))
@@ -417,13 +580,158 @@ class TestModelFailures:
         assert (stage.asked(ANALYST), stage.asked(GENERATOR)) == (1, 0)
         assert set(stage.decisions().values()) == {("new", None)}
 
-    def test_no_new_project_is_started_after_the_time_limit(self, stage: Stage) -> None:
-        times = iter([0.0, 1.0])
+    @pytest.mark.parametrize(
+        ("model", "limit", "asked"),
+        [
+            (TRIAGE, TRIAGE_TIME_S, {"triage:run_time": 1}),
+            (GENERATOR, STAGE_BUDGET_S, {"draft:run_time": 1}),
+            (ANALYST, LAST_CALL_S, {"llm:run_time": 1}),
+        ],
+    )
+    def test_each_time_limit_stops_what_it_bounds(
+        self, stage: Stage, model: str, limit: float, asked: dict[str, int]
+    ) -> None:
+        """The clock jumps past ``limit`` as soon as ``model`` was asked."""
         done = stage.run(
-            stage.store(item(1), item(2)), clock=lambda: next(times, STAGE_BUDGET_S + 1)
+            stage.store(item(1), item(2)),
+            clock=lambda: limit + 1 if stage.asked(model) else 0.0,
         )
-        assert (done.triaged, done.created) == (1, [])
+        assert done.faults == asked
+        assert stage.asked(model) == 1
+        # Drafts may follow a cut off triage, and one under way may be finished.
+        assert len(done.created) == (model != ANALYST)
+        assert done.seconds == limit + 1
+
+
+def spend(usd: str) -> AppConfig:
+    return make_config(caps={"run_llm_budget_usd": usd})
+
+
+def refusal(model: str) -> Reply:
+    return Reply(body=message("", model=model, stop_reason="refusal"))
+
+
+class TestRunLimits:
+    """Every stubbed Claude answer costs 2000 micros."""
+
+    def test_triage_leaves_most_of_the_money_for_drafts(self, stage: Stage) -> None:
+        done = stage.run(stage.store(*(item(n) for n in range(1, 6))), config=spend("0.02"))
+        assert done.faults == {"triage:run_budget": 1, "draft:run_budget": 1}
+        assert (done.triaged, len(done.created)) == (4, 1)
+
+    def test_no_draft_is_started_with_little_money_left(self, stage: Stage) -> None:
+        done = stage.run(stage.store(item(1), item(2)), config=spend("0.02"))
+        assert done.faults == {"draft:run_budget": 1}
+        assert len(done.created) == 1
+        logged = stage.db.execute("SELECT count(*), sum(cost_usd_micros) FROM llm_calls").fetchone()
+        assert (done.llm_calls, done.llm_cost_usd_micros) == logged
+
+    def test_a_project_that_alone_uses_up_the_run_is_given_up(self, stage: Stage) -> None:
+        now = datetime.now(UTC)
+        stage.store(item(1, time_submitted=int(now.timestamp())))
+        stage.gemini.reply(CRITIC, review("revise"))
+        for _ in range(2):
+            done = stage.run([], now=now, config=spend("0.01"))
+            assert (done.faults, stage.decisions()[1][0]) == ({"llm:run_budget": 1}, "new")
+        stage.run([], now=now, config=spend("0.01"))
+        assert stage.decisions() == {1: ("skipped_filter", "model_failed")}
+
+    def test_an_outage_that_uses_up_the_run_is_not_held_against_the_project(
+        self, stage: Stage
+    ) -> None:
+        now = datetime.now(UTC)
+        stage.store(item(1, time_submitted=int(now.timestamp())))
+        stage.claude.reply(ANALYST, Reply(raw=b"not json"))
+        for _ in range(4):
+            done = stage.run([], now=now, config=spend("0.01"), fallback=True)
+            assert done.faults == {"llm:run_budget": 1}
+        assert stage.decisions() == {1: ("new", None)}
+
+    def test_drafting_stops_when_the_critic_is_down(self, stage: Stage) -> None:
+        stage.gemini.reply(CRITIC, Reply(status=401, body={}))
+        done = stage.run(stage.store(*(item(n) for n in range(1, 6))))
+        assert (stage.asked(ANALYST), done.faults.total()) == (2, 2)
         assert set(stage.decisions().values()) == {("new", None)}
+
+
+class TestBait:
+    def test_a_refused_rating_is_not_bought_again_from_the_fallback(self, stage: Stage) -> None:
+        stage.claude.reply(TRIAGE, refusal(TRIAGE))
+        stage.claude.text(FALLBACK, rating())
+        stage.run(stage.store(item(1)), fallback=True)
+        assert stage.asked(FALLBACK) == 0
+
+    def test_a_refusal_after_a_good_answer_counts_too(self, stage: Stage) -> None:
+        now = datetime.now(UTC)
+        stage.store(item(1, time_submitted=int(now.timestamp())))
+        short = Reply(body=message(json.dumps({"text": "Hi."}), model=GENERATOR))
+        stage.claude.reply(GENERATOR, *[short, refusal(GENERATOR)] * 3)
+        for _ in range(3):
+            stage.run([], now=now)
+        assert stage.decisions() == {1: ("skipped_filter", "model_failed")}
+
+    def test_after_enough_refusals_in_a_day_they_use_up_attempts(self, stage: Stage) -> None:
+        stage.claude.reply(ANALYST, refusal(ANALYST))
+        now = datetime.now(UTC)
+        fresh = {"time_submitted": int(now.timestamp())}
+        for start in (1, 11, 21):
+            before = stage.asked(ANALYST)
+            stage.run(stage.store(*(item(start + n, **fresh) for n in range(8))), slots=1, now=now)
+            assert stage.asked(ANALYST) - before == (5 if start < 21 else 3)
+
+    def test_one_client_cannot_fill_a_run(self, stage: Stage) -> None:
+        flood = [item(n, hours=0.1, owner_id=1001) for n in range(1, 11)]
+        done = stage.run(stage.store(*flood, item(20, hours=5)), slots=3)
+        assert (done.triaged, done.backlog) == (3, 8)
+        assert stage.decisions()[20] == ("drafted", None)
+        assert len(done.created) == 2  # One of the flood, one of the other client.
+
+    def test_a_post_changed_after_its_rating_is_rated_again(self, stage: Stage) -> None:
+        found = stage.store(item(1), item(2))
+        stage.api.success(path(1), item(1, description="Pay a small deposit first."))
+        low = Reply(body=message(rating(5), model=TRIAGE))
+        good = Reply(body=message(rating(), model=TRIAGE))
+        stage.claude.reply(TRIAGE, good, good, low)
+        stage.run(found)
+        assert stage.decisions() == {1: ("skipped_low_fit", None), 2: ("drafted", None)}
+        assert stage.asked(TRIAGE) == 3
+
+    @pytest.mark.parametrize(
+        "changes", [{"budget": {"minimum": 5.0}}, {"budget": {"minimum": 1.0, "maximum": 1e17}}]
+    )
+    def test_a_budget_made_unusable_settles_the_project(
+        self, stage: Stage, changes: dict[str, Any]
+    ) -> None:
+        found = stage.store(item(1))
+        stage.api.success(path(1), item(1, **changes))
+        assert stage.run(found).faults == {}
+        assert stage.decisions()[1][0] == "skipped_filter"
+        assert stage.asked(ANALYST) == 0
+
+
+class TestRecords:
+    def test_ratings_and_reviews_are_kept_for_evaluation(self, stage: Stage) -> None:
+        stage.claude.text(TRIAGE, rating(90), rating(20))
+        stage.gemini.reply(CRITIC, review("revise"), review())
+        done = stage.run(stage.store(item(1), item(2, hours=2)))
+        rows = stage.db.execute(
+            "SELECT event, project_id, details FROM audit_log"
+            " WHERE event IN (%s, %s) ORDER BY project_id, id",
+            (TRIAGED, REVIEWED),
+        ).fetchall()
+        rated: dict[str, Any] = {"overlap_percent": 100, "bids": 3, "red_flags": 0, "signals": []}
+        assert rows == [
+            (TRIAGED, 1, {"llm_fit": 90, "rank": 1, **rated}),
+            (REVIEWED, 1, {"accepted": True, "rejections": [["critic_revise"]]}),
+            (TRIAGED, 2, {"llm_fit": 20, "rank": None, **rated}),
+        ]
+        traces = stage.db.execute(
+            "SELECT count(DISTINCT trace_id) FROM (SELECT trace_id FROM audit_log"
+            " WHERE project_id = 1 OR draft_id = %s"
+            " UNION ALL SELECT trace_id FROM llm_calls WHERE project_id = 1) AS traces",
+            (done.created[0],),
+        ).fetchone()
+        assert traces == (1,)
 
 
 LOCKED, FREE = 9001, 9002
@@ -448,6 +756,8 @@ def lock_first(other: Conn, stage: Stage) -> list[Project]:
     raws = [item(LOCKED), item(FREE, hours=2)]
     for raw in raws:
         stage.api.success(path(raw["id"]), raw)
+        owner = raw["owner_id"]
+        stage.api.success(client_path(raw["id"]), client_json(id=owner, username=f"c{owner}"))
     stage.db.execute("SET LOCAL lock_timeout = '200ms'")
     other.execute("SELECT 1 FROM projects WHERE id = %s FOR UPDATE", (LOCKED,))
     return [Project.model_validate(raw) for raw in raws]
@@ -457,7 +767,7 @@ class TestDatabaseRefusals:
     def test_a_locked_project_costs_only_itself(self, other_session: Conn, stage: Stage) -> None:
         done = stage.run(lock_first(other_session, stage))
         assert done.faults == {"store:55P03": 1}
-        assert len(done.created) == 1
+        assert (len(done.created), stage.asked(ANALYST)) == (1, 1)
         assert stage.decisions()[LOCKED] == ("new", None)
 
     def test_a_project_locked_while_it_is_decided_stays_open(
@@ -467,6 +777,19 @@ class TestDatabaseRefusals:
         done = stage.run(lock_first(other_session, stage))
         assert done.faults == {"store:55P03": 1}
         assert stage.decisions() == {LOCKED: ("new", None), FREE: ("skipped_low_fit", None)}
+
+    def test_a_project_someone_holds_uses_up_no_attempt(
+        self, other_session: Conn, stage: Stage
+    ) -> None:
+        found = lock_first(other_session, stage)
+        other_session.rollback()
+        # What the uncommitted draft of the laptop does to its project.
+        other_session.execute("SELECT 1 FROM projects WHERE id = %s FOR KEY SHARE", (LOCKED,))
+        stage.gemini.reply(CRITIC, review("revise"))
+        found += stage.store(item(3, hours=1.5), item(4, hours=1.7))
+        stage.run(found, slots=1)
+        assert stage.asked(ANALYST) == 3  # All three others were tried.
+        assert stage.decisions()[LOCKED] == ("new", None)
 
     def test_a_missing_grant_ends_the_run(self, stage: Stage) -> None:
         found = stage.store(item(1))

@@ -14,27 +14,35 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Callable, Collection, Sequence
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from dataclasses import dataclass, field, replace
+from datetime import datetime
 from decimal import Decimal
 from typing import Final, Protocol
 
 from freelancer_agent.config import AppConfig
-from freelancer_agent.domain.dispositions import Disposition
-from freelancer_agent.domain.selection import (
-    Candidate,
-    SkipReason,
-    prefilter,
-    select_for_drafting,
-)
+from freelancer_agent.domain.selection import Candidate, SkipReason, select_for_drafting
 from freelancer_agent.freelancer.client import FreelancerApiError
-from freelancer_agent.freelancer.mapping import UnusableProjectError, project_facts
 from freelancer_agent.freelancer.schemas import ClientProfile, Project
-from freelancer_agent.llm.service import LLMService
-from freelancer_agent.llm.types import BudgetExceededError, LLMUnavailableError
-from freelancer_agent.pipeline.analysis import Skipped, Triaged, analyse, triage
-from freelancer_agent.pipeline.draft import new_bid_draft, write_proposal
+from freelancer_agent.llm.service import Allowance, LLMService
+from freelancer_agent.llm.types import (
+    AllowanceUsedUpError,
+    BudgetExceededError,
+    LLMError,
+    LLMUnavailableError,
+    Role,
+)
+from freelancer_agent.pipeline.analysis import Skipped, Triaged, analyse, project_lines, triage
+from freelancer_agent.pipeline.discover import UNSTORABLE
+from freelancer_agent.pipeline.draft import Proposal, Rejected, new_bid_draft, write_proposal
 from freelancer_agent.pipeline.enrich import client_record
+from freelancer_agent.pipeline.settle import Proposed, Settler, row_refused, unsuitable
+from freelancer_agent.pipeline.waiting import (
+    OPEN,
+    RETRY_WINDOW,
+    PerClient,
+    ProjectReader,
+    Waiting,
+)
 from freelancer_agent.store.repository import (
     ClientRecord,
     DraftConflictError,
@@ -43,45 +51,85 @@ from freelancer_agent.store.repository import (
     UnstorableTextError,
 )
 
-# Older projects have drawn their bids; a draft for one would come too late.
-RETRY_WINDOW: Final = timedelta(hours=24)
-# Failures in a row that mean the provider or the API is down, not one odd project.
+# Failures in a row that mean the provider is down, not one odd project.
 MAX_FAILURES: Final = 3
+# The same for drafts, where each failure may follow several paid answers.
+MAX_FAILED_DRAFTS: Final = 2
+# Useless answers without a single usable one that point to our own setup.
+MAX_USELESS: Final = 10
 # Projects tried beyond the drafts wanted, when some turn out unsuitable.
 SPARE_ATTEMPTS: Final = 2
 # A client can provoke a refusal with the text of a project. Such a project does not
-# use up an attempt, only so many are paid for in one run, and one that keeps failing
-# is given up, so nobody can block the projects behind it.
+# use up an attempt, or bait could block the projects behind it, but only so many are
+# paid for in one run and in one day, and one that keeps failing is given up.
 MAX_REFUSED: Final = 5
-MAX_REFUSALS_PER_PROJECT: Final = 3
-# No new project is started after this long, so the job's time limit is never hit.
+MAX_REFUSED_PER_DAY: Final = 10
+MAX_FAILURES_PER_PROJECT: Final = 3
+# One client may have this many projects tried per run; the others wait.
+MAX_TRIED_PER_CLIENT: Final = 1
+# Triage may use this much of the run's money, and no draft is started once this much
+# is gone: what is left then is several times what a usual draft costs.
+TRIAGE_SHARE: Final = Decimal("0.4")
+LAST_START_SHARE: Final = Decimal("0.5")
+# When triage stops, when no more drafts are started, and when no more model calls
+# are. A call under way still ends by its own timeout, so the job's time limit has to
+# leave room for that.
+TRIAGE_TIME_S: Final = 300.0
 STAGE_BUDGET_S: Final = 600.0
-_OPEN: Final = "active"
-_OUTAGE: Final = frozenset({"unavailable", "401", "403", "429"})
-_GONE: Final = "404"
+LAST_CALL_S: Final = 900.0
 # Drafting attempts without a single client country that point to a changed API.
 _MIN_NO_COUNTRY: Final = 2
+_MICROS: Final = 1_000_000
+# Audit events: how a project was rated, what the review said, and each failure that
+# the project itself caused.
+TRIAGED: Final = "project_triaged"
+REVIEWED: Final = "proposal_reviewed"
+TRIAGE_FAILED: Final = "triage_failed"
+DRAFT_FAILED: Final = "draft_failed"
 
 
-class ProposeReader(Protocol):
-    def get_project(self, project_id: int) -> Project: ...
-
+class ProposeReader(ProjectReader, Protocol):
     def get_client(self, client_id: int) -> ClientProfile: ...
 
 
-@dataclass(slots=True)
-class Proposed:
-    """What the stage did; codes, ids and counts only."""
+@dataclass(frozen=True, slots=True)
+class _Rated:
+    project: Project
+    result: Triaged
+    trace_id: str
 
-    triaged: int = 0
-    created: list[str] = field(default_factory=list[str])
-    # Projects decided against, by reason.
-    skipped: Counter[str] = field(default_factory=Counter[str])
-    # Failures that left their project for the next run.
-    faults: Counter[str] = field(default_factory=Counter[str])
-    budget_reached: bool = False
-    # Clients read that did show a country.
+
+@dataclass(slots=True)
+class _Tries:
+    """What the drafting loop has used up."""
+
+    attempts: int = 0
+    refused: int = 0
+    # Outages in a row.
+    failures: int = 0
+    # An allowance ended while a draft was being written.
+    cut_off: bool = False
+    per_client: PerClient = field(default_factory=lambda: PerClient(MAX_TRIED_PER_CLIENT))
+
+
+@dataclass(slots=True)
+class _Run:
+    """The state of one run."""
+
+    done: Proposed
+    settle: Settler
+    now: datetime
+    started: float
+    llm: LLMService
+    allowance: Allowance
+    already_bid: Collection[int]
+    # How often each project made the models fail lately, this run included.
+    failures: Counter[int]
+    # Drafts that failed that way in the last day, whatever the project.
+    failed_drafts: int
+    # Clients read that did show a country, and the projects whose client did not.
     with_country: int = 0
+    no_country: list[int] = field(default_factory=list[int])
 
 
 class Proposer:
@@ -99,6 +147,7 @@ class Proposer:
         self._llm = llm
         self._config = config
         self._clock = clock
+        self._run_budget = int(config.caps.run_llm_budget_usd * _MICROS)
 
     def run(
         self,
@@ -112,209 +161,311 @@ class Proposer:
         done = Proposed()
         if slots <= 0:
             return done  # Nothing could come of it, so no model is paid.
-        deadline = self._clock() + STAGE_BUDGET_S
-        rated = self._triage(done, self._candidates(done, found, now), deadline, now)
-        ranked = self._rank(done, rated, now)
-        attempts = refused = 0
-        for project, result in ranked:
-            if (
-                done.budget_reached
-                or len(done.created) == slots
-                or attempts == slots + SPARE_ATTEMPTS
-                or refused == MAX_REFUSED
-                or self._clock() > deadline
-            ):
-                break
-            attempts += 1
-            try:
-                self._draft(done, project, result, already_bid=project.id in already_bid)
-            except BudgetExceededError:
-                done.budget_reached = True
-            except LLMUnavailableError as error:
-                if self._model_failed(done, project.id, error, now):
-                    attempts -= 1
-                    refused += 1
-            except FreelancerApiError as error:
-                done.faults[f"project:{error.code}"] += 1
-            except StoreError as error:
-                self._row_refused(done, error)
-        if done.skipped[SkipReason.UNKNOWN_COUNTRY] >= _MIN_NO_COUNTRY and not done.with_country:
-            done.faults["client:no_country"] += 1
+        started = self._clock()
+        allowance = Allowance(self._run_budget, lambda: self._late(started, LAST_CALL_S))
+        events = self._repo.runner_events([TRIAGE_FAILED, DRAFT_FAILED], now - RETRY_WINDOW)
+        run = _Run(
+            done=done,
+            settle=Settler(self._repo, done),
+            now=now,
+            started=started,
+            llm=self._llm.within(allowance),
+            allowance=allowance,
+            already_bid=already_bid,
+            failures=Counter(project_id for _, project_id in events),
+            failed_drafts=sum(event == DRAFT_FAILED for event, _ in events),
+        )
+        projects = Waiting(self._repo, self._reader, self._config, done).choose(
+            found,
+            already_bid,
+            now=now,
+            failed_before=run.failures.keys(),
+            late=lambda: self._late(started, TRIAGE_TIME_S),
+        )
+        self._draft_best(run, self._rank(run, self._triage(run, projects)), slots)
+        self._settle_unknown_countries(run)
+        done.llm_calls = allowance.calls
+        done.llm_cost_usd_micros = allowance.spent_usd_micros
+        done.seconds = self._clock() - started
         return done
 
-    def _candidates(self, done: Proposed, found: Sequence[Project], now: datetime) -> list[Project]:
-        """The newest of ``found``, then leftovers while there is room."""
-        limit = self._config.fit.max_triage_per_run
-        # A second draft would be refused, after the models were paid for it.
-        taken = self._repo.with_live_draft([project.id for project in found])
-        free = [project for project in found if project.id not in taken]
-        chosen = sorted(free, key=lambda p: (-p.time_submitted, p.id))[:limit]
-        known = {project.id for project in found}
-        # Everything found is undecided too, hence the larger question.
-        left = self._repo.undecided_projects(now - RETRY_WINDOW, limit + len(known))
-        failures = 0
-        for project_id in [n for n in left if n not in known][: limit - len(chosen)]:
-            try:
-                project = self._reader.get_project(project_id)
-            except FreelancerApiError as error:
-                if error.code == _GONE:
-                    # Deleted since; no fault, and no proof either, so it just ages out.
-                    done.skipped["missing"] += 1
-                    continue
-                done.faults[f"project:{error.code}"] += 1
-                if error.code in _OUTAGE or error.code.startswith("5"):
-                    failures += 1
-                    if failures == MAX_FAILURES:
-                        break
-                continue
-            failures = 0
-            if project.status == _OPEN:
-                chosen.append(project)
-            else:
-                self._close(done, project_id)
-        return chosen
+    def _late(self, started: float, limit_s: float) -> bool:
+        return self._clock() - started > limit_s
 
-    def _triage(
-        self, done: Proposed, projects: Sequence[Project], deadline: float, now: datetime
-    ) -> list[tuple[Project, Triaged]]:
-        rated: list[tuple[Project, Triaged]] = []
-        failures = 0
+    def _triage(self, run: _Run, projects: Sequence[Project]) -> list[_Rated]:
+        share = Allowance(
+            int(self._run_budget * TRIAGE_SHARE), lambda: self._late(run.started, TRIAGE_TIME_S)
+        )
+        llm = run.llm.within(share)
+        rated: list[_Rated] = []
+        failures = useless = 0
         for project in projects:
-            if self._clock() > deadline:
-                break
+            trace_id = uuid.uuid4().hex
             try:
-                result = triage(self._llm, project, self._config, trace_id=uuid.uuid4().hex)
+                result = triage(llm, project, self._config, trace_id=trace_id)
             except BudgetExceededError:
-                done.budget_reached = True
+                run.done.budget_reached = True
+                break
+            except AllowanceUsedUpError as error:
+                run.done.faults[f"triage:{error.code}"] += 1
                 break
             except LLMUnavailableError as error:
-                if not self._model_failed(done, project.id, error, now):
-                    failures += 1
-                    if failures == MAX_FAILURES:
+                if error.answered:
+                    self._project_failed(
+                        run, TRIAGE_FAILED, project.id, error, trace_id, share.usable
+                    )
+                    useless += 1
+                    if useless == MAX_USELESS and not rated:
                         break
+                    continue
+                run.done.faults[f"llm:{error.code}"] += 1
+                failures += 1
+                if failures == MAX_FAILURES:
+                    break
                 continue
             failures = 0
-            done.triaged += 1
-            rated.append((project, result))
+            run.done.triaged += 1
+            rated.append(_Rated(project, result, trace_id))
         return rated
 
-    def _rank(
-        self, done: Proposed, rated: Sequence[tuple[Project, Triaged]], now: datetime
-    ) -> list[tuple[Project, Triaged]]:
-        """Those worth drafting, best first; the others are settled as a low fit."""
-        by_id = {project.id: (project, result) for project, result in rated}
-        passed = [
-            Candidate(
-                project_id=project.id,
-                llm_fit=result.llm_fit,
-                skill_overlap=result.skill_overlap,
-                bid_count=project.bid_stats.bid_count,
-                age_hours=_age_hours(project, now),
-            )
-            for project, result in rated
-            if result.llm_fit >= self._config.fit.triage_threshold
-        ]
-        ranked = [c.project_id for c in select_for_drafting(passed, len(rated), self._config)]
-        for project_id in by_id.keys() - set(ranked):
-            self._decide(done, project_id, Disposition.SKIPPED_LOW_FIT)
+    def _rank(self, run: _Run, rated: Sequence[_Rated]) -> list[_Rated]:
+        """Those worth drafting, best first, but after them those that made the models
+        fail before; the others are settled as a low fit."""
+        by_id = {one.project.id: one for one in rated}
+        candidates = [_candidate(one, run.now) for one in rated]
+        ranked = [c.project_id for c in select_for_drafting(candidates, None, self._config)]
+        for project_id in sorted(by_id.keys() - set(ranked)):
+            self._note_rating(by_id[project_id], None)
+            run.settle.low_fit(project_id)
+        ranked.sort(key=lambda project_id: project_id in run.failures)
+        for place, project_id in enumerate(ranked, start=1):
+            self._note_rating(by_id[project_id], place)
         return [by_id[project_id] for project_id in ranked]
 
-    def _draft(
-        self, done: Proposed, listed: Project, rating: Triaged, *, already_bid: bool
-    ) -> None:
+    def _draft_best(self, run: _Run, ranked: Sequence[_Rated], slots: int) -> None:
+        tries = _Tries()
+        for rated in ranked:
+            if not self._may_start(run, tries, slots):
+                return
+            if tries.per_client.take(rated.project):
+                self._try(run, tries, rated)
+
+    def _may_start(self, run: _Run, tries: _Tries, slots: int) -> bool:
+        done = run.done
+        if (
+            done.budget_reached
+            or len(done.created) == slots
+            or tries.attempts == slots + SPARE_ATTEMPTS
+            or tries.refused == MAX_REFUSED
+            or tries.failures == MAX_FAILED_DRAFTS
+            or tries.cut_off
+        ):
+            return False
+        if run.allowance.spent_usd_micros > self._run_budget * LAST_START_SHARE:
+            done.faults["draft:run_budget"] += 1
+            return False
+        if self._late(run.started, STAGE_BUDGET_S):
+            done.faults["draft:run_time"] += 1
+            return False
+        return True
+
+    def _try(self, run: _Run, tries: _Tries, rated: _Rated) -> None:
+        """One project, with every failure noted as its own or as an outage."""
+        done, project_id = run.done, rated.project.id
+        try:
+            if not self._repo.can_be_drafted(project_id):
+                done.skipped["conflict"] += 1
+                return
+        except StoreError as error:
+            row_refused(done, error)
+            return  # Nothing was paid, so it is no attempt.
+        # What this project alone uses, to tell whether it is what costs so much.
+        own = Allowance(self._run_budget)
+        tries.attempts += 1
+        try:
+            self._draft(run, run.llm.within(own), rated)
+            tries.failures = 0
+        except BudgetExceededError:
+            done.budget_reached = True
+        except AllowanceUsedUpError as error:
+            tries.cut_off = True
+            if own.lost_replies:
+                done.faults[f"llm:{error.code}"] += 1  # An outage, not the project.
+            else:
+                self._project_failed(run, DRAFT_FAILED, project_id, error, rated.trace_id)
+        except LLMUnavailableError as error:
+            if not error.answered:
+                done.faults[f"llm:{error.code}"] += 1
+                tries.failures += 1
+                return
+            usable = run.allowance.usable
+            self._project_failed(run, DRAFT_FAILED, project_id, error, rated.trace_id, usable)
+            tries.refused += 1
+            run.failed_drafts += 1
+            if run.failed_drafts <= MAX_REFUSED_PER_DAY:
+                tries.attempts -= 1
+        except FreelancerApiError as error:
+            done.faults[f"project:{error.code}"] += 1
+        except StoreError as error:
+            row_refused(done, error)
+
+    def _draft(self, run: _Run, llm: LLMService, rated: _Rated) -> None:
         """Read the project again, decide on it, and store its draft."""
-        project = self._reader.get_project(listed.id)
-        if project.status != _OPEN:
-            self._close(done, project.id)
-            return
+        project = self._reader.get_project(rated.project.id)
+        if project.status != OPEN:
+            run.settle.close(project.id)
+        elif self._still_suits(run, project):
+            current = self._rate_again(run, llm, rated, project)
+            if current is not None:
+                self._write(run, llm, current)
+
+    def _still_suits(self, run: _Run, project: Project) -> bool:
+        """Read the client, store both, and filter the project as it is now."""
+        needs_country = bool(self._config.discovery.excluded_countries)
         try:
             client = self._client(project)
         except FreelancerApiError as error:
-            done.faults[f"client:{error.code}"] += 1
-            if self._config.discovery.excluded_countries:
-                return  # The country decides whether to bid.
+            run.done.faults[f"client:{error.code}"] += 1
+            if needs_country:
+                return False  # The country decides whether to bid.
             client = None
         country = None if client is None else client.country
-        done.with_country += country is not None
-        try:
-            facts = project_facts(project, already_bid=already_bid, client_country=country)
-        except UnusableProjectError:
-            done.faults["project:unusable"] += 1
-            return
-        self._repo.upsert_project(project, client)
-        reason = prefilter(facts, self._config)
-        if reason is None and country is None and self._config.discovery.excluded_countries:
-            reason = SkipReason.UNKNOWN_COUNTRY
+        run.with_country += country is not None
+        reason = unsuitable(project, self._config, already_bid=run.already_bid, country=country)
+        if reason is not SkipReason.UNUSABLE:
+            try:
+                self._repo.upsert_project(project, client)
+            except StoreError as error:
+                if error.error_class not in UNSTORABLE:
+                    raise
+                reason = SkipReason.UNUSABLE
         if reason is not None:
-            self._skip(done, project.id, reason)
-            return
-        trace_id = uuid.uuid4().hex
-        analysed = analyse(self._llm, project, rating, self._config, trace_id=trace_id)
+            run.settle.skip(project.id, reason)
+            return False
+        if country is None and needs_country:
+            run.no_country.append(project.id)
+            return False
+        return True
+
+    def _settle_unknown_countries(self, run: _Run) -> None:
+        """Skip projects without a country, unless the API may have stopped sending it."""
+        if run.with_country:
+            for project_id in run.no_country:
+                run.settle.skip(project_id, SkipReason.UNKNOWN_COUNTRY)
+        elif len(run.no_country) >= _MIN_NO_COUNTRY:
+            run.done.faults["client:no_country"] += 1
+
+    def _rate_again(
+        self, run: _Run, llm: LLMService, rated: _Rated, project: Project
+    ) -> _Rated | None:
+        """The rating for the project as it is now; None if it no longer passes."""
+        if _asks(project) == _asks(rated.project):
+            return replace(rated, project=project)
+        # The client changed the post after it was rated, so that rating is void.
+        result = triage(llm, project, self._config, trace_id=rated.trace_id)
+        current = _Rated(project, result, rated.trace_id)
+        self._note_rating(current, None)
+        if select_for_drafting([_candidate(current, run.now)], None, self._config):
+            return current
+        run.settle.low_fit(project.id)
+        return None
+
+    def _write(self, run: _Run, llm: LLMService, rated: _Rated) -> None:
+        project, trace_id = rated.project, rated.trace_id
+        analysed = analyse(llm, project, rated.result, self._config, trace_id=trace_id)
         if isinstance(analysed, Skipped):
-            self._skip(done, project.id, analysed.reason)
+            run.settle.skip(project.id, analysed.reason)
             return
-        proposal = write_proposal(self._llm, project, analysed, self._config, trace_id=trace_id)
-        if isinstance(proposal, Skipped):
-            self._skip(done, project.id, proposal.reason)
+        proposal = write_proposal(llm, project, analysed, self._config, trace_id=trace_id)
+        self._note_review(rated, proposal)
+        if isinstance(proposal, Rejected):
+            run.settle.skip(project.id, SkipReason.PROPOSAL_REJECTED)
             return
         draft = new_bid_draft(project, analysed, proposal, self._config, trace_id=trace_id)
         try:
-            done.created.append(self._repo.create_bid_draft(draft).draft_id)
+            run.done.created.append(self._repo.create_bid_draft(draft).draft_id)
         except UnstorableTextError:
-            self._skip(done, project.id, SkipReason.PROPOSAL_REJECTED)
+            run.settle.skip(project.id, SkipReason.PROPOSAL_REJECTED)
         except DraftConflictError:
             # Decided or drafted by someone else (the laptop) while this one was written.
-            done.skipped["conflict"] += 1
+            run.done.skipped["conflict"] += 1
 
     def _client(self, project: Project) -> ClientRecord | None:
         if project.owner_id is None:
             return None
         return client_record(self._reader.get_client(project.owner_id))
 
-    def _model_failed(
-        self, done: Proposed, project_id: int, error: LLMUnavailableError, now: datetime
-    ) -> bool:
-        """Note the failure; True if it was about this project, not the provider."""
-        if not error.answered:
-            done.faults[f"llm:{error.code}"] += 1
-            return False
-        failures = self._repo.unanswered_requests(project_id, now - RETRY_WINDOW)
-        if failures >= MAX_REFUSALS_PER_PROJECT:
-            self._skip(done, project_id, SkipReason.MODEL_FAILED)
-        else:
-            done.faults[f"llm:{error.code}"] += 1
-        return True
-
-    @staticmethod
-    def _row_refused(done: Proposed, error: StoreError) -> None:
-        """Note a refusal about one project; any other ends the run."""
-        if not error.about_one_row:
-            raise error
-        done.faults[f"store:{error.sqlstate}"] += 1
-
-    def _skip(self, done: Proposed, project_id: int, reason: SkipReason) -> None:
-        if reason is SkipReason.ALREADY_BID:
-            self._decide(done, project_id, Disposition.BID_EXISTS)
-        else:
-            self._decide(done, project_id, Disposition.SKIPPED_FILTER, reason)
-
-    def _close(self, done: Proposed, project_id: int) -> None:
-        self._decide(done, project_id, Disposition.CLOSED)
-
-    def _decide(
+    def _project_failed(  # noqa: PLR0913, PLR0917
         self,
-        done: Proposed,
+        run: _Run,
+        event: str,
         project_id: int,
-        disposition: Disposition,
-        reason: SkipReason | None = None,
+        error: LLMError,
+        trace_id: str,
+        usable: Collection[Role] = (),
     ) -> None:
-        try:
-            decided = self._repo.decide_project(project_id, disposition, reason)
-        except StoreError as error:
-            self._row_refused(done, error)  # Still open, so the next run decides it.
-            return
-        code = disposition.value if reason is None else reason.value
-        done.skipped[code if decided else "conflict"] += 1
+        """Note a failure that came with an answer; after a few the project is given up.
+
+        Only a refusal is surely about the project. Any other useless answer can also
+        be our own fault, so it settles nothing until the same model has shown in this
+        run that it can answer.
+        """
+        self._repo.record_audit(
+            event, project_id=project_id, trace_id=trace_id, details={"code": error.code}
+        )
+        run.failures[project_id] += 1
+        ours = isinstance(error, LLMUnavailableError) and not (
+            error.refused or error.role in usable
+        )
+        if run.failures[project_id] >= MAX_FAILURES_PER_PROJECT and not ours:
+            run.settle.skip(project_id, SkipReason.MODEL_FAILED)
+        else:
+            run.done.faults[f"llm:{error.code}"] += 1
+
+    def _note_rating(self, rated: _Rated, place: int | None) -> None:
+        """Keep how each project was rated, to compare it with what the owner wants."""
+        result = rated.result
+        self._repo.record_audit(
+            TRIAGED,
+            project_id=rated.project.id,
+            trace_id=rated.trace_id,
+            details={
+                "llm_fit": result.llm_fit,
+                "overlap_percent": int(result.skill_overlap * 100),
+                "bids": rated.project.bid_stats.bid_count,
+                "red_flags": len(result.red_flags),
+                "signals": [signal.value for signal in result.signals],
+                "rank": place,
+            },
+        )
+
+    def _note_review(self, rated: _Rated, proposal: Proposal | Rejected) -> None:
+        self._repo.record_audit(
+            REVIEWED,
+            project_id=rated.project.id,
+            trace_id=rated.trace_id,
+            details={
+                "accepted": isinstance(proposal, Proposal),
+                "rejections": [list(codes) for codes in proposal.rejections],
+            },
+        )
+
+
+def _asks(project: Project) -> tuple[object, ...]:
+    """What a client can change that the rating depends on."""
+    skills = frozenset(job.id for job in project.jobs)
+    return project.title, project.description, skills, tuple(project_lines(project))
+
+
+def _candidate(rated: _Rated, now: datetime) -> Candidate:
+    project, result = rated.project, rated.result
+    return Candidate(
+        project_id=project.id,
+        llm_fit=result.llm_fit,
+        skill_overlap=result.skill_overlap,
+        bid_count=project.bid_stats.bid_count,
+        age_hours=_age_hours(project, now),
+    )
 
 
 def _age_hours(project: Project, now: datetime) -> Decimal:

@@ -45,6 +45,8 @@ class SkipReason(StrEnum):
     PROPOSAL_REJECTED = "proposal_rejected"
     # The models kept refusing or garbling their answers about this project.
     MODEL_FAILED = "model_failed"
+    # Its budget or currency can no longer be used, or stored.
+    UNUSABLE = "unusable"
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,10 +170,11 @@ def priority(candidate: Candidate, max_competing_bids: int) -> Decimal:
 
 
 def select_for_drafting(
-    candidates: list[Candidate], slots: int, config: AppConfig
+    candidates: list[Candidate], slots: int | None, config: AppConfig
 ) -> list[Candidate]:
-    """Best fitting candidates above the threshold, at most ``slots``, deterministic order."""
-    if slots <= 0:
+    """Best fitting candidates above the threshold, deterministic order; at most
+    ``slots`` of them, or all with None."""
+    if slots is not None and slots <= 0:
         return []
     threshold = Decimal(config.fit.final_threshold)
     eligible = [c for c in candidates if fit_score(c) >= threshold]

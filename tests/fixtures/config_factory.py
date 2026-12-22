@@ -25,7 +25,7 @@ BASE: dict[str, Any] = {
         "max_budget_usd": 600,
         "excluded_countries": ["XX"],
     },
-    "fit": {"triage_threshold": 55, "final_threshold": 70},
+    "fit": {"final_threshold": 70},
     "caps": {},
     "pricing": {"min_hourly_rate_usd": 25, "min_fixed_price_usd": 30},
     "profile": {"signature": "Etrit", "allowed_facts": ["Builds Python scrapers."]},

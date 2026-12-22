@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from http import HTTPStatus
 from typing import Any
 
 import anthropic
@@ -47,6 +48,9 @@ API_BASE_URL = "https://api.anthropic.com"
 # The SDK ignores ANTHROPIC_API_KEY when a key is passed; every other variable in
 # its namespace can change where requests go or what is logged.
 ALLOWED_ENV = frozenset({"ANTHROPIC_API_KEY"})
+# The only sign that a rejected request (400) was about its text. An empty credit
+# balance is a 400 too, and that must not count against the project.
+_FILTERED = "content filtering policy"
 _TRUNCATED = frozenset({"max_tokens", "model_context_window_exceeded"})
 _QUIET_LOGGERS = ("anthropic", "httpx2", "httpcore2")
 
@@ -131,6 +135,8 @@ class AnthropicAdapter:
                 exc.__cause__, timed_out=isinstance(exc, anthropic.APITimeoutError)
             )
         except anthropic.APIStatusError as exc:
+            if exc.status_code == HTTPStatus.BAD_REQUEST and _FILTERED in exc.message:
+                return RefusalError("refusal:content_filter")
             return status_failure(exc.status_code, exc.response.headers)
         try:
             return raw.parse()

@@ -25,7 +25,6 @@ discovery:
   excluded_countries: []
 
 fit:
-  triage_threshold: 55
   final_threshold: 70
   max_triage_per_run: 40
 
@@ -38,6 +37,7 @@ caps:
   bids_kept_in_reserve: 1
   draft_ttl_hours: 12
   daily_llm_budget_usd: 2.0
+  run_llm_budget_usd: 0.5
 
 pricing:
   min_hourly_rate_usd: 25

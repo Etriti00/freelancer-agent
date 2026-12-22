@@ -112,16 +112,9 @@ class DiscoveryConfig(_Strict):
 
 
 class FitConfig(_Strict):
-    triage_threshold: StrictCount = Field(ge=0, le=100)
     final_threshold: StrictCount = Field(ge=0, le=100)
     # How many projects one run may send to the triage model.
     max_triage_per_run: StrictCount = Field(default=40, ge=1, le=200)
-
-    @model_validator(mode="after")
-    def _final_not_below_triage(self) -> Self:
-        if self.final_threshold < self.triage_threshold:
-            raise ValueError("final_threshold must be at least triage_threshold")
-        return self
 
 
 class CapsConfig(_Strict):
@@ -133,9 +126,13 @@ class CapsConfig(_Strict):
     bids_kept_in_reserve: StrictCount = Field(default=1, ge=0)
     draft_ttl_hours: StrictCount = Field(default=12, ge=1, le=168)
     daily_llm_budget_usd: PositiveUsd = Decimal(2)
+    # So that one bad run leaves money for the others of the day.
+    run_llm_budget_usd: PositiveUsd = Decimal("0.5")
 
     @model_validator(mode="after")
     def _caps_fit_the_plan(self) -> Self:
+        if self.run_llm_budget_usd > self.daily_llm_budget_usd:
+            raise ValueError("run_llm_budget_usd must not exceed daily_llm_budget_usd")
         if self.max_drafts_per_run > self.max_drafts_per_day:
             raise ValueError("max_drafts_per_run must not exceed max_drafts_per_day")
         if self.max_drafts_per_day + self.bids_kept_in_reserve > self.bid_allowance:

@@ -7,6 +7,7 @@ some other rule (a grant, a CHECK, a foreign key) happened to refuse first.
 from __future__ import annotations
 
 import itertools
+import re
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -20,6 +21,7 @@ from psycopg import errors, sql
 
 from freelancer_agent.domain.transitions import ALLOWED
 from freelancer_agent.store.migrate import upgrade
+from freelancer_agent.store.repository import LIVE_BID_STATUSES
 from tests.fixtures.postgres import (
     DatabaseUrls,
     as_role,
@@ -143,6 +145,16 @@ def refusal(db: Conn, query: Query, params: tuple[Any, ...] = ()) -> str | None:
     except psycopg.Error as exc:
         return exc.diag.constraint_name or type(exc).__name__
     return None
+
+
+class TestLiveDrafts:
+    def test_the_code_and_the_index_mean_the_same_drafts(self, db: Conn) -> None:
+        row = db.execute(
+            "SELECT indexdef FROM pg_indexes"
+            " WHERE indexname = 'drafts_one_live_bid_per_project_idx'"
+        ).fetchone()
+        assert row is not None
+        assert set(re.findall(r"'([a-z_]+)'", row[0])) - {"bid"} == set(LIVE_BID_STATUSES)
 
 
 class TestStatusMachine:

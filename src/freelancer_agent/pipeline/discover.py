@@ -48,10 +48,9 @@ PAGE_SIZE: Final = 100
 # the pages share no project and the watermark is held.
 PAGE_OVERLAP: Final = 5
 
-# Counted in ``Discovery.skipped`` next to the ``SkipReason`` values, but never
-# stored: such a project has no row to hold a reason.
-UNUSABLE: Final = "unusable"
-_UNSTORABLE: Final = frozenset({"amount_out_of_range", "time_out_of_range"})
+# Only counted here: such a project has no row that could hold the reason.
+UNUSABLE: Final = SkipReason.UNUSABLE.value
+UNSTORABLE: Final = frozenset({"amount_out_of_range", "time_out_of_range"})
 # SQLSTATE classes "data exception" and "integrity constraint violation": the
 # row is at fault, not the database.
 _ROW_FAULTS: Final = ("22", "23")
@@ -258,7 +257,7 @@ def _decide(
     try:
         repo.upsert_project(project)
     except StoreError as error:
-        if error.error_class in _UNSTORABLE:
+        if error.error_class in UNSTORABLE:
             return UNUSABLE
         raise
     reason = prefilter(facts, config)
