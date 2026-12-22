@@ -111,7 +111,6 @@ EXPECTED_COLUMNS: dict[tuple[str, str, str], set[str]] = {
         "injection_flag",
         "expires_at",
     },
-    ("fa_mcp", "drafts", UPD): {"status"},
     ("fa_mcp", "draft_revisions", INS): {
         "draft_id",
         "rev",
@@ -333,6 +332,10 @@ class TestGrants:
             "approvals_guard": (pinned, []),
             "approval_tokens_guard": (pinned, []),
             "audit_log_actor": (pinned, []),
+            "drafts_need_revision": (pinned, []),
+            "drafts_laptop_limits": (pinned, []),
+            "drafts_claim_guard": (pinned, []),
+            "laptop_cancel_draft": (pinned, ["fa_mcp"]),
         }
 
 

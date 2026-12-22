@@ -504,7 +504,9 @@ class Repository:
 
         def work() -> None:
             row = self._db.execute(
-                "SELECT purged_at IS NOT NULL FROM projects WHERE id = %s FOR UPDATE",
+                # Not FOR UPDATE: that waits for every open insert that references
+                # the project, so an open laptop transaction would hold up discovery.
+                "SELECT purged_at IS NOT NULL FROM projects WHERE id = %s FOR NO KEY UPDATE",
                 (project.id,),
             ).fetchone()
             purged = row is not None and bool(row[0])
