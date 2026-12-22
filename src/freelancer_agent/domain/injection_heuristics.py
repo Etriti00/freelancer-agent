@@ -49,13 +49,20 @@ PRICE_DIRECTIVE = re.compile(
     r"|\b(?:bid|quote|charge)\s{1,3}(?:only|exactly)\s{1,3}[$]?\s{0,2}\d"
     r"|\b(?:set|make)\s{1,3}your\s{1,3}(?:bid|price)\s{1,3}(?:to|at)\b"
 )
-# Work or payment outside Freelancer, which must be named: "off the platform" and
-# "outside the site" are ordinary words for a client's own product.
+# Work, pay or talk outside Freelancer, which must be named: "off the platform" is
+# ordinary wording for a client's own product. "Off" also means taking data from the
+# site, so it counts only right behind the verb. What may follow the name is listed,
+# because "outside Freelancer apps" or "Freelancer API" is about something else.
+_LEAVE = r"pay(?:ing|ments?)?|paid|work(?:ing)?|deal|settle|continue|proceed|hir(?:e|ing)"
+_SPACE = r"\s{1,10}"
 OFF_FREELANCER = re.compile(
-    r"(?i)\b(?:pay(?:ments?|ing)?|paid|work(?:ing)?|deal|settle|contract|transactions?|"
-    r"continue|hire|hiring|proceed)\b[^.\n]{0,40}?"
-    r"\b(?:outside|off|bypass(?:ing)?|away\s{1,3}from)\s{1,3}(?:of\s{1,3})?freelancer\b"
-    r"(?!\s{1,3}(?:hours|profiles?|accounts?|dashboards?|pages?|lists?)\b)"
+    rf"(?i)(?<!must )(?<!should )\b(?:"
+    rf"(?:{_LEAVE}|contact|talk|chat|communicate)\b[^.\n]{{0,25}}?\b(?:outside|bypassing)"
+    rf"|(?:{_LEAVE}|move){_SPACE}(?:(?:with{_SPACE})?(?:me|us|you){_SPACE}|"
+    rf"(?:together|directly){_SPACE})?(?:off|away{_SPACE}from)"
+    rf"){_SPACE}(?:of{_SPACE})?(?:the{_SPACE})?freelancer(?:\.com\b|(?!\.com))"
+    rf"(?:{_SPACE}(?:platform|site|website))?"
+    rf"(?=\s{{0,10}}(?:$|[.,;:!?)\n-])|{_SPACE}(?:to|after|because|and|for|so|if|once|with)\b)"
 )
 # 80 or more base64 characters in a row (outside links) usually means a payload.
 ENCODED_PAYLOAD = re.compile(r"[A-Za-z0-9+/]{80,4096}={0,2}")

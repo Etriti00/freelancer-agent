@@ -132,7 +132,7 @@ class TestPrefilter:
     def test_a_request_to_leave_the_platform_is_skipped(self) -> None:
         assert prefilter(facts(off_platform=True), CONFIG) is SkipReason.OFF_PLATFORM
 
-    def test_every_plain_reason_wins_over_the_wording_rule(self) -> None:
+    def test_a_plain_reason_wins_over_the_wording_rule(self) -> None:
         # So the stored reason shows exactly the projects the wording rule dropped.
         too_many = facts(off_platform=True, bid_count=CONFIG.discovery.max_competing_bids + 1)
         assert prefilter(too_many, CONFIG) is SkipReason.TOO_MANY_BIDS
