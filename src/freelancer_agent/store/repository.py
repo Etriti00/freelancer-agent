@@ -215,8 +215,8 @@ class CardSource:
     period_days: int
     floor_minor: int
     ceiling_minor: int
-    # "runner" or "mcp": an MCP revision's floor and ceiling were written by the
-    # laptop, outside the trust boundary, and are shown as unverified.
+    # "runner" or "mcp": an MCP revision's floor, ceiling and adjustments were
+    # written by the laptop, outside the trust boundary, and are shown as unverified.
     source: str
     adjusted: bool
     injection_flag: bool
