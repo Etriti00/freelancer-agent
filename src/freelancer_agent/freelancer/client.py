@@ -194,6 +194,17 @@ class FreelancerClient:
             raise FreelancerApiError(f"asked for user {client_id}, got user {profile.id}")
         return profile
 
+    def get_client(self, client_id: int) -> ClientProfile:
+        """A client's public profile, with country, reputation and payment status."""
+        result = self._get(
+            f"users/0.1/users/{_positive_id(client_id)}/",
+            [("employer_reputation", "true"), ("status", "true"), ("location_details", "true")],
+        )
+        profile = _parse(ClientProfile, result)
+        if profile.id != client_id:
+            raise FreelancerApiError(f"asked for user {client_id}, got user {profile.id}")
+        return profile
+
     def own_bids(self, bidder_id: int, *, project_ids: Sequence[int] = ()) -> BidPage:
         """Every bid the owner has placed, optionally only on some projects.
 
