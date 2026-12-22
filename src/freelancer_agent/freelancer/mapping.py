@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from freelancer_agent.domain.injection_heuristics import InjectionSignal, scan_untrusted
 from freelancer_agent.domain.pricing_policy import PricingContext, ProjectType
 from freelancer_agent.domain.selection import ProjectFacts
 from freelancer_agent.freelancer.schemas import BidPage, Project
@@ -32,6 +33,8 @@ def pricing_context(project: Project) -> PricingContext:
 def project_facts(
     project: Project, *, already_bid: bool, client_country: str | None
 ) -> ProjectFacts:
+    text = project.title + "\n" + (project.description or "")
+    contact_bait = InjectionSignal.CONTACT_BAIT in scan_untrusted(text)
     return ProjectFacts(
         project_id=project.id,
         pricing=pricing_context(project),
@@ -40,6 +43,7 @@ def project_facts(
         language=project.language,
         client_country=client_country,
         already_bid=already_bid,
+        contact_bait=contact_bait,
     )
 
 

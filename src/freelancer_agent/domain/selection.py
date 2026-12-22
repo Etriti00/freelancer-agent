@@ -32,6 +32,7 @@ FRESHNESS_HORIZON_HOURS = Decimal(24)
 class SkipReason(StrEnum):
     ALREADY_BID = "already_bid"
     LANGUAGE = "language"
+    CONTACT_BAIT = "contact_bait"
     UNSUPPORTED_CURRENCY = "unsupported_currency"
     EXCLUDED_COUNTRY = "excluded_country"
     NO_SKILL_OVERLAP = "no_skill_overlap"
@@ -54,6 +55,7 @@ class ProjectFacts:
     language: str
     client_country: str | None
     already_bid: bool
+    contact_bait: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +119,7 @@ def _prefilter_checks(facts: ProjectFacts, config: AppConfig) -> Iterator[tuple[
     pricing = facts.pricing
     yield SkipReason.ALREADY_BID, facts.already_bid
     yield SkipReason.LANGUAGE, facts.language not in discovery.languages
+    yield SkipReason.CONTACT_BAIT, facts.contact_bait
     yield SkipReason.UNSUPPORTED_CURRENCY, pricing.currency not in discovery.supported_currencies
     yield (
         SkipReason.EXCLUDED_COUNTRY,

@@ -61,6 +61,7 @@ def facts(**changes: object) -> ProjectFacts:
         language="en",
         client_country="DE",
         already_bid=False,
+        contact_bait=False,
     )
     return replace(base, **changes)  # pyright: ignore[reportArgumentType]
 
@@ -127,6 +128,13 @@ class TestPrefilter:
 
     def test_already_bid_wins_over_other_reasons(self) -> None:
         assert prefilter(facts(already_bid=True, language="de"), CONFIG) is SkipReason.ALREADY_BID
+
+    def test_contact_bait_is_skipped(self) -> None:
+        assert prefilter(facts(contact_bait=True), CONFIG) is SkipReason.CONTACT_BAIT
+
+    def test_language_wins_over_contact_bait(self) -> None:
+        # LANGUAGE check runs before CONTACT_BAIT
+        assert prefilter(facts(language="de", contact_bait=True), CONFIG) is SkipReason.LANGUAGE
 
 
 def cand(project_id: int, fit: int, overlap: str = "1", bids: int = 10, age: int = 1) -> Candidate:
