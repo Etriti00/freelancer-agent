@@ -43,11 +43,14 @@ def refuse_environment(
 
 
 def checked_key(secret_name: str, api_key: str) -> str:
-    """The key without surrounding whitespace; empty or control characters are refused."""
+    """The key without surrounding whitespace; anything a header cannot carry is refused."""
     key = api_key.strip()
-    if not key or any(char.isspace() or not char.isprintable() for char in key):
+    # Encoding a non ASCII header fails with an exception that holds the key.
+    if not key or not key.isascii() or any(c.isspace() or not c.isprintable() for c in key):
         # The value is never echoed: it is a credential.
-        raise ConfigError(f"secret {secret_name!r} is malformed (empty or has control chars)")
+        raise ConfigError(
+            f"secret {secret_name!r} is malformed (empty, or not plain printable ASCII)"
+        )
     return key
 
 
