@@ -181,7 +181,7 @@ class FreelancerClient:
         )
         profile = _parse(ClientProfile, result)
         if profile.id != client_id:
-            raise FreelancerApiError("the API returned a different user than the one asked for")
+            raise FreelancerApiError(f"asked for user {client_id}, got user {profile.id}")
         return profile
 
     def own_bids(self, bidder_id: int, *, project_ids: Sequence[int] = ()) -> BidPage:

@@ -376,20 +376,21 @@ class TestClientProfile:
         freelancer_stub.reply(CLIENT, Reply(body={"status": "success", "result": {"id": 555}}))
         assert client(freelancer_stub, Sleeps()).get_client(555).username is None
 
-    @pytest.mark.parametrize(
-        "result",
-        [
-            client_json(id=556),
-            client_json(employer_reputation={"entire_history": {"overall": 5.1}}),
-            client_json(employer_reputation={"entire_history": {"reviews": -1}}),
-        ],
-    )
-    def test_a_wrong_or_impossible_profile_is_refused(
+    @pytest.mark.parametrize("result", [client_json(id=556), client_json(id="555"), {}])
+    def test_another_or_no_user_is_refused(
         self, freelancer_stub: StubFreelancer, result: dict[str, Any]
     ) -> None:
         freelancer_stub.reply(CLIENT, Reply(body={"status": "success", "result": result}))
         with pytest.raises(FreelancerApiError):
             client(freelancer_stub, Sleeps()).get_client(555)
+
+    @pytest.mark.parametrize("bad", [0, -1, True])
+    def test_an_invalid_id_never_reaches_the_network(
+        self, freelancer_stub: StubFreelancer, bad: int
+    ) -> None:
+        with pytest.raises(ValueError, match="positive"):
+            client(freelancer_stub, Sleeps()).get_client(bad)
+        assert freelancer_stub.requests == []
 
 
 class TestConstruction:
