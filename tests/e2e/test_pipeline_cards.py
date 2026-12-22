@@ -15,7 +15,7 @@ from freelancer_agent.pipeline import cards
 from freelancer_agent.pipeline.cards import CardOutcome, CardResult, CardsService
 from freelancer_agent.store.repository import MAX_CARDS_PER_PASS, Repository
 from freelancer_agent.telegram.client import TelegramClient
-from freelancer_agent.telegram.render import CALLBACK_PREFIX, Card
+from freelancer_agent.telegram.render import CALLBACK_PREFIX, Card, StatusNote
 from tests.e2e.test_store_repository import ACME, bid_draft, one, project
 from tests.fixtures.llm_service import Sleeps
 from tests.fixtures.postgres import as_role, insert_draft, insert_project, reset_role
@@ -549,3 +549,73 @@ class TestPendingPass:
         assert svc.show_pending() == [CardOutcome(drafts[0], CardResult.SENT)]
         assert len(telegram_stub.calls) == 1
         assert repo.drafts_needing_cards(5) == drafts[1:]
+
+
+class TestClosedCards:
+    """A card whose draft ended without the owner's tap."""
+
+    def ended(self, repo: Repository, db: Conn, **draft: Any) -> str:
+        draft_id = mcp_draft(repo, db, **draft)
+        as_owner(
+            db,
+            "UPDATE drafts SET telegram_message_id = 101, status = 'expired' WHERE id = %s",
+            (draft_id,),
+        )
+        return draft_id
+
+    def test_the_card_says_how_the_draft_ended_and_loses_its_buttons(
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        draft_id = self.ended(repo, db)
+        outcome = service(repo, telegram_stub, sleeps).close(draft_id, StatusNote.EXPIRED)
+        assert outcome == CardOutcome(draft_id, CardResult.CLOSED)
+        (call,) = telegram_stub.calls
+        assert (call.method, call.body["message_id"]) == ("editMessageText", 101)
+        assert "\nStatus: Expired\n" in call.body["text"]
+        assert call.body["reply_markup"] == {"inline_keyboard": []}
+        assert one(db, "SELECT count(*) FROM approval_tokens") == (0,)
+
+    def test_content_that_cannot_be_shown_is_replaced_by_the_outcome_alone(
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        draft_id = self.ended(repo, db, content_hash="c" * 64)
+        outcome = service(repo, telegram_stub, sleeps).close(draft_id, StatusNote.EXPIRED)
+        assert outcome == CardOutcome(draft_id, CardResult.CLOSED)
+        (call,) = telegram_stub.calls
+        assert call.body["text"] == "Draft for project #40810453: Expired"
+        assert call.body["reply_markup"] == {"inline_keyboard": []}
+
+    @pytest.mark.parametrize(
+        ("error", "result", "detail", "calls"),
+        [
+            (api_error(500, "x"), CardResult.CLOSED, None, 2),
+            (api_error(400, "message can't be edited"), CardResult.SEND_FAILED, "api_400", 1),
+        ],
+    )
+    def test_a_failed_edit_is_retried_but_never_becomes_a_new_message(  # noqa: PLR0913, PLR0917
+        self,
+        repo: Repository,
+        db: Conn,
+        telegram_stub: StubTelegram,
+        sleeps: Sleeps,
+        error: TelegramReply,
+        result: CardResult,
+        detail: str | None,
+        calls: int,
+    ) -> None:
+        draft_id = self.ended(repo, db)
+        telegram_stub.queue("editMessageText", error)
+        outcome = service(repo, telegram_stub, sleeps).close(draft_id, StatusNote.EXPIRED)
+        assert outcome == CardOutcome(draft_id, result, detail)
+        assert [call.method for call in telegram_stub.calls] == ["editMessageText"] * calls
+
+    def test_only_an_ended_draft_with_a_card_has_one_to_close(
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        svc = service(repo, telegram_stub, sleeps)
+        draft_id = mcp_draft(repo, db)
+        assert svc.close(draft_id, StatusNote.EXPIRED).result is CardResult.NO_CARD
+        as_owner(db, "UPDATE drafts SET telegram_message_id = 101 WHERE id = %s", (draft_id,))
+        with pytest.raises(ValueError, match="waiting draft"):
+            svc.close(draft_id, StatusNote.EXPIRED)
+        assert telegram_stub.calls == []
