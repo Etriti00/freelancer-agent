@@ -9,7 +9,12 @@ import psycopg
 import pytest
 
 from freelancer_agent.domain.transitions import DraftStatus, InvalidTransitionError, Reason
-from freelancer_agent.store.repository import CLAIM_STALLED_AFTER, OpenDraft, Repository
+from freelancer_agent.store.repository import (
+    CLAIM_STALLED_AFTER,
+    SUBMIT_OVERDUE_AFTER,
+    OpenDraft,
+    Repository,
+)
 from tests.fixtures.drafts import HASH, insert_open_draft
 from tests.fixtures.postgres import as_role, insert_draft, reset_role
 
@@ -93,6 +98,20 @@ class TestOpenDrafts:
     ) -> None:
         insert_open_draft(db, 1, "submitting", claimed_ago=claimed_ago)
         assert only(repo, db).stalled is stalled
+
+    @pytest.mark.parametrize(("age", "lapsed"), [(-MARGIN, False), (MARGIN, True)])
+    def test_an_unknown_outcome_lapses_a_lifetime_after_its_claim(
+        self, repo: Repository, db: Conn, age: timedelta, lapsed: bool
+    ) -> None:
+        insert_open_draft(db, 1, "submit_unknown", approved_ago=TTL * 2, claimed_ago=TTL + age)
+        assert only(repo, db).lapsed is lapsed
+
+    @pytest.mark.parametrize(("age", "overdue"), [(-MARGIN, False), (MARGIN, True)])
+    def test_an_approval_is_overdue_once_its_own_submit_run_was_lost(
+        self, repo: Repository, db: Conn, age: timedelta, overdue: bool
+    ) -> None:
+        insert_open_draft(db, 1, "approved", approved_ago=SUBMIT_OVERDUE_AFTER + age)
+        assert only(repo, db).overdue is overdue
 
     def test_an_old_claim_of_a_released_draft_is_not_stalled(
         self, repo: Repository, db: Conn

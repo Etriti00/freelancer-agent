@@ -64,6 +64,9 @@ BID_SPENDING_STATUSES = (
 # (spec section 5, step 4); a claim this old can no longer reach Freelancer.
 CLAIM_STALLED_AFTER = timedelta(minutes=10)
 
+# An approval starts its own submit run; after this long that run was lost.
+SUBMIT_OVERDUE_AFTER = timedelta(minutes=5)
+
 # What a draft's move says about its project. A closed project and a placed bid
 # are facts about the project itself; an expiry only settles a project the
 # runner drafted, so a laptop draft that lapses never takes one from the runner.
@@ -419,11 +422,13 @@ class OpenDraft:
     status: DraftStatus
     claimed_at: datetime | None
     unknown_recoveries: int
-    # Waited for the owner, or since the owner's approval, longer than allowed.
+    # Waited for the owner, since the owner's approval, or (an unknown outcome)
+    # since the claim, longer than allowed.
     lapsed: bool
     # Claimed so long ago that its submit can no longer reach Freelancer.
     stalled: bool
-    approved_at: datetime | None
+    # Approved long enough ago that the submit run the approval started was lost.
+    overdue: bool
 
 
 class Repository:
@@ -989,7 +994,7 @@ class Repository:
 
     # Reconcile (spec 4.5 step 2) ---------------------------------------------
 
-    def open_bid_drafts(self, approval_ttl: timedelta) -> list[OpenDraft]:
+    def open_bid_drafts(self, ttl: timedelta) -> list[OpenDraft]:
         """Every bid draft that is not finished, oldest first, judged by the database clock."""
         rows = self._run(
             "list open drafts",
@@ -997,16 +1002,20 @@ class Repository:
                 "SELECT d.id::text, d.project_id, d.status, d.claimed_at, d.unknown_recoveries,"
                 " CASE d.status"
                 "   WHEN 'awaiting_approval' THEN d.expires_at <= clock_timestamp()"
+                "   WHEN 'submit_unknown' THEN"
+                "     coalesce(d.claimed_at, a.approved_at) + %s <= clock_timestamp()"
                 "   ELSE coalesce(a.approved_at + %s <= clock_timestamp(), false) END,"
                 # Without a claim time the fence before the POST can never have passed.
                 " d.status = 'submitting' AND"
                 "   coalesce(d.claimed_at + %s <= clock_timestamp(), true),"
-                " a.approved_at"
+                " d.status = 'approved' AND a.approved_at + %s <= clock_timestamp()"
                 " FROM drafts d LEFT JOIN approvals a ON a.draft_id = d.id"
                 " WHERE d.kind = 'bid' AND d.status = ANY(%s) ORDER BY d.created_at, d.id",
                 (
-                    approval_ttl,
+                    ttl,
+                    ttl,
                     CLAIM_STALLED_AFTER,
+                    SUBMIT_OVERDUE_AFTER,
                     [status.value for status in BID_SPENDING_STATUSES],
                 ),
             ).fetchall(),
@@ -1020,7 +1029,7 @@ class Repository:
                 unknown_recoveries=row[4],
                 lapsed=row[5],
                 stalled=row[6],
-                approved_at=row[7],
+                overdue=row[7],
             )
             for row in rows
         ]
