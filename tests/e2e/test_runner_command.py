@@ -9,7 +9,7 @@ import os
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import keyring
 import pytest
@@ -237,6 +237,21 @@ def test_a_live_run_needs_what_a_dry_run_can_do_without(
     world.post()
     assert inside(**{name: None})[0] == 0
     assert inside(DRY_RUN="false", SUBMIT_ENABLED="true", **{name: None})[0] == 2
+
+
+def test_a_cancelled_run_prints_no_traceback(capsys: pytest.CaptureFixture[str]) -> None:
+    class Cancelled(dict[str, str]):
+        def get(self, *_: object) -> NoReturn:
+            raise KeyboardInterrupt("secret")
+
+    root = logging.getLogger()
+    before = (root.handlers, root.level)
+    try:
+        assert main(["hourly"], Cancelled()) == 1
+    finally:
+        root.handlers, root.level = before
+    captured = capsys.readouterr()
+    assert events(captured.out + captured.err) == [{"event": "cancelled"}]
 
 
 def test_an_unknown_command_is_refused(world: World, inside: Inside) -> None:

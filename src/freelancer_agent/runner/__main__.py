@@ -283,6 +283,9 @@ def main(arguments: Sequence[str], env: Mapping[str, str]) -> int:
     except ConfigError as error:
         _explain(f"configuration: {error}")
         return BAD_CONFIG
+    except KeyboardInterrupt:  # how GitHub cancels a run; the workflow tells the owner
+        log(_LOG, "cancelled")
+        return FAILURE
     except Exception as error:  # a traceback could quote a secret
         log(_LOG, "command_failed", code=error_code(error))
         return FAILURE
