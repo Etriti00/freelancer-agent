@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, LiteralString
 
+import psycopg
 import pytest
 
 from freelancer_agent.pipeline import decide
@@ -15,10 +16,14 @@ from freelancer_agent.pipeline.cards import CardResult, CardsService
 from freelancer_agent.pipeline.decide import Decided, Decider
 from freelancer_agent.store.decisions import DecisionRepository
 from freelancer_agent.telegram.client import TelegramClient
-from freelancer_agent.telegram.event import read_event
+from freelancer_agent.telegram.event import TapEvent, read_event
+from freelancer_agent.telegram.render import Action
+from freelancer_agent.telegram.tokens import mint_token_set
 from tests.e2e.test_pipeline_cards import PROPOSAL, Conn, new_draft
+from tests.e2e.test_store_decisions import approver_login
 from tests.e2e.test_store_repository import one
-from tests.fixtures.drafts import insert_open_draft
+from tests.fixtures.drafts import HASH, insert_open_draft
+from tests.fixtures.hourly_world import World, server, world
 from tests.fixtures.llm_service import Sleeps
 from tests.fixtures.postgres import as_role, reset_role
 from tests.fixtures.telegram_stub import (
@@ -28,6 +33,8 @@ from tests.fixtures.telegram_stub import (
     TelegramReply,
     api_error,
 )
+
+__all__ = ["server", "world"]
 
 REFUSED = api_error(400, "Bad Request: message can't be edited")
 BLOCKED = api_error(403, "bot was blocked by the user")
@@ -39,6 +46,12 @@ EXPIRES_MEANWHILE = """
     $$ BEGIN UPDATE drafts SET expires_at = clock_timestamp(); RETURN NULL; END $$;
     CREATE TRIGGER expire AFTER INSERT ON telegram_updates
     FOR EACH ROW EXECUTE FUNCTION expire()"""
+# From the audit entry on, the last step of an accepted answer, the job reads no draft.
+REFUSED_MEANWHILE = """
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS
+    $$ BEGIN REVOKE SELECT ON drafts FROM fa_approver; RETURN NULL; END $$;
+    CREATE TRIGGER refuse AFTER INSERT ON audit_log
+    FOR EACH ROW EXECUTE FUNCTION refuse()"""
 
 
 @dataclass
@@ -291,6 +304,31 @@ def test_no_new_card_is_promised_when_none_comes(
     assert desk.draft()[1] == 2
 
 
+@pytest.mark.parametrize(
+    ("refuse", "words"),
+    [
+        (
+            "REVOKE SELECT ON clients FROM fa_approver",
+            "A new card comes with the next hourly run, unless you decide before that.",
+        ),
+        (REFUSED_MEANWHILE, "Send /status to see how many bids wait for you."),
+    ],
+)
+def test_an_answer_counts_even_if_the_database_then_refuses_the_card(
+    desk: Desk, refuse: LiteralString, words: str
+) -> None:
+    desk.show()
+    desk.tap(desk.button("Change price"))
+    desk.prepare(refuse)
+    assert desk.reply("9500", 102) == Decided("answer_edited", None, (), "store_failed:42501")
+    assert desk.last["text"] == (
+        "Your change is saved. If the card still shows the old bid, its buttons no longer work."
+        f" {words}"
+    )
+    reset_role(desk.db)
+    assert desk.draft() == ("awaiting_approval", 2)
+
+
 def test_a_question_that_cannot_be_sent_gives_the_card_back(desk: Desk) -> None:
     desk.show()
     token = desk.button("Change price")
@@ -351,7 +389,7 @@ def test_pause_and_resume_need_the_tap_and_resume_starts_what_waits(desk: Desk) 
     assert desk.tap(token, message_id=102) == Decided("tap_resumed")
     assert (paused(desk), desk.submits) == (False, waiting)
     assert desk.last["text"] == (
-        "The agent is no longer paused.\nSubmit started for 2 bids.\nToo old to submit: 1 bid."
+        "The agent is no longer paused.\nSubmit requested for 2 bids.\nToo old to submit: 1 bid."
     )
     assert desk.tap(token, message_id=102).outcome == "tap_outdated"
     assert desk.last["text"] == decide.SWITCH_OUTDATED
@@ -366,11 +404,11 @@ def resume(desk: Desk) -> Decided:
 @pytest.mark.parametrize(
     ("work", "words"),
     [
-        (0, "Submit not started for 2 bids. The next hourly run tries again.\n"),
+        (0, "Submit not requested for 2 bids. The next hourly run tries again.\n"),
         (
             1,
-            "Submit started for 1 bid.\n"
-            "Submit not started for 1 bid. The next hourly run tries again.\n",
+            "Submit requested for 1 bid.\n"
+            "Submit not requested for 1 bid. The next hourly run tries again.\n",
         ),
     ],
 )
@@ -432,3 +470,42 @@ def test_status_and_anything_else_change_nothing(desk: Desk) -> None:
     assert len(desk.telegram.calls) == calls
     assert desk.draft() == ("awaiting_approval", 1)
     assert one(desk.db, "SELECT count(*) FROM telegram_updates") == (0,)
+
+
+@pytest.mark.parametrize(
+    ("action", "stored"),
+    [
+        (Action.APPROVE, "approved"),
+        (Action.REJECT, "rejected"),
+        (Action.EDIT_PRICE, "awaiting_approval"),
+    ],
+)
+def test_a_decision_is_committed_before_telegram_hears_of_it(
+    world: World, action: Action, stored: str
+) -> None:
+    """Seen through a second connection, while Telegram still works on the message."""
+    with world.admin.transaction():
+        draft_id = insert_open_draft(world.admin, 1, "awaiting_approval")
+    minted = mint_token_set()
+    with psycopg.connect(world.runner_url.get_secret_value(), autocommit=True) as db:
+        pairs = [(name.value, digest) for name, digest in minted.hashes.items()]
+        DecisionRepository(db).replace_card_tokens(draft_id, 1, HASH, pairs)
+    seen = (
+        "SELECT d.status, t.used_at IS NOT NULL FROM drafts d"
+        " JOIN approval_tokens t ON t.draft_id = d.id WHERE t.action = %s"
+    )
+    world.telegram.look = lambda: world.admin.execute(seen, (action.value,)).fetchone()
+    with psycopg.connect(approver_login(world), autocommit=True) as db:
+        repo = DecisionRepository(db)
+        client = TelegramClient(BOT_TOKEN, OWNER_CHAT_ID, base_url=world.telegram.base_url)
+        Decider(
+            repo,
+            CardsService(repo, client, ()),
+            client,
+            links=(),
+            draft_ttl=timedelta(hours=12),
+            github_run_id=77,
+            start_submit=None,
+        ).handle(TapEvent(501, 101, minted.hashes[action]))
+    assert world.telegram.seen
+    assert world.telegram.seen[0] == (stored, True)

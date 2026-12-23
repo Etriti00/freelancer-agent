@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, cast
@@ -51,6 +51,9 @@ class StubTelegram:
         self._next_id = 100
         self._lock = threading.Lock()
         self.base_url = ""
+        # What a test looks at during each call, before the answer leaves.
+        self.look: Callable[[], object] | None = None
+        self.seen: list[object] = []
 
     def queue(self, method: str, *replies: TelegramReply) -> None:
         """Replies for ``method``, used in order; afterwards calls succeed again."""
@@ -60,6 +63,8 @@ class StubTelegram:
         method = path.rsplit("/", 1)[-1]
         with self._lock:
             self.calls.append(Call(path, method, body))
+            if self.look is not None:
+                self.seen.append(self.look())
             queued = self._queued.get(method)
             if queued:
                 return queued.pop(0)

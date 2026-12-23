@@ -64,6 +64,10 @@ _NEW_CARD: Final = (
     f"{_SAVED} If the card still shows the old bid, its buttons no longer work."
     " A new card comes with the next hourly run, unless you decide before that."
 )
+_UNCHECKED: Final = (
+    f"{_SAVED} If the card still shows the old bid, its buttons no longer work."
+    " Send /status to see how many bids wait for you."
+)
 _NO_CARD: Final = (
     f"{_SAVED} But it cannot be shown on a card."
     " The next hourly run closes this draft and tells you why."
@@ -191,15 +195,16 @@ class Decider:
             return _NOT_READ
         approved = [draft for draft in drafts if draft.status is DraftStatus.APPROVED]
         valid = [draft for draft in approved if not draft.lapsed]
-        started = 0
+        requested = 0
         for draft in valid:
             code = self._start_submit(draft.draft_id)
             if code is not None:
                 # The others would fail the same way; the next hourly run starts them.
                 self._faults.append(f"dispatch:{code}")
                 break
-            started += 1
-        return _submits_text(started, len(valid) - started, len(approved) - len(valid))
+            requested += 1
+        # The job of each may still refuse, so nothing is said to have started.
+        return _submits_text(requested, len(valid) - requested, len(approved) - len(valid))
 
     def _answer(self, event: ReplyEvent) -> AnswerResult:
         def edit(action: Action, current: BidRevision) -> BidRevision | EditRefusal:
@@ -242,8 +247,9 @@ class Decider:
             return
         try:
             waits = self._repo.bid(new.draft_id, new.rev) is not None
-        except StoreError:
-            waits = True  # Stored a moment ago, so this is almost certain.
+        except StoreError:  # It may have ended meanwhile, so nothing is promised.
+            self._say(_UNCHECKED)
+            return
         # Only a draft that still waits gets a new card.
         self._say(_NEW_CARD if waits else f"{_SAVED} {DRAFT_CHANGED}")
 
@@ -295,12 +301,12 @@ class Decider:
         return attempt(call, repeatable=repeatable, sleep=self._sleep)
 
 
-def _submits_text(started: int, left: int, lapsed: int) -> str:
+def _submits_text(requested: int, left: int, lapsed: int) -> str:
     lines: list[str] = []
-    if started:
-        lines.append(f"Submit started for {_bids(started)}.")
+    if requested:
+        lines.append(f"Submit requested for {_bids(requested)}.")
     if left:
-        lines.append(f"Submit not started for {_bids(left)}. The next hourly run tries again.")
+        lines.append(f"Submit not requested for {_bids(left)}. The next hourly run tries again.")
     if lapsed:
         lines.append(f"Too old to submit: {_bids(lapsed)}.")
     return "\n".join(lines) or "No approved bids are waiting."
