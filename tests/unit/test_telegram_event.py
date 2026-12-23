@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from freelancer_agent.telegram.event import (
+    MAX_EVENT_BYTES,
     MAX_TEXT,
     Command,
     CommandEvent,
@@ -64,10 +65,20 @@ def test_a_token_in_a_message_is_no_tap() -> None:
     assert read_event(event(token=TOKEN, text=TOKEN), OWNER) == OtherEvent(7)
 
 
-@pytest.mark.parametrize("changes", [{"from_id": 43}, {"chat_id": 43}])
-def test_someone_else_is_refused(changes: dict[str, Any]) -> None:
+@pytest.mark.parametrize(
+    "sent",
+    [
+        {"kind": "callback", "token": TOKEN},
+        {"kind": "callback"},
+        {"text": "/resume"},
+        {"text": "450", "reply_to_message_id": 5},
+        {},
+    ],
+)
+@pytest.mark.parametrize("stranger", [{"from_id": 43}, {"chat_id": 43}])
+def test_someone_else_is_refused(sent: dict[str, Any], stranger: dict[str, int]) -> None:
     with pytest.raises(EventError) as caught:
-        read_event(event(kind="callback", token=TOKEN, **changes), OWNER)
+        read_event(event(**sent, **stranger), OWNER)
     assert caught.value.code == "not_the_owner"
 
 
@@ -99,6 +110,18 @@ def test_a_malformed_event_is_refused_without_quoting_it(raw: str) -> None:
         read_event(raw, OWNER)
     assert caught.value.code == "malformed"
     assert (caught.value.__cause__, caught.value.__context__) == (None, None)
+
+
+def test_the_limit_of_an_event_counts_bytes_not_characters() -> None:
+    raw = json.dumps(json.loads(event(text="\U0001f44d" * MAX_TEXT)), ensure_ascii=False)
+    assert isinstance(read_event(raw, OWNER), OtherEvent)
+    raw += " " * (MAX_EVENT_BYTES - len(raw))
+    assert len(raw) == MAX_EVENT_BYTES < len(raw.encode())
+    with pytest.raises(EventError, match="malformed"):
+        read_event(raw, OWNER)
+    fits = event()
+    fits += " " * (MAX_EVENT_BYTES - len(fits))
+    assert isinstance(read_event(fits, OWNER), OtherEvent)
 
 
 def test_the_longest_text_fits_whatever_its_characters() -> None:
