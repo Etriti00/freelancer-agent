@@ -223,13 +223,15 @@ class DecisionRepository(Repository):
         return None if row is None else BidRevision(waiting[0], draft_id, rev, *row)
 
     def _add_revision(self, new: BidRevision) -> None:
-        """The limits and the currency are copied from the row before, not from ``new``."""
+        """The limits and the currency are copied from the row before, not from ``new``. So
+        is what the policy adjusted, until the owner sets a price of their own."""
         self._db.execute(
             "INSERT INTO draft_revisions (draft_id, rev, amount_minor, currency, period_days,"
             " text, content_hash, author, floor_minor, ceiling_minor, exchange_rate,"
-            " hours_low_clamped)"
+            " hours_low_clamped, policy_adjustments)"
             " SELECT draft_id, %s, %s, currency, %s, %s, %s, 'owner', floor_minor,"
-            " ceiling_minor, exchange_rate, hours_low_clamped"
+            " ceiling_minor, exchange_rate, hours_low_clamped,"
+            " CASE WHEN amount_minor = %s THEN policy_adjustments ELSE '[]'::jsonb END"
             " FROM draft_revisions WHERE draft_id = %s AND rev = %s",
             (
                 new.rev,
@@ -237,6 +239,7 @@ class DecisionRepository(Repository):
                 new.period_days,
                 new.text,
                 new.content_hash(),
+                new.amount_minor,
                 new.draft_id,
                 new.rev - 1,
             ),

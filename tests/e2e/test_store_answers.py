@@ -115,6 +115,30 @@ def test_a_new_text_keeps_the_price(db: Conn, repo: DecisionRepository) -> None:
     ) == [(1, 12000, 3, "A proposal."), (2, 12000, 3, TEXT)]
 
 
+@pytest.mark.parametrize(
+    ("action", "typed", "kept"),
+    [
+        (Action.EDIT_TEXT, TEXT, True),
+        (Action.EDIT_PRICE, "120.00 9", True),
+        (Action.EDIT_PRICE, "200", False),
+    ],
+)
+def test_a_price_counts_as_adjusted_until_the_owner_sets_one(
+    db: Conn, repo: DecisionRepository, action: Action, typed: str, kept: bool
+) -> None:
+    prompt(db, repo, action)
+    # Revisions cannot be changed; only the owner of the table can prepare one.
+    as_owner(
+        db,
+        "ALTER TABLE draft_revisions DISABLE TRIGGER USER;"
+        """ UPDATE draft_revisions SET policy_adjustments = '["raised"]';"""
+        " ALTER TABLE draft_revisions ENABLE TRIGGER USER",
+    )
+    assert repo.apply_answer(answer(), edit(typed)).result == AnswerResult.EDITED
+    adjusted = "SELECT policy_adjustments FROM draft_revisions WHERE rev = 2"
+    assert rows(db, adjusted) == [(["raised"] if kept else [],)]
+
+
 def test_a_refused_answer_can_be_corrected(db: Conn, repo: DecisionRepository) -> None:
     prompt(db, repo)
     refused = repo.apply_answer(answer(), edit("20"))
