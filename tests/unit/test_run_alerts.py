@@ -33,6 +33,7 @@ def test_a_run_with_nothing_to_report_sends_nothing(url: str | None) -> None:
         ({"unconfirmed_projects": (123,)}, "Could not confirm bid for #123, check Freelancer"),
         ({"budget_reached": True}, "Daily LLM budget reached: no new drafts until tomorrow"),
         ({"allowance_unknown": True}, "Bid allowance could not be read: no new drafts this run"),
+        ({"no_drafts": True}, "No new draft for 48 hours: check the skill ids and filters"),
         ({"capped": True}, "Project search was cut at the configured maximum"),
         ({"token_refused": True}, "Freelancer token rejected, rotate it"),
         (
@@ -58,6 +59,7 @@ def test_all_facts_keep_their_order_and_the_link_comes_last() -> None:
         token_refused=True,
         capped=True,
         budget_reached=True,
+        no_drafts=True,
         allowance_unknown=True,
     ) == "\n".join(
         [
@@ -66,6 +68,7 @@ def test_all_facts_keep_their_order_and_the_link_comes_last() -> None:
             "Could not confirm bid for #2, check Freelancer",
             "Freelancer token rejected, rotate it",
             "Daily LLM budget reached: no new drafts until tomorrow",
+            "No new draft for 48 hours: check the skill ids and filters",
             "Bid allowance could not be read: no new drafts this run",
             "Project search was cut at the configured maximum",
             "Problems left for the next run: project:401",
@@ -101,6 +104,7 @@ def test_the_longest_alert_fits_one_message() -> None:
         token_refused=True,
         capped=True,
         budget_reached=True,
+        no_drafts=True,
         allowance_unknown=True,
     )
     assert longest is not None

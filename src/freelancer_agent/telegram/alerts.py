@@ -37,6 +37,7 @@ class RunReport:
     token_refused: bool = False
     capped: bool = False
     budget_reached: bool = False
+    no_drafts: bool = False
     allowance_unknown: bool = False
 
     def __post_init__(self) -> None:
@@ -66,6 +67,8 @@ def run_alert(report: RunReport) -> Card | None:
         lines.append("Freelancer token rejected, rotate it")
     if report.budget_reached:
         lines.append("Daily LLM budget reached: no new drafts until tomorrow")
+    if report.no_drafts:
+        lines.append("No new draft for 48 hours: check the skill ids and filters")
     if report.allowance_unknown:
         lines.append("Bid allowance could not be read: no new drafts this run")
     if report.capped:

@@ -7,6 +7,7 @@ Shows that whatever fails, no project is lost and no bid can be placed twice.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from typing import LiteralString
 
 import pytest
 
@@ -177,6 +178,48 @@ class TestOutages:
         world.post(1)
         runs = [world.run(budget=1, told=told) for told in (False, True, True)]
         assert [run.budget_reached for run in runs] == [True, True, False]
+
+    def test_two_days_without_a_draft_are_told_once_a_day(self, world: World) -> None:
+        world.post()
+        assert not world.run().no_drafts  # The first run ever proves nothing.
+        world.admin.execute("UPDATE runs SET started_at = now() - interval '49 hours'")
+        assert [world.run(told=told).no_drafts for told in (False, True, True)] == [
+            True,
+            True,
+            False,
+        ]
+
+    @pytest.mark.parametrize(
+        ("change", "stalled"),
+        [
+            ("UPDATE drafts SET created_at = now() - interval '49 hours'", True),
+            ("UPDATE drafts SET created_at = now() - interval '47 hours'", False),
+            ("UPDATE drafts SET source = 'mcp'", True),
+            ("UPDATE runs SET outcome = 'failed'", False),
+            ("UPDATE runs SET kind = 'reconcile'", False),
+        ],
+    )
+    def test_only_good_runs_without_an_own_draft_are_a_stall(
+        self, world: World, change: LiteralString, stalled: bool
+    ) -> None:
+        world.post(1)
+        assert not world.run().no_drafts
+        world.admin.execute("UPDATE runs SET started_at = now() - interval '49 hours'")
+        world.admin.execute("UPDATE drafts SET status = 'rejected'")
+        if "UPDATE runs" in change:
+            world.admin.execute("UPDATE drafts SET created_at = now() - interval '49 hours'")
+        world.admin.execute(change)
+        world.post()
+        assert world.run().no_drafts == stalled
+
+    def test_no_bids_left_is_no_stall(self, world: World) -> None:
+        world.post()
+        world.run()
+        world.admin.execute("UPDATE runs SET started_at = now() - interval '49 hours'")
+        fresh = {"time_submitted": int(datetime.now(UTC).timestamp())}
+        # Five of six spent, and the last one is the reserve.
+        world.api.success(BIDS, {"bids": [bid_json(100 + n) | fresh for n in range(5)]})
+        assert not world.run().no_drafts
 
     def test_the_budget_alert_follows_the_day_of_the_budget(self, world: World) -> None:
         """The first is for a run before midnight UTC and only written down after it; in
