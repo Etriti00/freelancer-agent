@@ -112,6 +112,7 @@ class Status:
     """What ``/status`` tells the owner."""
 
     paused: bool
+    # Bids only, like everything the hourly run counts.
     waiting: int
     approved: int
     # Claimed or sent, without an answer from Freelancer so far.
@@ -160,6 +161,7 @@ class DecisionRepository(Repository):
         _check_ids(github_run_id)
 
         def work() -> None:
+            self._lock_switch()
             self._db.execute(
                 "UPDATE approval_tokens SET used_at = clock_timestamp()"
                 " WHERE draft_id IS NULL AND action = %s AND used_at IS NULL",
@@ -372,7 +374,13 @@ class DecisionRepository(Repository):
         self._note(f"tap_{result.value}", tap, draft_id, rev=rev, content_hash=content_hash)
         return Tapped(result, draft_id, rev, prompt_id)
 
+    def _lock_switch(self) -> None:
+        """One offer or tap at a time: two offers at once would not see the token of each
+        other, and both buttons would stay live."""
+        self._db.execute("SELECT 1 FROM runtime_state FOR NO KEY UPDATE")
+
     def _switch(self, tap: Tap, action: str) -> Tapped:
+        self._lock_switch()
         if self._take_token(tap) is None:
             return self._outdated(tap, None, action)
         self._remember(tap)

@@ -26,14 +26,14 @@ class Switch(StrEnum):
 
 _QUESTIONS: Final = {
     Switch.PAUSE: (
-        "Pause the agent? No new drafts and no submits until you resume."
-        " Approved bids wait, and can expire meanwhile."
+        "Pause the agent? The hourly run makes no new drafts, and no bid is submitted"
+        " until you resume. Approved bids wait, and can expire meanwhile."
     ),
-    Switch.RESUME: "Resume the agent? Approved bids that are still valid are submitted.",
+    Switch.RESUME: "Resume the agent? Approved bids that are still valid can be submitted again.",
 }
 _LABELS: Final = {Switch.PAUSE: "Pause", Switch.RESUME: "Resume"}
 _PAUSED: Final = "The agent is paused. Send /resume to start it again."
-_DONE: Final = {Switch.PAUSE: _PAUSED, Switch.RESUME: "The agent is running."}
+_DONE: Final = {Switch.PAUSE: _PAUSED, Switch.RESUME: "The agent is no longer paused."}
 
 
 def confirmation(switch: Switch, raw_token: str) -> Card:
@@ -51,11 +51,11 @@ def confirmed(switch: Switch) -> Card:
 def status_card(status: Status, now: datetime) -> Card:
     lines = [
         _PAUSED if status.paused else "The agent is not paused.",
-        f"Waiting for you: {status.waiting}",
-        f"Approved, not submitted yet: {status.approved}",
+        f"Bids waiting for you: {status.waiting}",
+        f"Bids approved, not submitted yet: {status.approved}",
     ]
     if status.unconfirmed:
-        lines.append(f"Submitted, not confirmed yet: {status.unconfirmed}")
+        lines.append(f"Bids submitted, not confirmed yet: {status.unconfirmed}")
     if status.last_run is None:
         lines.append("Last hourly run: none yet")
     else:

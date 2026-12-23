@@ -11,7 +11,7 @@ from typing import Final
 
 from freelancer_agent.domain.money import from_minor
 from freelancer_agent.domain.owner_edits import BidRevision, EditProblem, EditRefusal
-from freelancer_agent.domain.pricing_policy import MAX_PERIOD_DAYS, MIN_PERIOD_DAYS
+from freelancer_agent.domain.pricing_policy import MAX_AMOUNT, MAX_PERIOD_DAYS, MIN_PERIOD_DAYS
 from freelancer_agent.domain.proposal_checks import (
     MAX_PROPOSAL_UNITS,
     MIN_PROPOSAL_CHARS,
@@ -37,7 +37,9 @@ class Prompt:
 _TEXT_ISSUES: Final = {
     ProposalIssue.EMPTY: "it is empty",
     ProposalIssue.TOO_SHORT: f"it is shorter than {MIN_PROPOSAL_CHARS} characters",
-    ProposalIssue.TOO_LONG: f"it is longer than {MAX_PROPOSAL_UNITS} characters",
+    ProposalIssue.TOO_LONG: (
+        f"it is longer than {MAX_PROPOSAL_UNITS} characters, where an emoji counts as two or more"
+    ),
     ProposalIssue.HIDDEN_CHARACTERS: (
         "it contains invisible characters. Type it again instead of pasting it"
     ),
@@ -101,8 +103,9 @@ def _reason(refusal: EditRefusal, current: BidRevision) -> str:
 
 
 def _limits(current: BidRevision) -> str:
-    low, high = from_minor(current.floor_minor), from_minor(current.ceiling_minor)
-    return f"Allowed: {low} to {high} {current.currency}."
+    # Whatever is stored, no price above the maximum is accepted.
+    low, high = from_minor(current.floor_minor), min(from_minor(current.ceiling_minor), MAX_AMOUNT)
+    return f"Allowed: {low:.2f} to {high:.2f} {current.currency}."
 
 
 def _days(days: int) -> str:

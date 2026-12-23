@@ -38,14 +38,14 @@ def test_afterwards_the_message_says_what_is_so_without_a_button() -> None:
         "The agent is paused. Send /resume to start it again.",
         (),
     )
-    assert confirmed(Switch.RESUME).text == "The agent is running."
+    assert confirmed(Switch.RESUME).text == "The agent is no longer paused."
 
 
 def test_the_status_is_short_and_dated() -> None:
     assert status_card(STATUS, NOW).text == (
         "The agent is not paused.\n"
-        "Waiting for you: 2\n"
-        "Approved, not submitted yet: 1\n"
+        "Bids waiting for you: 2\n"
+        "Bids approved, not submitted yet: 1\n"
         "Last hourly run: 73 min ago, finished\n"
         "As of 2026-12-23 14:30 UTC"
     )
@@ -55,7 +55,7 @@ def test_the_status_is_short_and_dated() -> None:
     ("changed", "line"),
     [
         (replace(STATUS, paused=True), "The agent is paused. Send /resume to start it again.\n"),
-        (replace(STATUS, unconfirmed=1), "Submitted, not confirmed yet: 1"),
+        (replace(STATUS, unconfirmed=1), "Bids submitted, not confirmed yet: 1"),
         (replace(STATUS, last_run=None), "Last hourly run: none yet"),
         (replace(STATUS, last_run=NOW - timedelta(hours=3, minutes=59)), "3 h ago, finished"),
         (replace(STATUS, last_run=NOW - timedelta(hours=47, minutes=59)), "47 h ago, finished"),

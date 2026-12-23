@@ -49,7 +49,8 @@ Connection = psycopg.Connection[Any]
 
 # Lock order, for every transaction that takes more than one of these: the project,
 # then the draft, then its tokens. ``create_bid_draft`` holds the project while its
-# insert may wait for a draft, so taking a draft first can deadlock.
+# insert may wait for a draft, so taking a draft first can deadlock. The tokens that
+# pause and resume belong to no draft; ``runtime_state`` comes before them.
 
 LIVE_BID_INDEX = "drafts_one_live_bid_per_project_idx"
 

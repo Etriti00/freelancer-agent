@@ -37,6 +37,13 @@ def test_the_example_and_the_limits_can_be_typed_as_shown() -> None:
         assert isinstance(edit_price(NOW, limit), BidRevision)
 
 
+def test_the_highest_price_shown_is_one_that_is_accepted() -> None:
+    """The laptop may store any limit."""
+    wide = replace(NOW, ceiling_minor=2_000_000_000)
+    assert "to 10000000.00 USD" in edit_prompt(Action.EDIT_PRICE, wide).text
+    assert isinstance(edit_price(wide, "10000000.00"), BidRevision)
+
+
 def test_the_text_question_does_not_repeat_the_text() -> None:
     prompt = edit_prompt(Action.EDIT_TEXT, NOW)
     assert prompt.text == (
