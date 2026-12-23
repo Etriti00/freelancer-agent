@@ -206,7 +206,11 @@ class TestOutages:
                 False,
             ),
             ("UPDATE runs SET started_at = started_at + interval '2 hours'", False),
-            ("UPDATE runs SET started_at = started_at - interval '8 days'", False),
+            (
+                "UPDATE runs SET started_at = started_at - interval '8 days'"
+                " WHERE started_at < now() - interval '48 hours'",
+                False,
+            ),
         ],
     )
     def test_only_days_of_good_runs_without_an_own_draft_are_a_stall(
