@@ -2,8 +2,10 @@
 
 A tap is the only way a draft is approved (ADR 0004). Everything it changes happens in
 one transaction together with the row that marks the Telegram update as seen, so a
-repeated delivery finds either nothing or all of it. What Telegram has to be told
-afterwards is the caller's business; no message is sent from here.
+repeated delivery finds either nothing or all of it. A tap that decides nothing (a
+forged or old button) leaves no such row, only a note in the audit log for each
+delivery. What Telegram has to be told afterwards is the caller's business; no message
+is sent from here.
 """
 
 from __future__ import annotations
@@ -37,7 +39,8 @@ class TapResult(StrEnum):
     RESUMED = "resumed"
     # Telegram delivered this update before; nothing may be done or said again.
     DUPLICATE = "duplicate"
-    # No such token: a forged tap, or one whose draft was purged.
+    # No such token: a forged tap, or one whose draft was purged. Noted each time, since
+    # such an update is never marked as seen.
     UNKNOWN_TOKEN = "unknown_token"  # noqa: S105
     # The token was real, but it was used or replaced, or its time is over.
     OUTDATED = "outdated"
@@ -86,14 +89,7 @@ class DecisionRepository(Repository):
         if token is None:
             self._note("tap_unknown_token", tap, None)
             return Tapped(TapResult.UNKNOWN_TOKEN)
-        # Only now: update ids count up, so a forged event could otherwise use up the
-        # id of the owner's next tap, which would then be taken for a repetition.
-        seen = self._db.execute(
-            "INSERT INTO telegram_updates (update_id, kind) VALUES (%s, 'callback')"
-            " ON CONFLICT DO NOTHING",
-            (tap.update_id,),
-        ).rowcount
-        if seen != 1:
+        if self._seen(tap):
             return Tapped(TapResult.DUPLICATE)
         draft_id, action = token
         if draft_id is None:
@@ -115,6 +111,7 @@ class DecisionRepository(Repository):
         rev, content_hash = token
         if status != "awaiting_approval" or rev != current_rev or not alive:
             return self._outdated(tap, draft_id, action)
+        self._remember(tap)
         prompt_id: str | None = None
         if action == "approve":
             result = TapResult.APPROVED
@@ -142,6 +139,7 @@ class DecisionRepository(Repository):
     def _switch(self, tap: Tap, action: str) -> Tapped:
         if self._take_token(tap) is None:
             return self._outdated(tap, None, action)
+        self._remember(tap)
         paused, result = _PAUSE[action]
         self._db.execute(
             "UPDATE runtime_state SET paused = %s, pause_reason = %s",
@@ -149,6 +147,19 @@ class DecisionRepository(Repository):
         )
         self._note(f"tap_{result.value}", tap, None)
         return Tapped(result)
+
+    def _seen(self, tap: Tap) -> bool:
+        seen = "SELECT 1 FROM telegram_updates WHERE update_id = %s"
+        return self._db.execute(seen, (tap.update_id,)).fetchone() is not None
+
+    def _remember(self, tap: Tap) -> None:
+        """Called only once the tap counts: update ids count up, so a forged event or an
+        old button could otherwise use up the id of the owner's next tap, which would
+        then be taken for a repetition."""
+        self._db.execute(
+            "INSERT INTO telegram_updates (update_id, kind) VALUES (%s, 'callback')",
+            (tap.update_id,),
+        )
 
     def _take_token(self, tap: Tap) -> tuple[int | None, str | None] | None:
         """Spend the token; None when it is spent already or too old."""
@@ -174,6 +185,9 @@ class DecisionRepository(Repository):
         )
 
     def _outdated(self, tap: Tap, draft_id: str | None, action: str) -> Tapped:
+        # The same update may have been ahead in the queue and have spent the token.
+        if self._seen(tap):
+            return Tapped(TapResult.DUPLICATE)
         self._note("tap_outdated", tap, draft_id, action=action)
         return Tapped(TapResult.OUTDATED, draft_id)
 

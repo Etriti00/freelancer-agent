@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from typing import Any, LiteralString
@@ -149,6 +150,24 @@ def test_a_forged_event_cannot_use_up_the_number_of_a_real_one(
     assert repo.apply_tap(tap(pause, 6)).result == TapResult.PAUSED
 
 
+def test_an_old_button_cannot_use_up_the_number_of_a_real_tap(
+    db: Conn, repo: DecisionRepository
+) -> None:
+    """The data of spent buttons stays readable in the chat and in the runs."""
+    _, hashes = card(db)
+    pause, resume = command(db, "pause", "1" * 64), command(db, "resume", "2" * 64)
+    assert repo.apply_tap(tap(hashes[Action.EDIT_TEXT], 10)).result == TapResult.EDIT_TEXT
+    assert repo.apply_tap(tap(hashes[Action.EDIT_TEXT], 11)).result == TapResult.OUTDATED
+    assert repo.apply_tap(tap(pause, 11)).result == TapResult.PAUSED
+    assert repo.apply_tap(tap(pause, 12)).result == TapResult.OUTDATED
+    assert repo.apply_tap(tap(resume, 12)).result == TapResult.RESUMED
+    # A second delivery of what did count is still told apart from an old button.
+    for spent, update_id in ((hashes[Action.EDIT_TEXT], 10), (pause, 11), (resume, 12)):
+        assert repo.apply_tap(tap(spent, update_id)).result == TapResult.DUPLICATE
+    outdated = "SELECT count(*) FROM audit_log WHERE event = 'tap_outdated'"
+    assert rows(db, outdated) == [(2,)]
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -265,12 +284,54 @@ def test_a_decision_follows_the_status_rules_of_the_domain(
     assert (unused(db), rows(db, "SELECT status FROM drafts")) == (4, [("awaiting_approval",)])
 
 
-def test_taps_at_the_same_time_decide_once(world: World) -> None:
-    """Each from a job of its own, while the runner renews the card."""
-    world.admin.execute("CREATE ROLE approver LOGIN PASSWORD 'throwaway' IN ROLE fa_approver")
+def approver_login(world: World) -> str:
+    # Roles belong to the server, which several tests share.
+    if not rows(world.admin, "SELECT 1 FROM pg_roles WHERE rolname = 'approver'"):
+        world.admin.execute("CREATE ROLE approver LOGIN PASSWORD 'throwaway' IN ROLE fa_approver")
     runner = world.runner_url.get_secret_value()
     approver = runner.replace("//runner:", "//approver:")
     assert approver != runner
+    return approver
+
+
+def test_one_update_delivered_twice_at_once_counts_once(world: World) -> None:
+    """The one that comes second is a repetition, not an old card to tell the owner of."""
+    approver = approver_login(world)
+    with world.admin.transaction():
+        draft_id = insert_open_draft(world.admin, 1, "awaiting_approval")
+    hashes = mint_token_set().hashes
+    with psycopg.connect(world.runner_url.get_secret_value(), autocommit=True) as db:
+        pairs = [(action.value, digest) for action, digest in hashes.items()]
+        DecisionRepository(db).replace_card_tokens(draft_id, 1, HASH, pairs)
+
+    def press() -> TapResult:
+        with psycopg.connect(approver, autocommit=True) as db:
+            return DecisionRepository(db).apply_tap(tap(hashes[Action.APPROVE])).result
+
+    waiting = (
+        "SELECT count(*) FROM pg_stat_activity"
+        " WHERE usename = 'approver' AND wait_event_type = 'Lock'"
+    )
+    with ThreadPoolExecutor(2) as pool:
+        with world.admin.transaction():
+            world.admin.execute("SELECT 1 FROM drafts FOR UPDATE")
+            taps = [pool.submit(press), pool.submit(press)]
+            deadline = time.monotonic() + 15
+            while rows(world.admin, waiting) != [(2,)]:
+                assert time.monotonic() < deadline, "both deliveries should wait for the draft"
+                # The view is a snapshot, kept until the transaction ends or this.
+                world.admin.execute("SELECT pg_stat_clear_snapshot()")
+                time.sleep(0.02)
+        results = {one.result() for one in taps}
+    assert results == {TapResult.APPROVED, TapResult.DUPLICATE}
+    noted = "SELECT event FROM audit_log WHERE event LIKE 'tap%'"
+    assert rows(world.admin, noted) == [("tap_approved",)]
+
+
+def test_taps_at_the_same_time_decide_once(world: World) -> None:
+    """Each from a job of its own, while the runner renews the card."""
+    approver = approver_login(world)
+    runner = world.runner_url.get_secret_value()
     decided = {TapResult.APPROVED: "approved", TapResult.REJECTED: "rejected"}
     for n in range(1, 11):
         with world.admin.transaction():
