@@ -29,7 +29,6 @@ jobs:
       contents: read
       actions: write # Starts the submit run of an approved draft.
     env:
-      FA_OWNER_CHAT_ID: ${{ vars.FA_OWNER_CHAT_ID }}
       PYTHONPATH: src
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -37,6 +36,8 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
+          version: "0.13.17" # With its checksum, since it runs next to the secrets.
+          checksum: aed32e5d7f83da8d91dc5cd266791282eb2c4d0393ae825d26786d1cf72ac55c
           enable-cache: false # A cache could be filled by another workflow.
       - name: Install
         timeout-minutes: 5
@@ -51,6 +52,8 @@ jobs:
           AGENT_ENABLED: ${{ vars.AGENT_ENABLED }}
           SUBMIT_ENABLED: ${{ vars.SUBMIT_ENABLED }}
           DRY_RUN: ${{ vars.DRY_RUN }}
+          # A secret only because the log prints variables, and the log is public.
+          FA_OWNER_CHAT_ID: ${{ secrets.FA_OWNER_CHAT_ID }}
           FA_TELEGRAM_BOT_TOKEN: ${{ secrets.FA_TELEGRAM_BOT_TOKEN }}
           FA_DATABASE_URL: ${{ secrets.FA_DATABASE_URL }}
           FA_FREELANCER_TOKEN: ${{ secrets.FA_FREELANCER_TOKEN }}
@@ -59,10 +62,11 @@ jobs:
           FA_GEMINI_API_KEY: ${{ secrets.FA_GEMINI_API_KEY }}
           FA_HEARTBEAT_URL: ${{ secrets.FA_HEARTBEAT_URL }}
           FA_GITHUB_TOKEN: ${{ github.token }}
-        run: uv run --no-sync python -m freelancer_agent.runner hourly
+        run: .venv/bin/python -m freelancer_agent.runner hourly
       - name: Tell the owner
         if: (failure() || cancelled()) && steps.run.outputs.alerted != 'true'
         timeout-minutes: 2
         env:
+          FA_OWNER_CHAT_ID: ${{ secrets.FA_OWNER_CHAT_ID }}
           FA_TELEGRAM_BOT_TOKEN: ${{ secrets.FA_TELEGRAM_BOT_TOKEN }}
-        run: uv run --no-sync python -m freelancer_agent.runner failed
+        run: .venv/bin/python -m freelancer_agent.runner failed
