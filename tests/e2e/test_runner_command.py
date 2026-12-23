@@ -185,7 +185,7 @@ def test_a_good_run_fails_when_the_owner_could_not_be_told_something(
 def test_the_budget_alert_counts_as_told_only_when_it_arrived(
     world: World, inside: Inside, config: Path
 ) -> None:
-    world.post(1)
+    world.post(1, 2)
     refused = TelegramReply(status=403, body={"ok": False, "error_code": 403})
     world.telegram.queue("sendMessage", refused)
     told = "SELECT count(*) FROM audit_log WHERE event = 'budget_reached'"
@@ -198,7 +198,7 @@ def test_the_budget_alert_counts_as_told_only_when_it_arrived(
     assert (inside()[0], world.rows(told)) == (1, [(0,)])
     assert (inside()[0], world.rows(told)) == (0, [(1,)])
     assert (inside()[0], world.rows(told)) == (0, [(1,)])
-    assert sum("budget" in card["text"] for card in world.cards()) == 2
+    assert sum("Daily LLM budget reached" in card["text"] for card in world.cards()) == 2
 
 
 def test_a_killed_run_is_reported_by_the_second_command(world: World, config: Path) -> None:
