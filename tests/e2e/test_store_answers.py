@@ -117,7 +117,7 @@ def test_a_repeated_answer_does_nothing(db: Conn, repo: DecisionRepository) -> N
     assert repo.apply_answer(answer(), edit("210")).result == AnswerResult.DUPLICATE
     assert rows(db, STATE) == [("awaiting_approval", 2)]
     seen = "SELECT update_id, kind FROM telegram_updates ORDER BY update_id"
-    assert rows(db, seen) == [(1, "callback"), (2, "reply")]
+    assert rows(db, seen) == [(2, "reply"), (501, "callback")]
 
 
 def test_an_answer_that_changes_nothing_uses_up_no_number(
