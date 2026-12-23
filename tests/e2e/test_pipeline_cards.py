@@ -464,6 +464,24 @@ class TestRedrawing:
         assert [call.method for call in telegram_stub.calls] == ["sendMessage", "editMessageText"]
         assert repo.drafts_needing_cards(5) == [draft_id]
 
+    def test_an_unclear_edit_is_repeated_and_then_left_to_the_next_run(
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        cards, draft_id = shown_card(repo, db, telegram_stub, sleeps)
+        broken = TelegramReply(status=502, raw=b"<html>Bad Gateway")
+        telegram_stub.queue("editMessageText", broken)
+        assert cards.redraw(draft_id) == CardOutcome(draft_id, CardResult.RERENDERED)
+        assert repo.drafts_needing_cards(5) == []
+        telegram_stub.queue("editMessageText", broken, broken, broken)
+        assert cards.redraw(draft_id) == CardOutcome(draft_id, CardResult.SEND_UNKNOWN, "http_502")
+        assert repo.drafts_needing_cards(5) == [draft_id]
+
+    def test_decide_has_no_dry_run(
+        self, repo: Repository, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        with pytest.raises(ValueError, match="no dry run"):
+            service(repo, telegram_stub, sleeps, dry_run=True).redraw(new_draft(repo))
+
     def test_a_card_that_was_never_recorded_is_left_to_the_next_run(
         self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
     ) -> None:
@@ -516,10 +534,10 @@ class TestRedrawing:
     ) -> None:
         draft_id = new_draft(repo)
         as_approver(db)
-        assert not repo.keep_card_message(draft_id, 2, 101)
+        assert not repo.keep_card_message(draft_id, 2, 101, ())
         with pytest.raises(ValueError, match="positive"):
-            repo.keep_card_message(draft_id, 1, 0)
-        assert repo.keep_card_message(draft_id, 1, 101)
+            repo.keep_card_message(draft_id, 1, 0, ())
+        assert repo.keep_card_message(draft_id, 1, 101, ())
 
     def test_a_card_that_cannot_be_shown_is_left_to_the_next_run(
         self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
@@ -620,6 +638,32 @@ class TestTwoJobsDrawOneCard:
         assert hourly().result in {CardResult.SENT, CardResult.RERENDERED}
         assert button_hashes(telegram_stub.calls[-1].body) == usable_hashes(db, draft_id)
         assert repo.drafts_needing_cards(5) == []
+
+    def test_a_run_that_fails_to_send_leaves_no_card_recorded(
+        self,
+        repo: Repository,
+        db: Conn,
+        telegram_stub: StubTelegram,
+        sleeps: Sleeps,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """It read the draft while decide drew, so it knows of no card, though decide
+        has recorded one by the time the run ends its buttons."""
+        cards, draft_id = shown_card(repo, db, telegram_stub, sleeps)
+        db.execute("UPDATE drafts SET telegram_message_id = NULL WHERE id = %s", (draft_id,))
+        early = repo.card_source(draft_id)
+        db.execute("UPDATE drafts SET telegram_message_id = 101 WHERE id = %s", (draft_id,))
+        assert cards.redraw(draft_id).result is CardResult.RERENDERED
+
+        def read_early(_: str) -> CardSource | None:
+            return early
+
+        reset_role(db)
+        as_role(db, "fa_drafter")
+        monkeypatch.setattr(repo, "card_source", read_early)
+        telegram_stub.queue("sendMessage", api_error(403, "bot was blocked by the user"))
+        assert cards.show(draft_id).result is CardResult.SEND_FAILED
+        assert repo.drafts_needing_cards(5) == [draft_id]
 
     def test_a_tap_on_the_card_just_drawn_does_not_end_it(
         self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
@@ -874,6 +918,15 @@ class TestClosedCards:
         (call,) = telegram_stub.calls
         assert call.body["text"] == "Draft for project #40810453: Expired"
         assert call.body["reply_markup"] == {"inline_keyboard": []}
+
+    def test_an_unclear_edit_is_reported_as_unclear(
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        draft_id = self.ended(repo, db)
+        broken = TelegramReply(status=502, raw=b"<html>Bad Gateway")
+        telegram_stub.queue("editMessageText", broken, broken, broken)
+        outcome = service(repo, telegram_stub, sleeps).close(draft_id, StatusNote.EXPIRED)
+        assert outcome == CardOutcome(draft_id, CardResult.SEND_UNKNOWN, "http_502")
 
     @pytest.mark.parametrize(
         ("error", "result", "detail", "calls"),

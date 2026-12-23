@@ -802,24 +802,18 @@ class TestCards:
         with pytest.raises(ValueError, match="not free text"):
             repo.refuse_card(created.draft_id, 1, "not a code")
 
-    def test_minting_can_forget_the_shown_message_under_the_same_guard(
+    def test_minting_forgets_the_shown_message_under_the_same_guard(
         self, repo: Repository, db: Conn
     ) -> None:
         stored = project()
         repo.upsert_project(stored)
         created = repo.create_bid_draft(bid_draft(stored))
         assert repo.record_card_message(created.draft_id, 1, 424242, 9001)
-        repo.replace_card_tokens(created.draft_id, 1, created.content_hash, hashes().items())
-        assert one(db, SENT, (created.draft_id,)) == (424242, 9001)
-        repo.replace_card_tokens(
-            created.draft_id, 1, created.content_hash, hashes("b").items(), forget_message=True
-        )
+        repo.replace_card_tokens(created.draft_id, 1, created.content_hash, hashes("b").items())
         assert one(db, SENT, (created.draft_id,)) == (424242, None)
         set_status(db, created.draft_id, "rejected")
         with pytest.raises(DraftNotAwaitingError):
-            repo.replace_card_tokens(
-                created.draft_id, 1, created.content_hash, hashes("c").items(), forget_message=True
-            )
+            repo.replace_card_tokens(created.draft_id, 1, created.content_hash, hashes("c").items())
 
     def test_the_sent_message_is_recorded_only_for_the_waiting_revision(
         self, repo: Repository, db: Conn

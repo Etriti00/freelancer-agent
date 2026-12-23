@@ -14,10 +14,15 @@ send_cards`` and reconcile all use this one path. For each draft it:
    (the card shown before is replaced by it), built from the project id and the
    reason code only;
 2. mints a fresh token set, which invalidates every unused token of the draft
-   and, when a card was shown before, clears its recorded message in the same
-   transaction, so a failure from here on leaves the draft for reconcile;
+   and clears its recorded message in the same transaction, so a failure from
+   here on leaves the draft for reconcile;
 3. edits that card in place, or sends a new one when there was none or
-   Telegram can no longer edit it, and records the message for the revision.
+   Telegram can no longer edit it, and records the message for the revision,
+   unless another job drew the card meanwhile: then every button ends, and the
+   next reconcile draws it again.
+
+``redraw`` is the same for decide, after the owner's edit: it only edits the card
+the draft has, and it leaves a draft that cannot be shown to the next pass.
 
 Telegram offers no idempotency key, so a send that may have reached it (a
 timeout after sending, or a gateway error page) is never repeated, and no new
@@ -358,6 +363,8 @@ class CardsService:
         draft without a working card: sending a new one, and cancelling a draft that
         cannot be shown.
         """
+        if self.dry_run:
+            raise ValueError("decide has no dry run")
         source = self._repo.card_source(draft_id)
         if source is None or source.telegram_message_id is None:
             return CardOutcome(draft_id, CardResult.NO_CARD)
@@ -425,7 +432,6 @@ class CardsService:
                 source.rev,
                 source.content_hash,
                 tokens.hashes.items(),
-                forget_message=source.telegram_message_id is not None,
             )
         except DraftNotAwaitingError:
             return None

@@ -1024,8 +1024,6 @@ class Repository:
         rev: int,
         content_hash: str,
         hashes: Iterable[tuple[str, str]],
-        *,
-        forget_message: bool = False,
     ) -> datetime:
         """Invalidate the draft's unused tokens and store a fresh set; one transaction.
 
@@ -1035,10 +1033,10 @@ class Repository:
         the expiry is returned. Runs as the runner (fa_drafter) or decide
         (fa_approver).
 
-        ``forget_message`` also clears the recorded card message in the same
-        transaction, under the same guard: the cards service re renders that way,
-        so until the new card is recorded the draft counts as having none and a
-        failure or crash leaves it for reconcile.
+        The recorded card message is forgotten in the same transaction, since its
+        buttons are dead from here on: until the new card is recorded the draft counts
+        as having none, and a failure or crash leaves it for reconcile. The caller may
+        not know of that message, when another job recorded it a moment ago.
 
         Lock order: the draft row first (``FOR NO KEY UPDATE``), then its
         ``approval_tokens`` rows. Decide must take the same order (lock the draft,
@@ -1081,10 +1079,9 @@ class Repository:
             if row is None:
                 raise DraftNotAwaitingError(f"draft {draft_id} is not awaiting approval on {rev}")
             expires_at: datetime = row[0]
-            if forget_message:
-                self._db.execute(
-                    "UPDATE drafts SET telegram_message_id = NULL WHERE id = %s", (draft_id,)
-                )
+            self._db.execute(
+                "UPDATE drafts SET telegram_message_id = NULL WHERE id = %s", (draft_id,)
+            )
             self._db.execute(
                 "UPDATE approval_tokens SET used_at = now()"
                 " WHERE draft_id = %s AND used_at IS NULL",
@@ -1153,9 +1150,9 @@ class Repository:
         )
 
     def keep_card_message(
-        self, draft_id: str, rev: int, message_id: int, tokens: Collection[str] = ()
+        self, draft_id: str, rev: int, message_id: int, tokens: Collection[str]
     ) -> bool:
-        """Store that ``rev`` is shown by the message that was forgotten for its tokens.
+        """Store again the message ``replace_card_tokens`` forgot, now that it shows ``rev``.
 
         Like ``record_card_message``, but the chat stays as it was recorded, and a
         message another job recorded since is not replaced.
@@ -1183,7 +1180,8 @@ class Repository:
         Two jobs may draw the same card at once, and nothing tells whose edit Telegram
         applied last. The buttons of the earlier token set are dead, so if that one came
         last, the live tokens are on no card and nothing would ever draw it again.
-        Without any live token the next pass does.
+        Without any live token the next pass does. A lock around the drawing would do the
+        same, but the laptop's role could hold it and so block the owner's cards.
         """
         self._run("release card", lambda: self._card_is_ours(draft_id, tokens))
 
