@@ -511,7 +511,7 @@ CI lints all workflows with `actionlint` and `zizmor` (static analysis for Actio
 | Freelancer API down, 5xx, or rate limited | Backoff with jitter honoring `Retry-After` and the rate limit headers on GET requests; per run call budget; abort run after repeated failure. Write calls are never retried | Failure alert; no cards |
 | Token expired or revoked (401/403) | Run fails fast, pauses submissions, no retry storm | Alert: "Freelancer token rejected, rotate it" |
 | LLM provider down or output invalid | Retry, then fallback provider, then skip project with reason; never draft without critic unless configured | Skipped count in digest |
-| LLM spend over daily budget | Run stops LLM stage | Alert "daily LLM budget reached" |
+| LLM spend over daily budget | Run stops LLM stage | Alert "daily LLM budget reached", once a day |
 | Live bid allowance read fails | Fail closed: no new drafts; submit releases the claim back to `approved` | Digest notes the skip |
 | No bids left beyond the reserve | No new drafts; submit releases the claim to `approved` (later cancelled by TTL) | Card note "No bids left, reserve kept" |
 | Telegram send fails | Draft stays `awaiting_approval` with tokens but no message id (or a stale card); reconcile resends with a fresh token set; cap on retries | Delayed card |
