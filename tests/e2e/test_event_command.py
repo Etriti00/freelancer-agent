@@ -162,7 +162,7 @@ def test_resume_starts_the_submits_that_wait(world: World, inside: Inside) -> No
     assert world.rows("SELECT paused FROM runtime_state") == [(False,)]
     assert dispatched(world) == [f"/repos/owner/repo/actions/workflows/{WORKFLOW}/dispatches"]
     assert draft_id in str(world.http.requests[0])
-    assert "Submit started for 1 bid." in world.edits()[-1]["text"]
+    assert "Submit requested for 1 bid." in world.edits()[-1]["text"]
 
 
 @pytest.mark.parametrize(
