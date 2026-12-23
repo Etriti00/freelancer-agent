@@ -35,6 +35,7 @@ from freelancer_agent.pipeline.propose import (
     Proposer,
 )
 from freelancer_agent.pipeline.settle import Proposed
+from freelancer_agent.pipeline.waiting import RETRY_WINDOW
 from freelancer_agent.store.repository import Repository, StoreError
 from tests.e2e.test_store_guards import add_revision, new_draft
 from tests.fixtures.config_factory import make_config
@@ -351,6 +352,18 @@ class TestLeftovers:
         assert stage.run([]) == Proposed()
         assert stage.api.requests == []
 
+    def test_a_clock_that_is_a_little_off_hides_no_project(self, stage: Stage) -> None:
+        """Seen by our clock before the window, but posted within it by theirs."""
+        stage.store(item(1))
+        since = NOW - RETRY_WINDOW
+        reset_role(stage.db)
+        stage.db.execute(
+            "UPDATE projects SET first_seen_at = %s, submitted_at = %s",
+            (since - timedelta(minutes=30), since + timedelta(minutes=5)),
+        )
+        as_role(stage.db, "fa_drafter")
+        assert stage.repo.undecided_projects(since, 5) == [1]
+
     def test_new_projects_come_first_and_the_limit_covers_both(self, stage: Stage) -> None:
         stage.store(item(1, hours=2), item(2, hours=3))
         found = stage.store(item(3, hours=4))
@@ -518,6 +531,27 @@ class TestModelFailures:
         assert "a new one" in json.dumps(first.body)
         assert "failed before" in json.dumps(second.body)
 
+    def test_the_events_are_found_without_reading_the_whole_log(self, stage: Stage) -> None:
+        reset_role(stage.db)
+        stage.db.execute(
+            "INSERT INTO audit_log (actor, event, at)"
+            " SELECT 'runner', 'old', now() - n * interval '1 minute'"
+            " FROM generate_series(1, 20000) n"
+        )
+        stage.db.execute("ANALYZE audit_log")
+        as_role(stage.db, "fa_drafter")
+        plans: list[str] = []
+        execute = stage.db.execute
+
+        def explain(query: Any, params: Any = None) -> Any:
+            plans.extend(str(row) for row in execute("EXPLAIN " + query, params).fetchall())
+            return execute(query, params)
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(stage.db, "execute", explain)
+            stage.repo.runner_events([DRAFT_FAILED], datetime.now(UTC) - timedelta(hours=24))
+        assert "audit_log_draft_id_at_idx" in " ".join(plans)
+
     def test_failures_are_forgotten_after_a_day(self, stage: Stage) -> None:
         stage.repo.upsert_project(Project.model_validate(item(1)))
         stage.repo.record_audit(DRAFT_FAILED, project_id=1)
@@ -598,6 +632,10 @@ class TestModelFailures:
             assert stage.run([], now=now, clock=clock).faults == {"llm:run_time": 1}
         assert stage.decisions() == {1: ("new", None)}
         assert not stage.repo.runner_events([DRAFT_FAILED], now - timedelta(hours=1))
+        # Nor do they count once the project does fail by itself.
+        stage.claude.reply(ANALYST, refusal(ANALYST), Reply(body=message(value(), model=ANALYST)))
+        stage.run([], now=now)
+        assert stage.decisions() == {1: ("new", None)}
         # A post can make a model slow too, so the others get their turn first.
         stage.run(stage.store(item(1), item(2, hours=5)), slots=1, now=now)
         assert stage.decisions() == {1: ("new", None), 2: ("drafted", None)}

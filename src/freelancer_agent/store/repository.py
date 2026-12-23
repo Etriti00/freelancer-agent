@@ -1380,15 +1380,18 @@ class Repository:
         )
 
     def runner_events(self, events: Collection[str], since: datetime) -> list[tuple[str, int]]:
-        """The runner's audit events of these kinds about projects, as (event, project)."""
+        """The runner's audit events of these kinds about projects without a draft, as
+        (event, project)."""
         _require_aware(since, "since")
         rows = self._run(
             "list audit events",
             lambda: self._db.execute(
-                # Every role may add rows, but the database sets the actor.
-                "SELECT event, project_id FROM audit_log WHERE actor = 'runner'"
-                " AND event = ANY(%s) AND at >= %s AND project_id IS NOT NULL",
-                (list(events), since),
+                # Every role may add rows, but the database sets the actor. The log
+                # only grows, and "no draft" lets the index on (draft_id, at) serve.
+                "SELECT event, project_id FROM audit_log WHERE draft_id IS NULL"
+                " AND at >= %s AND event = ANY(%s) AND actor = 'runner'"
+                " AND project_id IS NOT NULL",
+                (since, list(events)),
             ).fetchall(),
         )
         return [(row[0], row[1]) for row in rows]
