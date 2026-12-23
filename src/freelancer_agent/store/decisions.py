@@ -1,21 +1,23 @@
-"""Apply one tap of the owner on a card, as the approver role (fa_approver).
+"""Apply one tap or one typed answer of the owner, as the approver role (fa_approver).
 
-A tap is the only way a draft is approved (ADR 0004). Everything it changes happens in
-one transaction together with the row that marks the Telegram update as seen, so a
-repeated delivery finds either nothing or all of it. A tap that decides nothing (a
-forged or old button) leaves no such row, only a note in the audit log for each
-delivery. What Telegram has to be told afterwards is the caller's business; no message
-is sent from here.
+A tap is the only way a draft is approved (ADR 0004); an answer only makes its next
+revision. Everything one of them changes happens in one transaction, together with the
+row that marks the Telegram update as seen, so a repeated delivery finds either nothing
+or all of it. An event that decides nothing (a forged or old button, a refused answer)
+leaves no such row, so it may be noted or answered again. What Telegram has to be told
+afterwards is the caller's business; no message is sent from here.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import StrEnum
 from typing import Final
 
+from freelancer_agent.domain.owner_edits import BidRevision, EditRefusal
 from freelancer_agent.domain.transitions import (
     DraftStatus,
     Reason,
@@ -23,6 +25,7 @@ from freelancer_agent.domain.transitions import (
     check_transition,
 )
 from freelancer_agent.store.repository import Repository
+from freelancer_agent.telegram.render import Action
 
 # How long the owner may take to answer an edit prompt; never longer than the draft.
 PROMPT_TTL: Final = timedelta(hours=1)
@@ -56,9 +59,7 @@ class Tap:
     github_run_id: int
 
     def __post_init__(self) -> None:
-        for number in (self.update_id, self.user_id, self.chat_id, self.github_run_id):
-            if not 0 < number <= _MAX_BIGINT:
-                raise ValueError("the ids of a tap are positive bigints")
+        _check_ids(self.update_id, self.user_id, self.chat_id, self.github_run_id)
         if not _TOKEN_HASH.fullmatch(self.token_hash):
             raise ValueError("a tap carries the SHA 256 of its token in lowercase hex")
 
@@ -72,6 +73,46 @@ class Tapped:
     prompt_id: str | None = None
 
 
+class AnswerResult(StrEnum):
+    EDITED = "edited"
+    # The answer was no good; the prompt stays open for another one.
+    REFUSED = "refused"
+    DUPLICATE = "duplicate"
+    # A reply to some other message.
+    NO_PROMPT = "no_prompt"
+    # The prompt was answered before, its time is over, or the draft moved on.
+    OUTDATED = "outdated"
+
+
+@dataclass(frozen=True, slots=True)
+class Answer:
+    update_id: int
+    chat_id: int
+    prompt_message_id: int
+    github_run_id: int
+
+    def __post_init__(self) -> None:
+        _check_ids(self.update_id, self.chat_id, self.prompt_message_id, self.github_run_id)
+
+
+@dataclass(frozen=True, slots=True)
+class Answered:
+    result: AnswerResult
+    draft_id: str | None = None
+    action: Action | None = None
+    # What was refused, and against which revision.
+    refusal: EditRefusal | None = None
+    current: BidRevision | None = None
+
+
+type Edit = Callable[[Action, BidRevision], BidRevision | EditRefusal]
+
+
+def _check_ids(*ids: int) -> None:
+    if any(not 0 < number <= _MAX_BIGINT for number in ids):
+        raise ValueError("ids from Telegram and GitHub are positive bigints")
+
+
 _PAUSE: Final = {"pause": (True, TapResult.PAUSED), "resume": (False, TapResult.RESUMED)}
 
 
@@ -80,6 +121,111 @@ class DecisionRepository(Repository):
 
     def apply_tap(self, tap: Tap) -> Tapped:
         return self._run("apply a tap", lambda: self._apply(tap))
+
+    def apply_answer(self, answer: Answer, edit: Edit) -> Answered:
+        """``edit`` turns the current revision into the next one, or refuses. It runs
+        while the draft is locked, so it must be pure."""
+        return self._run("apply an answer", lambda: self._answer(answer, edit))
+
+    def prompt_sent(self, prompt_id: str, message_id: int) -> None:
+        """Only from now on can the prompt be answered."""
+        _check_ids(message_id)
+        self._run(
+            "record a prompt message",
+            lambda: self._db.execute(
+                "UPDATE pending_prompts SET prompt_message_id = %s WHERE id = %s",
+                (message_id, prompt_id),
+            ),
+        )
+
+    def prompt_not_sent(self, prompt_id: str) -> None:
+        """Nobody can answer it, and every button of the card goes, so that the next
+        hourly run shows the card again with working ones."""
+
+        def work() -> None:
+            draft_id = self._scalar(
+                "SELECT d.id::text FROM drafts d JOIN pending_prompts p ON p.draft_id = d.id"
+                " WHERE p.id = %s FOR NO KEY UPDATE OF d",
+                (prompt_id,),
+            )
+            self._close_card(draft_id)
+
+        self._run("close a prompt", work)
+
+    def _answer(self, answer: Answer, edit: Edit) -> Answered:
+        prompt = self._db.execute(
+            "SELECT id::text, draft_id::text, rev, action FROM pending_prompts"
+            " WHERE chat_id = %s AND prompt_message_id = %s",
+            (answer.chat_id, answer.prompt_message_id),
+        ).fetchone()
+        if prompt is None:
+            return Answered(AnswerResult.NO_PROMPT)
+        prompt_id, draft_id, rev = prompt[:3]
+        action = Action(prompt[3])
+        current = self._waiting_revision(draft_id, rev)
+        # Looked at only now: another answer, or this one, may have been ahead in the queue.
+        if self._seen(answer):
+            return Answered(AnswerResult.DUPLICATE, draft_id, action)
+        is_open = self._db.execute(
+            "SELECT 1 FROM pending_prompts WHERE id = %s AND consumed_at IS NULL"
+            " AND expires_at > clock_timestamp()",
+            (prompt_id,),
+        ).fetchone()
+        if current is None or is_open is None:
+            self._note("answer_outdated", answer, draft_id)
+            return Answered(AnswerResult.OUTDATED, draft_id, action)
+        edited = edit(action, current)
+        if isinstance(edited, EditRefusal):
+            self._note("answer_refused", answer, draft_id, rev=rev, problem=edited.problem.value)
+            return Answered(AnswerResult.REFUSED, draft_id, action, edited, current)
+        self._remember(answer)
+        self._add_revision(edited)
+        self._close_card(draft_id)
+        content_hash = edited.content_hash()
+        self._note(
+            f"answer_{action.value}", answer, draft_id, rev=edited.rev, content_hash=content_hash
+        )
+        return Answered(AnswerResult.EDITED, draft_id, action, current=edited)
+
+    def _waiting_revision(self, draft_id: str, rev: int) -> BidRevision | None:
+        """Lock the draft; its revision ``rev`` if that is what waits for the owner."""
+        waiting = self._db.execute(
+            "SELECT project_id FROM drafts WHERE id = %s AND status = 'awaiting_approval'"
+            " AND kind = 'bid' AND current_rev = %s AND expires_at > clock_timestamp()"
+            " FOR NO KEY UPDATE",
+            (draft_id, rev),
+        ).fetchone()
+        if waiting is None:
+            return None
+        row = self._db.execute(
+            "SELECT amount_minor, currency, period_days, text, floor_minor, ceiling_minor"
+            " FROM draft_revisions WHERE draft_id = %s AND rev = %s",
+            (draft_id, rev),
+        ).fetchone()
+        return None if row is None else BidRevision(waiting[0], draft_id, rev, *row)
+
+    def _add_revision(self, new: BidRevision) -> None:
+        """The limits and the currency are copied from the row before, not from ``new``."""
+        self._db.execute(
+            "INSERT INTO draft_revisions (draft_id, rev, amount_minor, currency, period_days,"
+            " text, content_hash, author, floor_minor, ceiling_minor, exchange_rate,"
+            " hours_low_clamped)"
+            " SELECT draft_id, %s, %s, currency, %s, %s, %s, 'owner', floor_minor,"
+            " ceiling_minor, exchange_rate, hours_low_clamped"
+            " FROM draft_revisions WHERE draft_id = %s AND rev = %s",
+            (
+                new.rev,
+                new.amount_minor,
+                new.period_days,
+                new.text,
+                new.content_hash(),
+                new.draft_id,
+                new.rev - 1,
+            ),
+        )
+        self._db.execute(
+            "UPDATE drafts SET current_rev = %s WHERE id = %s", (new.rev, new.draft_id)
+        )
 
     def _apply(self, tap: Tap) -> Tapped:
         token = self._db.execute(
@@ -148,17 +294,17 @@ class DecisionRepository(Repository):
         self._note(f"tap_{result.value}", tap, None)
         return Tapped(result)
 
-    def _seen(self, tap: Tap) -> bool:
+    def _seen(self, cause: Tap | Answer) -> bool:
         seen = "SELECT 1 FROM telegram_updates WHERE update_id = %s"
-        return self._db.execute(seen, (tap.update_id,)).fetchone() is not None
+        return self._db.execute(seen, (cause.update_id,)).fetchone() is not None
 
-    def _remember(self, tap: Tap) -> None:
-        """Called only once the tap counts: update ids count up, so a forged event or an
+    def _remember(self, cause: Tap | Answer) -> None:
+        """Called only once the event counts: update ids count up, so a forged event or an
         old button could otherwise use up the id of the owner's next tap, which would
         then be taken for a repetition."""
         self._db.execute(
-            "INSERT INTO telegram_updates (update_id, kind) VALUES (%s, 'callback')",
-            (tap.update_id,),
+            "INSERT INTO telegram_updates (update_id, kind) VALUES (%s, %s)",
+            (cause.update_id, "callback" if isinstance(cause, Tap) else "reply"),
         )
 
     def _take_token(self, tap: Tap) -> tuple[int | None, str | None] | None:
@@ -171,13 +317,21 @@ class DecisionRepository(Repository):
         ).fetchone()
 
     def _finish(self, draft_id: str, status: DraftStatus, reason: Reason) -> None:
-        """The draft is decided, so no other button of its card may work."""
         # The caller stored the approval for the current revision and its hash.
         context = TransitionContext(
             unknown_recoveries=0, approval_valid=reason is Reason.OWNER_APPROVED
         )
         check_transition(DraftStatus.AWAITING_APPROVAL, status, reason, context)
         self._db.execute("UPDATE drafts SET status = %s WHERE id = %s", (status.value, draft_id))
+        self._close_card(draft_id)
+
+    def _close_card(self, draft_id: str) -> None:
+        """No button of the card shown now works any more, and no prompt is open."""
+        self._db.execute(
+            "UPDATE pending_prompts SET consumed_at = clock_timestamp()"
+            " WHERE draft_id = %s AND consumed_at IS NULL",
+            (draft_id,),
+        )
         self._db.execute(
             "UPDATE approval_tokens SET used_at = clock_timestamp()"
             " WHERE draft_id = %s AND used_at IS NULL",
@@ -191,6 +345,8 @@ class DecisionRepository(Repository):
         self._note("tap_outdated", tap, draft_id, action=action)
         return Tapped(TapResult.OUTDATED, draft_id)
 
-    def _note(self, event: str, tap: Tap, draft_id: str | None, **details: object) -> None:
-        ids = {"update_id": tap.update_id, "github_run_id": tap.github_run_id}
+    def _note(
+        self, event: str, cause: Tap | Answer, draft_id: str | None, **details: object
+    ) -> None:
+        ids = {"update_id": cause.update_id, "github_run_id": cause.github_run_id}
         self._insert_audit(event, draft_id, None, None, ids | details)

@@ -1,0 +1,219 @@
+"""Typed answers of the owner against the real schema, as the decide job (fa_approver)."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from functools import partial
+from typing import LiteralString
+
+import pytest
+
+from freelancer_agent.domain.owner_edits import (
+    BidRevision,
+    EditProblem,
+    EditRefusal,
+    edit_price,
+    edit_text,
+)
+from freelancer_agent.store.decisions import Answer, AnswerResult, DecisionRepository, TapResult
+from freelancer_agent.store.repository import StoreError
+from freelancer_agent.telegram.render import Action
+from tests.e2e.test_store_decisions import CHAT, Conn, as_owner, card, rows, tap, unused
+
+PROMPT = 900
+TEXT = "I have built scrapers like this one and can start today. " * 5 + "Shall we talk?"
+STATE = "SELECT status, current_rev FROM drafts"
+OPEN = "SELECT count(*) FROM pending_prompts WHERE consumed_at IS NULL"
+
+
+@pytest.fixture
+def repo(db: Conn) -> DecisionRepository:
+    return DecisionRepository(db)
+
+
+def edit(typed: str) -> Callable[[Action, BidRevision], BidRevision | EditRefusal]:
+    def apply(action: Action, current: BidRevision) -> BidRevision | EditRefusal:
+        if action is Action.EDIT_PRICE:
+            return edit_price(current, typed)
+        return edit_text(current, typed, ())
+
+    return apply
+
+
+def prompt(
+    db: Conn, repo: DecisionRepository, action: Action = Action.EDIT_PRICE
+) -> tuple[str, dict[Action, str]]:
+    """A card whose owner tapped an edit and was asked for the new value."""
+    draft_id, hashes = card(db)
+    prompt_id = repo.apply_tap(tap(hashes[action])).prompt_id
+    assert prompt_id is not None
+    repo.prompt_sent(prompt_id, PROMPT)
+    return draft_id, hashes
+
+
+def answer(update_id: int = 2, **changes: int) -> Answer:
+    ids = {"chat_id": CHAT, "prompt_message_id": PROMPT, "github_run_id": 78} | changes
+    return Answer(update_id, **ids)
+
+
+def test_a_new_price_is_a_new_revision_that_still_needs_a_tap(
+    db: Conn, repo: DecisionRepository
+) -> None:
+    draft_id, hashes = prompt(db, repo)
+    done = repo.apply_answer(answer(), edit("200 7"))
+    assert (done.result, done.draft_id, done.action) == (
+        AnswerResult.EDITED,
+        draft_id,
+        Action.EDIT_PRICE,
+    )
+    assert done.current is not None
+    new_hash = done.current.content_hash()
+    assert rows(
+        db,
+        "SELECT rev, amount_minor, currency, period_days, text, author, content_hash,"
+        " floor_minor, ceiling_minor, exchange_rate::int FROM draft_revisions WHERE rev = 2",
+    ) == [(2, 20000, "USD", 7, "A proposal.", "owner", new_hash, 3000, 37500, 1)]
+    assert rows(db, STATE) == [("awaiting_approval", 2)]
+    # The old card is dead, and the same prompt takes no second answer.
+    assert (unused(db), rows(db, OPEN)) == (0, [(0,)])
+    assert repo.apply_tap(tap(hashes[Action.APPROVE], 3)).result == TapResult.OUTDATED
+    assert repo.apply_answer(answer(4), edit("210")).result == AnswerResult.OUTDATED
+    assert rows(db, "SELECT * FROM approvals") == []
+    ((actor, details),) = rows(
+        db, "SELECT actor, details FROM audit_log WHERE event = 'answer_edit_price'"
+    )
+    assert (actor, details) == (
+        "owner",
+        {"update_id": 2, "github_run_id": 78, "rev": 2, "content_hash": new_hash},
+    )
+
+
+def test_a_new_text_keeps_the_price(db: Conn, repo: DecisionRepository) -> None:
+    prompt(db, repo, Action.EDIT_TEXT)
+    assert repo.apply_answer(answer(), edit(TEXT)).result == AnswerResult.EDITED
+    assert rows(
+        db, "SELECT rev, amount_minor, period_days, text FROM draft_revisions ORDER BY rev"
+    ) == [(1, 12000, 3, "A proposal."), (2, 12000, 3, TEXT)]
+
+
+def test_a_refused_answer_can_be_corrected(db: Conn, repo: DecisionRepository) -> None:
+    prompt(db, repo)
+    refused = repo.apply_answer(answer(), edit("20"))
+    assert refused.result == AnswerResult.REFUSED
+    assert refused.refusal == EditRefusal(EditProblem.BELOW_FLOOR)
+    assert refused.current is not None
+    assert refused.current.floor_minor == 3000
+    assert rows(db, STATE) == [("awaiting_approval", 1)]
+    noted = "SELECT details->>'problem' FROM audit_log WHERE event = 'answer_refused'"
+    assert rows(db, noted) == [("below_floor",)]
+    # The other buttons still work too.
+    assert unused(db) == 3
+    assert repo.apply_answer(answer(3), edit("200")).result == AnswerResult.EDITED
+
+
+def test_a_repeated_answer_does_nothing(db: Conn, repo: DecisionRepository) -> None:
+    prompt(db, repo)
+    assert repo.apply_answer(answer(), edit("200")).result == AnswerResult.EDITED
+    assert repo.apply_answer(answer(), edit("210")).result == AnswerResult.DUPLICATE
+    assert rows(db, STATE) == [("awaiting_approval", 2)]
+    seen = "SELECT update_id, kind FROM telegram_updates ORDER BY update_id"
+    assert rows(db, seen) == [(1, "callback"), (2, "reply")]
+
+
+def test_an_answer_that_changes_nothing_uses_up_no_number(
+    db: Conn, repo: DecisionRepository
+) -> None:
+    """As for taps: whoever forges an event knows the numbers of the next real ones."""
+    _, hashes = prompt(db, repo)
+    assert repo.apply_answer(answer(2), edit("20")).result == AnswerResult.REFUSED
+    no_prompt = answer(3, prompt_message_id=901)
+    assert repo.apply_answer(no_prompt, edit("200")).result == AnswerResult.NO_PROMPT
+    assert repo.apply_answer(answer(2), edit("200")).result == AnswerResult.EDITED
+    assert repo.apply_answer(answer(4), edit("210")).result == AnswerResult.OUTDATED
+    for update_id in (3, 4):
+        done = repo.apply_tap(tap(hashes[Action.APPROVE], update_id))
+        assert done.result == TapResult.OUTDATED
+
+
+@pytest.mark.parametrize("changes", [{"prompt_message_id": 901}, {"chat_id": 43}])
+def test_a_reply_to_another_message_is_no_answer(
+    db: Conn, repo: DecisionRepository, changes: dict[str, int]
+) -> None:
+    prompt(db, repo)
+    assert repo.apply_answer(answer(**changes), edit("200")).result == AnswerResult.NO_PROMPT
+    assert (rows(db, STATE), rows(db, OPEN)) == ([("awaiting_approval", 1)], [(1,)])
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE pending_prompts SET expires_at = now() - interval '1 second'",
+        "UPDATE pending_prompts SET consumed_at = now()",
+        "UPDATE drafts SET expires_at = now() - interval '1 second'",
+        "UPDATE drafts SET status = 'cancelled'",
+        "INSERT INTO draft_revisions (draft_id, rev, amount_minor, currency, period_days, text,"
+        " content_hash, author, floor_minor, ceiling_minor, exchange_rate)"
+        " SELECT draft_id, 2, 13000, currency, 3, text, repeat('b', 64), 'owner', floor_minor,"
+        " ceiling_minor, exchange_rate FROM draft_revisions;"
+        " UPDATE drafts SET current_rev = 2",
+    ],
+)
+def test_a_late_answer_changes_nothing(
+    db: Conn, repo: DecisionRepository, change: LiteralString
+) -> None:
+    draft_id, _ = prompt(db, repo)
+    as_owner(db, change)
+    before = rows(db, STATE)
+    done = repo.apply_answer(answer(), edit("200"))
+    assert (done.result, done.draft_id) == (AnswerResult.OUTDATED, draft_id)
+    assert rows(db, STATE) == before
+    noted = "SELECT draft_id::text FROM audit_log WHERE event = 'answer_outdated'"
+    assert rows(db, noted) == [(draft_id,)]
+
+
+def test_a_decision_closes_the_open_prompt(db: Conn, repo: DecisionRepository) -> None:
+    _, hashes = prompt(db, repo)
+    assert repo.apply_tap(tap(hashes[Action.APPROVE], 2)).result == TapResult.APPROVED
+    assert rows(db, OPEN) == [(0,)]
+    assert repo.apply_answer(answer(3), edit("200")).result == AnswerResult.OUTDATED
+
+
+def test_a_prompt_that_was_never_sent_brings_the_card_back(
+    db: Conn, repo: DecisionRepository
+) -> None:
+    draft_id, hashes = card(db)
+    prompt_id = repo.apply_tap(tap(hashes[Action.EDIT_TEXT])).prompt_id
+    assert prompt_id is not None
+    as_owner(
+        db,
+        "UPDATE drafts SET telegram_chat_id = 42, telegram_message_id = 7;"
+        " UPDATE projects SET title = 'Scraper'",
+    )
+    assert repo.drafts_needing_cards(5) == []
+    repo.prompt_not_sent(prompt_id)
+    assert (unused(db), rows(db, OPEN)) == (0, [(0,)])
+    assert repo.drafts_needing_cards(5) == [draft_id]
+
+
+def test_a_failure_takes_everything_back(db: Conn, repo: DecisionRepository) -> None:
+    prompt(db, repo)
+    as_owner(
+        db,
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS"
+        " $$ BEGIN RAISE EXCEPTION 'no'; END $$;"
+        " CREATE TRIGGER refuse BEFORE INSERT ON audit_log FOR EACH ROW"
+        " WHEN (NEW.event = 'answer_edit_price') EXECUTE FUNCTION refuse()",
+    )
+    with pytest.raises(StoreError):
+        repo.apply_answer(answer(), edit("200"))
+    assert (rows(db, STATE), rows(db, OPEN)) == ([("awaiting_approval", 1)], [(1,)])
+    assert (unused(db), rows(db, "SELECT count(*) FROM draft_revisions")) == (3, [(1,)])
+    as_owner(db, "DROP FUNCTION refuse CASCADE")
+    assert repo.apply_answer(answer(), edit("200")).result == AnswerResult.EDITED
+
+
+@pytest.mark.parametrize("name", ["chat_id", "prompt_message_id", "github_run_id"])
+def test_an_impossible_id_is_refused(name: str) -> None:
+    make = partial(answer, **{name: 0})
+    with pytest.raises(ValueError, match="positive"):
+        make()
