@@ -6,7 +6,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Any
+from typing import Any, LiteralString
 
 import pytest
 
@@ -31,6 +31,14 @@ from tests.fixtures.telegram_stub import (
 
 REFUSED = api_error(400, "Bad Request: message can't be edited")
 BLOCKED = api_error(403, "bot was blocked by the user")
+# An error page from in front of Telegram, which may have done what was asked.
+UNCLEAR = TelegramReply(status=502, raw=b"<html>Bad Gateway")
+# The draft expires in the transaction of the owner's act, after that was accepted.
+EXPIRES_MEANWHILE = """
+    CREATE FUNCTION expire() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS
+    $$ BEGIN UPDATE drafts SET expires_at = clock_timestamp(); RETURN NULL; END $$;
+    CREATE TRIGGER expire AFTER INSERT ON telegram_updates
+    FOR EACH ROW EXECUTE FUNCTION expire()"""
 
 
 @dataclass
@@ -44,6 +52,7 @@ class Desk:
     decider: Decider
     submits: list[str] = field(default_factory=list[str])
     submit_code: str | None = None
+    submits_that_work: int = 0
     updates: int = 500
 
     def send(self, *, update_id: int | None = None, **event: Any) -> Decided:
@@ -76,6 +85,12 @@ class Desk:
         (data,) = [b["callback_data"] for row in keyboard for b in row if b["text"] == label]
         return data.removeprefix("t:")
 
+    def prepare(self, statement: LiteralString) -> None:
+        """Something the job itself could not do."""
+        reset_role(self.db)
+        self.db.execute(statement)
+        as_role(self.db, "fa_approver")
+
     def methods(self) -> list[str]:
         return [call.method for call in self.telegram.calls]
 
@@ -84,14 +99,14 @@ class Desk:
 
 
 @pytest.fixture
-def desk(db: Conn, telegram_stub: StubTelegram) -> Desk:
+def desk(db: Conn, telegram_stub: StubTelegram, submits_on: bool) -> Desk:
     client = TelegramClient(BOT_TOKEN, OWNER_CHAT_ID, base_url=telegram_stub.base_url)
     repo, sleeps = DecisionRepository(db), Sleeps()
     cards = CardsService(repo, client, (), sleep=sleeps)
 
     def start(draft_id: str) -> str | None:
         found.submits.append(draft_id)
-        return found.submit_code
+        return found.submit_code if len(found.submits) > found.submits_that_work else None
 
     decider = Decider(
         repo,
@@ -100,12 +115,17 @@ def desk(db: Conn, telegram_stub: StubTelegram) -> Desk:
         links=(),
         draft_ttl=timedelta(hours=12),
         github_run_id=77,
-        start_submit=start,
+        start_submit=start if submits_on else None,
         sleep=sleeps,
     )
     as_role(db, "fa_approver")
     found = Desk(db, telegram_stub, repo, cards, decider)
     return found
+
+
+@pytest.fixture
+def submits_on() -> bool:
+    return True
 
 
 @pytest.mark.parametrize(
@@ -136,9 +156,9 @@ def test_the_owner_hears_of_a_decision_the_card_cannot_show(desk: Desk) -> None:
     draft_id = desk.show()
     token = desk.button("Approve")
     desk.telegram.queue("editMessageText", REFUSED)
-    assert desk.tap(token) == Decided("tap_approved", draft_id)
+    assert desk.tap(token) == Decided("tap_approved", draft_id, (), "send_failed:api_400")
     assert desk.last["text"] == (
-        "Approved. The card could not be updated, its buttons no longer work."
+        "Approved. The card may not show it, but its buttons no longer work."
     )
     assert desk.draft() == ("approved", 1)
 
@@ -148,36 +168,37 @@ def test_an_approval_counts_even_if_telegram_is_gone(desk: Desk) -> None:
     token = desk.button("Approve")
     desk.telegram.queue("editMessageText", REFUSED)
     desk.telegram.queue("sendMessage", BLOCKED)
-    assert desk.tap(token) == Decided("tap_approved", draft_id, ("message:api_403",))
+    assert desk.tap(token) == Decided(
+        "tap_approved", draft_id, ("message:api_403",), "send_failed:api_400"
+    )
     assert desk.draft() == ("approved", 1)
 
 
 def test_an_approval_counts_even_if_the_database_then_refuses_the_card(desk: Desk) -> None:
     draft_id = desk.show()
     token = desk.button("Approve")
-
     # Only the card needs the client, the approval does not.
-    reset_role(desk.db)
-    desk.db.execute("REVOKE SELECT ON clients FROM fa_approver")
-    as_role(desk.db, "fa_approver")
-    assert desk.tap(token) == Decided("tap_approved", draft_id)
-    assert desk.last["text"].startswith("Approved. The card could not be updated")
+    desk.prepare("REVOKE SELECT ON clients FROM fa_approver")
+    assert desk.tap(token) == Decided("tap_approved", draft_id, (), "store_failed:42501")
+    assert desk.last["text"].startswith("Approved. The card may not show it")
     assert desk.draft() == ("approved", 1)
 
 
-def test_a_draft_that_ends_during_the_tap_is_not_asked_about(
-    desk: Desk, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_draft_that_ends_during_the_tap_is_not_asked_about(desk: Desk) -> None:
     desk.show()
-    token = desk.button("Change price")
-
-    def gone(_: str, __: int) -> None:
-        return None
-
-    monkeypatch.setattr(desk.repo, "bid", gone)
-    assert desk.tap(token) == Decided("tap_edit_price")
+    desk.prepare(EXPIRES_MEANWHILE)
+    assert desk.tap(desk.button("Change price")) == Decided("tap_edit_price")
     assert desk.last["text"] == decide.DRAFT_CHANGED
     assert "force_reply" not in desk.last["reply_markup"]
+
+
+def test_a_database_error_after_the_tap_is_reported(desk: Desk) -> None:
+    desk.show()
+    desk.prepare("REVOKE SELECT ON draft_revisions FROM fa_approver")
+    done = desk.tap(desk.button("Change price"))
+    assert done == Decided("tap_edit_price", None, ("prompt:store:42501",))
+    # The question without a message brings the card back later.
+    assert one(desk.db, "SELECT count(*) FROM pending_prompts WHERE consumed_at IS NULL") == (1,)
 
 
 @pytest.mark.parametrize(
@@ -223,13 +244,45 @@ def test_a_refused_answer_says_why_and_may_be_corrected(desk: Desk) -> None:
     assert desk.reply("9500", 102) == Decided("answer_edited")
 
 
-def test_a_new_card_is_announced_when_the_old_one_cannot_be_edited(desk: Desk) -> None:
+@pytest.mark.parametrize(
+    ("replies", "problem"),
+    [((REFUSED,), "send_failed:api_400"), ((UNCLEAR,) * 3, "send_unknown:http_502")],
+)
+def test_a_new_card_is_announced_when_the_old_one_cannot_be_edited(
+    desk: Desk, replies: tuple[TelegramReply, ...], problem: str
+) -> None:
     desk.show()
     desk.tap(desk.button("Change price"))
-    desk.telegram.queue("editMessageText", REFUSED)
-    assert desk.reply("9500", 102) == Decided("answer_edited")
-    assert desk.last["text"].startswith("Saved. The card could not be updated, a new one")
+    desk.telegram.queue("editMessageText", *replies)
+    assert desk.reply("9500", 102) == Decided("answer_edited", None, (), problem)
+    assert desk.last["text"] == (
+        "Your change is saved. The card may not show it, and its buttons no longer work."
+        " A new card comes with the next hourly run, and needs your approval again."
+    )
     assert len(desk.repo.drafts_needing_cards(5)) == 1
+
+
+@pytest.mark.parametrize(
+    ("change", "problem", "words"),
+    [
+        (EXPIRES_MEANWHILE, "not_waiting", "This draft changed, use the latest card."),
+        (
+            "UPDATE projects SET currency = 'EUR'",
+            "skipped:currency_mismatch",
+            "But it cannot be shown on a card."
+            " The next hourly run closes this draft and tells you why.",
+        ),
+    ],
+)
+def test_no_new_card_is_promised_when_none_comes(
+    desk: Desk, change: LiteralString, problem: str, words: str
+) -> None:
+    desk.show()
+    desk.tap(desk.button("Change price"))
+    desk.prepare(change)
+    assert desk.reply("9500", 102) == Decided("answer_edited", None, (), problem)
+    assert desk.last["text"] == f"Your change is saved. {words}"
+    assert desk.draft()[1] == 2
 
 
 def test_a_question_that_cannot_be_sent_gives_the_card_back(desk: Desk) -> None:
@@ -245,7 +298,7 @@ def test_a_question_that_cannot_be_sent_gives_the_card_back(desk: Desk) -> None:
 def test_a_question_that_may_have_arrived_is_not_asked_twice(desk: Desk) -> None:
     desk.show()
     token = desk.button("Edit text")
-    desk.telegram.queue("sendMessage", TelegramReply(status=502, raw=b"<html>Bad Gateway"))
+    desk.telegram.queue("sendMessage", UNCLEAR)
     assert desk.tap(token).faults == ("prompt:http_502",)
     assert desk.methods().count("sendMessage") == 2
 
@@ -292,33 +345,76 @@ def test_pause_and_resume_need_the_tap_and_resume_starts_what_waits(desk: Desk) 
     assert desk.tap(token, message_id=102) == Decided("tap_resumed")
     assert (paused(desk), desk.submits) == (False, waiting)
     assert desk.last["text"] == (
-        "The agent is no longer paused.\nSubmits started: 2. Too old to submit: 1."
+        "The agent is no longer paused.\nSubmit started for 2 bids.\nToo old to submit: 1 bid."
     )
     assert desk.tap(token, message_id=102).outcome == "tap_outdated"
     assert desk.last["text"] == decide.SWITCH_OUTDATED
     assert len(desk.submits) == 2
 
 
-def test_a_submit_that_cannot_be_started_is_reported_and_stops_the_rest(desk: Desk) -> None:
-    approved_drafts(desk)
-    desk.submit_code = "http_403"
+def resume(desk: Desk) -> Decided:
     desk.send(kind="message", text="/resume")
-    done = desk.tap(desk.button("Resume"))
-    assert done == Decided("tap_resumed", None, ("dispatch:http_403",))
-    assert (len(desk.submits), paused(desk)) == (1, False)
-    assert "Submits started: 0." in desk.last["text"]
+    return desk.tap(desk.button("Resume"))
 
 
-def test_resume_says_when_submits_are_off(desk: Desk, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("work", "words"),
+    [
+        (0, "Submit not started for 2 bids. The next hourly run tries again.\n"),
+        (
+            1,
+            "Submit started for 1 bid.\n"
+            "Submit not started for 1 bid. The next hourly run tries again.\n",
+        ),
+    ],
+)
+def test_a_submit_that_cannot_be_started_is_reported_and_stops_the_rest(
+    desk: Desk, work: int, words: str
+) -> None:
     approved_drafts(desk)
-    desk.send(kind="message", text="/resume")
-    monkeypatch.setattr(desk.decider, "_start_submit", None)
+    desk.submit_code, desk.submits_that_work = "http_403", work
+    assert resume(desk) == Decided("tap_resumed", None, ("dispatch:http_403",))
+    assert (len(desk.submits), paused(desk)) == (work + 1, False)
+    assert desk.last["text"] == (
+        f"The agent is no longer paused.\n{words}Too old to submit: 1 bid."
+    )
+
+
+def test_resume_says_when_nothing_waits(desk: Desk) -> None:
+    assert resume(desk) == Decided("tap_resumed")
+    assert desk.last["text"].endswith("\nNo approved bids are waiting.")
+
+
+def test_resume_counts_even_if_the_approved_bids_cannot_be_read(desk: Desk) -> None:
+    approved_drafts(desk)
+    desk.prepare("REVOKE SELECT ON approvals FROM fa_approver")
+    assert resume(desk) == Decided("tap_resumed", None, ("submits:store:42501",))
+    assert (paused(desk), desk.submits) == (False, [])
+    assert "could not be read" in desk.last["text"]
+
+
+@pytest.mark.parametrize("submits_on", [False])
+def test_resume_says_when_submits_are_off(desk: Desk) -> None:
+    approved_drafts(desk)
     # The confirmation is gone from the chat, so the answer comes as a new message.
     desk.telegram.queue("editMessageText", REFUSED)
-    desk.tap(desk.button("Resume"))
+    assert resume(desk) == Decided("tap_resumed")
     assert desk.methods()[-1] == "sendMessage"
-    assert "Submits are switched off" in desk.last["text"]
+    assert "Submitting is switched off" in desk.last["text"]
     assert desk.submits == []
+
+
+def test_no_message_is_sent_twice(desk: Desk) -> None:
+    """Neither a new one, nor one beside an edit that may show already."""
+    desk.telegram.queue("sendMessage", UNCLEAR)
+    failed = desk.send(kind="message", text="/status")
+    assert failed == Decided("command_status", None, ("message:http_502",))
+    assert desk.methods() == ["sendMessage"]
+    desk.telegram.queue("editMessageText", *[UNCLEAR] * 3)
+    assert resume(desk) == Decided("tap_resumed", None, ("message:http_502",))
+    assert desk.methods() == ["sendMessage"] * 2 + ["editMessageText"] * 3
+    # Each event reports only its own faults.
+    assert desk.send(kind="message", text="/status") == Decided("command_status")
 
 
 def test_status_and_anything_else_change_nothing(desk: Desk) -> None:

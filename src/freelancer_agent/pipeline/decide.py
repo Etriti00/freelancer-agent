@@ -3,8 +3,8 @@
 What the owner decides is stored first, in one transaction; only then is Telegram told.
 So a failure on the way to Telegram never undoes a decision, and a repeated delivery of
 the event does nothing. What such a failure leaves behind the next hourly run repairs:
-it shows a card again that has no working button, and starts the submit of an approved
-draft that nobody started.
+it shows a card again that has no working button or whose question nobody can answer, and
+starts the submit of an approved draft that nobody started.
 
 Message ids from the event are used only after a valid button was tapped. For anything
 else they prove nothing, since whoever can start the workflow can write them.
@@ -55,7 +55,17 @@ DRAFT_CHANGED: Final = "This draft changed, use the latest card."
 SWITCH_OUTDATED: Final = "That button no longer works. Send /pause or /resume again."
 ANSWER_OUTDATED: Final = "That question is closed. Use the buttons of the latest card."
 NOT_A_QUESTION: Final = "That message takes no answer. Use the buttons of a card."
-_CARD_LATER: Final = "The card could not be updated"
+_OLD_BUTTONS: Final = "The card may not show it, but its buttons no longer work."
+_SAVED: Final = "Your change is saved."
+_NEW_CARD: Final = (
+    f"{_SAVED} The card may not show it, and its buttons no longer work."
+    " A new card comes with the next hourly run, and needs your approval again."
+)
+_NO_CARD: Final = (
+    f"{_SAVED} But it cannot be shown on a card."
+    " The next hourly run closes this draft and tells you why."
+)
+_NOT_READ: Final = "Approved bids could not be read. The next hourly run submits them."
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +76,8 @@ class Decided:
     approved_draft: str | None = None
     # Codes of what the owner could not be told or shown.
     faults: tuple[str, ...] = ()
+    # Why the card does not show what it should, for the log. The owner was told.
+    card_problem: str | None = None
 
 
 class Decider:
@@ -92,9 +104,10 @@ class Decider:
         self._start_submit = start_submit
         self._sleep = sleep
         self._faults: list[str] = []
+        self._card_problem: str | None = None
 
     def handle(self, event: Event) -> Decided:
-        self._faults = []
+        self._faults, self._card_problem = [], None
         approved: str | None = None
         match event:
             case TapEvent():
@@ -120,7 +133,7 @@ class Decider:
                 outcome = "nothing_to_do"
             case _:
                 assert_never(event)
-        return Decided(outcome, approved, tuple(self._faults))
+        return Decided(outcome, approved, tuple(self._faults), self._card_problem)
 
     def _after_tap(self, tapped: Tapped, message_id: int) -> None:
         match tapped.result:
@@ -144,41 +157,46 @@ class Decider:
 
     def _close(self, tapped: Tapped, note: StatusNote) -> None:
         draft_id = _known(tapped.draft_id)
-        code = self._card(lambda: self._cards.close(draft_id, note), CardResult.CLOSED)
-        if code is not None:
-            self._say(f"{note.value}. {_CARD_LATER}, its buttons no longer work.")
+        if self._card(lambda: self._cards.close(draft_id, note)) is not CardResult.CLOSED:
+            self._say(f"{note.value}. {_OLD_BUTTONS}")
 
     def _ask(self, tapped: Tapped) -> None:
         prompt_id, draft_id = _known(tapped.prompt_id), _known(tapped.draft_id)
-        current = self._repo.bid(draft_id, tapped.rev or 0)
-        if current is None:  # It expired or changed in this very moment.
-            self._say(DRAFT_CHANGED)
-            return
-        prompt = edit_prompt(Action(tapped.result.value), current)
-        sent = self._attempt(lambda: self._telegram.ask(prompt), repeatable=False)
-        if isinstance(sent, Failure):
-            self._repo.prompt_not_sent(prompt_id)
-            self._faults.append(f"prompt:{sent.error.code}")
-            return
-        self._repo.prompt_sent(prompt_id, sent)
+        try:
+            current = self._repo.bid(draft_id, _known(tapped.rev))
+            if current is None:  # It expired or changed in this very moment.
+                self._say(DRAFT_CHANGED)
+                return
+            prompt = edit_prompt(Action(tapped.result.value), current)
+            sent = self._attempt(lambda: self._telegram.ask(prompt), repeatable=False)
+            if isinstance(sent, Failure):
+                self._faults.append(f"prompt:{sent.error.code}")
+                self._repo.prompt_not_sent(prompt_id)
+            else:
+                self._repo.prompt_sent(prompt_id, sent)
+        except StoreError as error:
+            # A question without a message brings the card back after a while.
+            self._faults.append(f"prompt:store:{error.sqlstate}")
 
     def _start_submits(self) -> str:
         if self._start_submit is None:
-            return "Submits are switched off, so approved bids go on waiting."
-        started = lapsed = 0
-        for draft in self._repo.open_bid_drafts(self._draft_ttl):
-            if draft.status is not DraftStatus.APPROVED:
-                continue
-            if draft.lapsed:
-                lapsed += 1
-                continue
+            return "Submitting is switched off, so approved bids keep waiting."
+        try:
+            drafts = self._repo.open_bid_drafts(self._draft_ttl)
+        except StoreError as error:
+            self._faults.append(f"submits:store:{error.sqlstate}")
+            return _NOT_READ
+        approved = [draft for draft in drafts if draft.status is DraftStatus.APPROVED]
+        valid = [draft for draft in approved if not draft.lapsed]
+        started = 0
+        for draft in valid:
             code = self._start_submit(draft.draft_id)
             if code is not None:
                 # The others would fail the same way; the next hourly run starts them.
                 self._faults.append(f"dispatch:{code}")
                 break
             started += 1
-        return f"Submits started: {started}. Too old to submit: {lapsed}."
+        return _submits_text(started, len(valid) - started, len(approved) - len(valid))
 
     def _answer(self, event: ReplyEvent) -> AnswerResult:
         def edit(action: Action, current: BidRevision) -> BidRevision | EditRefusal:
@@ -197,10 +215,7 @@ class Decider:
         )
         match done.result:
             case AnswerResult.EDITED:
-                draft_id = _known(done.draft_id)
-                code = self._card(lambda: self._cards.redraw(draft_id), CardResult.RERENDERED)
-                if code is not None:
-                    self._say(f"Saved. {_CARD_LATER}, a new one comes with the next hourly run.")
+                self._redraw(_known(done.current))
             case AnswerResult.REFUSED:
                 if done.refusal is None or done.current is None:
                     raise ValueError("a refused answer names its reason")
@@ -215,27 +230,54 @@ class Decider:
                 assert_never(done.result)
         return done.result
 
-    def _command(self, command: Command) -> None:
-        if command is Command.STATUS:
-            self._send(status_card(self._repo.status(), datetime.now(UTC)))
+    def _redraw(self, new: BidRevision) -> None:
+        shown = self._card(lambda: self._cards.redraw(new.draft_id))
+        if shown is CardResult.RERENDERED:
             return
-        switch = Switch.PAUSE if command is Command.PAUSE else Switch.RESUME
+        if shown is CardResult.SKIPPED:
+            self._say(_NO_CARD)
+            return
+        try:
+            waits = self._repo.bid(new.draft_id, new.rev) is not None
+        except StoreError:
+            waits = True  # Stored a moment ago, so this is almost certain.
+        # Only a draft that still waits gets a new card.
+        self._say(_NEW_CARD if waits else f"{_SAVED} {DRAFT_CHANGED}")
+
+    def _command(self, command: Command) -> None:
+        match command:
+            case Command.STATUS:
+                self._send(status_card(self._repo.status(), datetime.now(UTC)))
+            case Command.PAUSE:
+                self._offer(Switch.PAUSE)
+            case Command.RESUME:
+                self._offer(Switch.RESUME)
+            case _:
+                assert_never(command)
+
+    def _offer(self, switch: Switch) -> None:
         raw, digest = mint_token()
         self._repo.offer_switch(switch.value, digest, self._run_id)
         self._send(confirmation(switch, raw))
 
-    def _card(self, step: Callable[[], CardOutcome], wanted: CardResult) -> str | None:
-        """Update the card; a code if it does not show what it should. The decision is
-        stored already, so not even the database may stop what follows."""
+    def _card(self, step: Callable[[], CardOutcome]) -> CardResult:
+        """Update the card. The decision is stored already, so not even the database may
+        stop what follows."""
         try:
             shown = step()
         except StoreError as error:
-            return f"store:{error.sqlstate}"
-        return None if shown.result is wanted else shown.result.value
+            shown = CardOutcome("", CardResult.STORE_FAILED, error.sqlstate)
+        if shown.result not in {CardResult.CLOSED, CardResult.RERENDERED}:
+            self._card_problem = ":".join(filter(None, (shown.result.value, shown.detail)))
+        return shown.result
 
     def _replace(self, message_id: int, card: Card) -> None:
         edited = self._attempt(lambda: self._telegram.edit_card(message_id, card), repeatable=True)
-        if isinstance(edited, Failure):
+        if not isinstance(edited, Failure):
+            return
+        if edited.uncertain:  # It may show already, and a second message would confuse.
+            self._faults.append(f"message:{edited.error.code}")
+        else:
             self._send(card)
 
     def _say(self, text: str) -> None:
@@ -250,7 +292,22 @@ class Decider:
         return attempt(call, repeatable=repeatable, sleep=self._sleep)
 
 
-def _known(value: str | None) -> str:
+def _submits_text(started: int, left: int, lapsed: int) -> str:
+    lines: list[str] = []
+    if started:
+        lines.append(f"Submit started for {_bids(started)}.")
+    if left:
+        lines.append(f"Submit not started for {_bids(left)}. The next hourly run tries again.")
+    if lapsed:
+        lines.append(f"Too old to submit: {_bids(lapsed)}.")
+    return "\n".join(lines) or "No approved bids are waiting."
+
+
+def _bids(count: int) -> str:
+    return "1 bid" if count == 1 else f"{count} bids"
+
+
+def _known[T](value: T | None) -> T:
     if value is None:
-        raise ValueError("the decision names no draft or prompt")
+        raise ValueError("the decision lacks what its result needs")
     return value
