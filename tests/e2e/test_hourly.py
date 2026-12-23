@@ -236,6 +236,8 @@ class TestOutages:
         assert not world.run().no_drafts
         world.api.success(BIDS, {"bids": []})
         assert not world.run().no_drafts
+        # Until it was allowed to draft for all of the 48 hours.
+        assert not world.run(now=datetime.now(UTC) + timedelta(hours=30)).no_drafts
         later = datetime.now(UTC) + timedelta(hours=49)
         world.admin.execute(
             "INSERT INTO runs (kind, outcome, started_at) VALUES ('hourly', 'ok', %s)",

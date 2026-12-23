@@ -794,8 +794,9 @@ class Repository:
     def drafting_stalled(self, since: datetime) -> bool:
         """Whether good runs go back to before ``since`` and none drafted after it.
 
-        One of them must be from the day after ``since``: after a long pause there was
-        no search that could have found anything.
+        One of them must be from the week before ``since`` and one from the day after it,
+        so no search is no stall. The runs between are not looked at: when a pause of a
+        few days ends, up to a day of it can count as time without a draft.
         """
         _require_aware(since, "since")
         row = self._run(
