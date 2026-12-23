@@ -17,6 +17,7 @@ import yaml
 
 from freelancer_agent.runner.__main__ import main
 from freelancer_agent.telegram.render import TEST_NOTICE
+from tests.e2e.test_hourly import two_days_of_runs
 from tests.e2e.test_pipeline_propose import ANALYST, CRITIC, GENERATOR, TRIAGE, path, rating
 from tests.fixtures.drafts import insert_open_draft
 from tests.fixtures.freelancer_stub import project_json, self_json
@@ -235,7 +236,7 @@ def test_the_budget_alert_is_sent_once_even_if_that_cannot_be_noted(
 def test_two_days_without_a_draft_are_told_once(world: World, inside: Inside) -> None:
     world.post()
     assert (inside()[0], world.cards()) == (0, [])
-    world.admin.execute("UPDATE runs SET started_at = now() - interval '49 hours'")
+    two_days_of_runs(world)
     assert [inside()[0] for _ in range(2)] == [0, 0]
     (alert,) = world.cards()
     assert alert["text"].startswith("No new draft for 48 hours")

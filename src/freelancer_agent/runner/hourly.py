@@ -39,6 +39,7 @@ OK: Final = "ok"
 FAILED: Final = "failed"
 _BUDGET_REACHED: Final = "budget_reached"
 _NO_DRAFTS: Final = "no_drafts"
+_NOT_ALLOWED: Final = "drafting_not_allowed"
 # Good runs that never find anything can mean that the search itself went stale.
 STALLED_AFTER: Final = timedelta(hours=48)
 _TOKEN_REFUSED: Final = frozenset({"401", "403"})
@@ -188,6 +189,8 @@ def _steps(
         drafted_today=repo.drafts_created_since(local_day_start(now, config)),
     )
     slots = drafting_slots(budget, config.caps)
+    if slots == 0:
+        repo.record_audit(_NOT_ALLOWED)
     Proposer(repo, parts.reader, parts.llm, config).run(
         found.candidates,
         allowance.already_bid,
@@ -199,9 +202,9 @@ def _steps(
     progress.budget_reached = progress.proposed.budget_reached and not _told_today(
         repo, _BUDGET_REACHED, now
     )
-    # Without a free bid there is a known reason, so that is no sign of a fault.
+    # Days without a free bid are normal, so all 48 hours must have allowed a draft.
     progress.no_drafts = (
-        slots > 0
+        not repo.recorded_since(_NOT_ALLOWED, now - STALLED_AFTER, {})
         and repo.drafting_stalled(now - STALLED_AFTER)
         and not _told_today(repo, _NO_DRAFTS, now)
     )

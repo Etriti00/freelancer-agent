@@ -183,7 +183,7 @@ class TestOutages:
         world.post()
         # The first runs ever prove nothing.
         assert [world.run().no_drafts for _ in range(2)] == [False, False]
-        world.admin.execute("UPDATE runs SET started_at = now() - interval '49 hours'")
+        two_days_of_runs(world)
         assert [world.run(told=told).no_drafts for told in (False, True, True)] == [
             True,
             True,
@@ -198,14 +198,23 @@ class TestOutages:
             ("UPDATE drafts SET source = 'mcp'", True),
             ("UPDATE runs SET outcome = 'failed'", False),
             ("UPDATE runs SET kind = 'reconcile'", False),
+            # After a pause, or when the agent was off for a long time.
+            ("UPDATE runs SET started_at = now() - interval '49 hours'", False),
+            (
+                "UPDATE runs SET started_at = started_at + interval '10 hours'"
+                " WHERE started_at > now() - interval '31 hours'",
+                False,
+            ),
+            ("UPDATE runs SET started_at = started_at + interval '2 hours'", False),
+            ("UPDATE runs SET started_at = started_at - interval '8 days'", False),
         ],
     )
-    def test_only_good_runs_without_an_own_draft_are_a_stall(
+    def test_only_days_of_good_runs_without_an_own_draft_are_a_stall(
         self, world: World, change: LiteralString, stalled: bool
     ) -> None:
         world.post(1)
         assert not world.run().no_drafts
-        world.admin.execute("UPDATE runs SET started_at = now() - interval '49 hours'")
+        two_days_of_runs(world)
         world.admin.execute("UPDATE drafts SET status = 'rejected'")
         if "UPDATE runs" in change:
             world.admin.execute("UPDATE drafts SET created_at = now() - interval '49 hours'")
@@ -213,14 +222,42 @@ class TestOutages:
         world.post()
         assert world.run().no_drafts == stalled
 
-    def test_no_bids_left_is_no_stall(self, world: World) -> None:
+    def test_a_bid_that_was_just_freed_is_no_stall(self, world: World) -> None:
         world.post()
         world.run()
-        world.admin.execute("UPDATE runs SET started_at = now() - interval '49 hours'")
+        two_days_of_runs(world)
         fresh = {"time_submitted": int(datetime.now(UTC).timestamp())}
         # Five of six spent, and the last one is the reserve.
         world.api.success(BIDS, {"bids": [bid_json(100 + n) | fresh for n in range(5)]})
         assert not world.run().no_drafts
+        world.api.success(BIDS, {"bids": []})
+        assert not world.run().no_drafts
+        later = datetime.now(UTC) + timedelta(hours=49)
+        world.admin.execute(
+            "INSERT INTO runs (kind, outcome, started_at) VALUES ('hourly', 'ok', %s)",
+            (later - timedelta(hours=30),),
+        )
+        assert world.run(now=later).no_drafts
+
+    def test_a_stall_and_a_used_up_budget_are_each_told_once(self, world: World) -> None:
+        world.post(1)
+        assert world.run(budget=1).budget_reached
+        two_days_of_runs(world)
+        runs = [world.run(budget=1) for _ in range(2)]
+        assert [(run.budget_reached, run.no_drafts) for run in runs] == [
+            (False, True),
+            (False, False),
+        ]
+
+    def test_both_alerts_of_one_run_are_remembered(self, world: World) -> None:
+        world.post(1)
+        world.run(budget=1, told=False)
+        two_days_of_runs(world)
+        runs = [world.run(budget=1) for _ in range(2)]
+        assert [(run.budget_reached, run.no_drafts) for run in runs] == [
+            (True, True),
+            (False, False),
+        ]
 
     def test_the_budget_alert_follows_the_day_of_the_budget(self, world: World) -> None:
         """The first is for a run before midnight UTC and only written down after it; in
@@ -459,3 +496,12 @@ class TestGate:
             assert gate_closed(repo, make_config(), night) == "outside_active_hours"
             world.admin.execute("UPDATE runtime_state SET paused = true")
             assert gate_closed(repo, make_config(), noon) == "paused"
+
+
+def two_days_of_runs(world: World) -> None:
+    """Let the runs so far be 49 hours old, with another good one 30 hours ago."""
+    world.admin.execute("UPDATE runs SET started_at = now() - interval '49 hours'")
+    world.admin.execute(
+        "INSERT INTO runs (kind, outcome, started_at)"
+        " VALUES ('hourly', 'ok', now() - interval '30 hours')"
+    )
