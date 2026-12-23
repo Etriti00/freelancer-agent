@@ -1,0 +1,63 @@
+name: hourly
+
+# Finds projects, writes drafts and shows them to the owner. It is off until the
+# variable AGENT_ENABLED is "true", and a dry run until DRY_RUN is "false".
+on:
+  schedule:
+    # Covers 07:00 to 23:00 in Belgrade in summer and winter; the run itself checks the
+    # active hours. Not on the hour, when GitHub delays or drops the most runs.
+    - cron: "17 5-22 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+# Two runs at once could spend the same allowance twice. Of several that wait, GitHub
+# keeps the newest; it finds everything the others would have found.
+concurrency:
+  group: hourly
+  cancel-in-progress: false
+
+jobs:
+  run:
+    # Without the switch no machine is started, so nothing is billed either.
+    if: github.ref == 'refs/heads/main' && vars.AGENT_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: runner
+    # Above the limit of the run step, so that the last step can still tell the owner.
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: write # Starts the submit run of an approved draft.
+    env:
+      FA_OWNER_CHAT_ID: ${{ vars.FA_OWNER_CHAT_ID }}
+      FA_TELEGRAM_BOT_TOKEN: ${{ secrets.FA_TELEGRAM_BOT_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: false # A cache could be filled by another workflow.
+      - name: Install
+        timeout-minutes: 5
+        run: uv sync --frozen --no-dev
+      - name: Run
+        id: run
+        # The drafting stage ends within 18 minutes; the rest is reading and cards.
+        timeout-minutes: 30
+        env:
+          AGENT_ENABLED: ${{ vars.AGENT_ENABLED }}
+          SUBMIT_ENABLED: ${{ vars.SUBMIT_ENABLED }}
+          DRY_RUN: ${{ vars.DRY_RUN }}
+          FA_DATABASE_URL: ${{ secrets.FA_DATABASE_URL }}
+          FA_FREELANCER_TOKEN: ${{ secrets.FA_FREELANCER_TOKEN }}
+          FA_ANTHROPIC_API_KEY: ${{ secrets.FA_ANTHROPIC_API_KEY }}
+          FA_OPENAI_API_KEY: ${{ secrets.FA_OPENAI_API_KEY }}
+          FA_GEMINI_API_KEY: ${{ secrets.FA_GEMINI_API_KEY }}
+          FA_HEARTBEAT_URL: ${{ secrets.FA_HEARTBEAT_URL }}
+          FA_GITHUB_TOKEN: ${{ github.token }}
+        run: uv run --no-sync python -m freelancer_agent.runner hourly
+      - name: Tell the owner
+        if: (failure() || cancelled()) && steps.run.outputs.alerted != 'true'
+        timeout-minutes: 2
+        run: uv run --no-sync python -m freelancer_agent.runner failed
