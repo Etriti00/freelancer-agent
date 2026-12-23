@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import LiteralString
 
+import psycopg
 import pytest
 
 from freelancer_agent.domain.owner_edits import (
@@ -18,7 +21,20 @@ from freelancer_agent.domain.owner_edits import (
 from freelancer_agent.store.decisions import Answer, AnswerResult, DecisionRepository, TapResult
 from freelancer_agent.store.repository import StoreError
 from freelancer_agent.telegram.render import Action
-from tests.e2e.test_store_decisions import CHAT, Conn, as_owner, card, rows, tap, unused
+from tests.e2e.test_store_decisions import (
+    CHAT,
+    Conn,
+    approver_login,
+    as_owner,
+    card,
+    rows,
+    tap,
+    unused,
+)
+from tests.fixtures.drafts import insert_open_draft
+from tests.fixtures.hourly_world import World, server, world
+
+__all__ = ["server", "world"]
 
 PROMPT = 900
 TEXT = "I have built scrapers like this one and can start today. " * 5 + "Shall we talk?"
@@ -219,3 +235,44 @@ def test_an_impossible_id_is_refused(name: str) -> None:
     make = partial(answer, **{name: 0})
     with pytest.raises(ValueError, match="positive"):
         make()
+
+
+@pytest.mark.parametrize(
+    ("second", "result"), [(2, AnswerResult.DUPLICATE), (3, AnswerResult.OUTDATED)]
+)
+def test_two_answers_at_once_make_one_revision(
+    world: World, second: int, result: AnswerResult
+) -> None:
+    """The same delivery twice, or two answers; each from a job of its own."""
+    approver = approver_login(world)
+    with world.admin.transaction():
+        draft_id = insert_open_draft(world.admin, 1, "awaiting_approval")
+        world.admin.execute(
+            "INSERT INTO pending_prompts (chat_id, prompt_message_id, draft_id, rev, action,"
+            " expires_at) VALUES (%s, %s, %s, 1, 'edit_price', now() + interval '1 hour')",
+            (CHAT, PROMPT, draft_id),
+        )
+
+    def send(update_id: int) -> AnswerResult:
+        with psycopg.connect(approver, autocommit=True) as db:
+            typed = edit(str(200 + update_id))
+            return DecisionRepository(db).apply_answer(answer(update_id), typed).result
+
+    waiting = (
+        "SELECT count(*) FROM pg_stat_activity"
+        " WHERE usename = 'approver' AND wait_event_type = 'Lock'"
+    )
+    with ThreadPoolExecutor(2) as pool:
+        with world.admin.transaction():
+            world.admin.execute("SELECT 1 FROM drafts FOR UPDATE")
+            sent = [pool.submit(send, 2), pool.submit(send, second)]
+            deadline = time.monotonic() + 15
+            while rows(world.admin, waiting) != [(2,)]:
+                assert time.monotonic() < deadline, "both answers should wait for the draft"
+                # The view is a snapshot, kept until the transaction ends or this.
+                world.admin.execute("SELECT pg_stat_clear_snapshot()")
+                time.sleep(0.02)
+        results = {one.result() for one in sent}
+    assert results == {AnswerResult.EDITED, result}
+    assert rows(world.admin, "SELECT count(*), max(rev) FROM draft_revisions") == [(2, 2)]
+    assert rows(world.admin, "SELECT count(*) FROM telegram_updates") == [(1,)]
