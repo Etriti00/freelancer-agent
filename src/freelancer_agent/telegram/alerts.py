@@ -92,8 +92,9 @@ def event_alert(code: str, run_url: str | None) -> Card:
     if not _CODE.fullmatch(code):
         raise ValueError("a failure must be a short code")
     return _with_link(
-        f"Your last tap or message was not finished: {code}\n"
-        "Check the latest card, or send /status.",
+        f"A tap or message was not finished: {code}\n"
+        "It may not be saved. Send /status to check."
+        " If the card still has buttons, you can tap again.",
         run_url,
     )
 
@@ -101,7 +102,11 @@ def event_alert(code: str, run_url: str | None) -> Card:
 def rejected_actor_alert(actor: str, run_url: str | None) -> Card:
     """Somebody else than the Worker started the decide job. Nothing was done."""
     known = actor if ACTOR.fullmatch(actor) else "an unknown account"
-    return _with_link(f"Rejected workflow dispatch from {known}", run_url)
+    return _with_link(
+        f"A job was started by {known}, not by the Telegram relay, so it was stopped.\n"
+        "Nothing was done. If this was not you, rotate your GitHub tokens.",
+        run_url,
+    )
 
 
 def _with_link(text: str, run_url: str | None) -> Card:

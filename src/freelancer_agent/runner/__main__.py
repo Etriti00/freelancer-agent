@@ -212,11 +212,15 @@ def telegram_event(env: Mapping[str, str]) -> int:
     relay = env.get("RELAY_ACTOR", "")
     if not ACTOR.fullmatch(relay):
         raise ConfigError("RELAY_ACTOR must be the GitHub login of the Worker's identity")
+    # The laptop's token acts as the owner, and every workflow has the other identity.
+    owner = (contact.repository or "").partition("/")[0]
+    if relay.lower() in {owner.lower(), "github-actions[bot]"}:
+        raise ConfigError("RELAY_ACTOR must be an identity that only the Worker has")
     # A run started again keeps its first actor; only the second name tells who did that.
     for name in ("GITHUB_ACTOR", "GITHUB_TRIGGERING_ACTOR"):
         actor = env.get(name, "")
         if actor != relay:
-            return _reject_actor(env, contact, actor)
+            return _reject_actor(env, contact, name, actor)
     _check_output(env)
     submits_allowed = (
         _switch(env, "AGENT_ENABLED", default=False)
@@ -266,14 +270,18 @@ def _decide(
         ).handle(event)
 
 
-def _reject_actor(env: Mapping[str, str], contact: Contact, actor: str) -> int:
+def _reject_actor(env: Mapping[str, str], contact: Contact, name: str, actor: str) -> int:
     """Whoever holds some token of this repository can start the workflow, but only the
     Worker may (spec section 8). Nothing of the event is read."""
     log(_LOG, "rejected_actor", github_run_id=contact.run_id)
     # The owner first: without the database there would be neither.
     _send(env, _telegram(contact), rejected_actor_alert(actor, contact.run_url))
     with connect(require_secret("database_url")) as connection:
-        details: dict[str, object] = {"github_run_id": contact.run_id}
+        # Whoever holds a token can delete the run, but not this entry.
+        details: dict[str, object] = {"github_run_id": contact.run_id, "checked": name}
+        if ACTOR.fullmatch(actor):
+            login = actor.removesuffix("[bot]")
+            details |= {"login": login, "is_app": login != actor}
         Repository(connection).record_audit("rejected_actor", details=details)
     return FAILURE
 

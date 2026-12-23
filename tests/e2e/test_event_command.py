@@ -123,12 +123,15 @@ def test_only_the_worker_may_start_the_job(
     code, printed = inside("telegram_event", **given)
     assert (code, events(printed)) == (1, [{"event": "rejected_actor"}])
     assert world.cards()[-1]["text"] == (
-        f"Rejected workflow dispatch from laptop-owner\nRun: {RUN_LINK}"
+        "A job was started by laptop-owner, not by the Telegram relay, so it was stopped.\n"
+        "Nothing was done. If this was not you, rotate your GitHub tokens.\n"
+        f"Run: {RUN_LINK}"
     )
     assert world.rows(NOTHING) == [(0, 0)]
     assert world.drafts() == [(1, "awaiting_approval")]
     noted = "SELECT actor, details FROM audit_log WHERE event = 'rejected_actor'"
-    assert world.rows(noted) == [("owner", {"github_run_id": 77})]
+    entry = {"github_run_id": 77, "checked": name, "login": "laptop-owner", "is_app": False}
+    assert world.rows(noted) == [("owner", entry)]
 
 
 @pytest.mark.parametrize("name", ["GITHUB_ACTOR", "GITHUB_TRIGGERING_ACTOR"])
@@ -138,7 +141,16 @@ def test_a_missing_or_strange_actor_is_refused_and_never_repeated(
 ) -> None:
     code, _ = inside("telegram_event", **(settings(world, event()) | {name: actor}))
     assert code == 1
-    assert world.cards()[-1]["text"].startswith("Rejected workflow dispatch from an unknown")
+    assert world.cards()[-1]["text"].startswith("A job was started by an unknown account, not")
+    noted = "SELECT details FROM audit_log WHERE event = 'rejected_actor'"
+    assert world.rows(noted) == [({"github_run_id": 77, "checked": name},)]
+
+
+def test_a_refused_app_is_recorded_as_one(world: World, inside: Inside) -> None:
+    given = settings(world, event(), GITHUB_ACTOR="other-app[bot]")
+    assert inside("telegram_event", **given)[0] == 1
+    noted = "SELECT details->>'login', details->'is_app' FROM audit_log"
+    assert world.rows(noted) == [("other-app", True)]
 
 
 def test_the_owner_hears_of_a_forged_actor_without_the_database(
@@ -182,8 +194,10 @@ def test_an_event_that_is_lost_is_reported(
     assert "secret-" not in printed
     assert events(printed)[-1] == {"event": "event_fault", "code": code}
     assert world.cards()[-1]["text"] == (
-        f"Your last tap or message was not finished: {code}\n"
-        f"Check the latest card, or send /status.\nRun: {RUN_LINK}"
+        f"A tap or message was not finished: {code}\n"
+        "It may not be saved. Send /status to check."
+        " If the card still has buttons, you can tap again.\n"
+        f"Run: {RUN_LINK}"
     )
 
 
@@ -237,6 +251,14 @@ def test_a_question_that_was_not_sent_fails_the_job(world: World, inside: Inside
     [
         {"RELAY_ACTOR": None},
         {"RELAY_ACTOR": "not a login"},
+        # Identities that others than the Worker have too: the owner of the repository
+        # owner/repo, whose laptop may start workflows, and every workflow.
+        {"RELAY_ACTOR": "Owner", "GITHUB_ACTOR": "Owner", "GITHUB_TRIGGERING_ACTOR": "Owner"},
+        {
+            "RELAY_ACTOR": "github-actions[bot]",
+            "GITHUB_ACTOR": "github-actions[bot]",
+            "GITHUB_TRIGGERING_ACTOR": "github-actions[bot]",
+        },
         {"GITHUB_RUN_ID": None},
         {"SUBMIT_ENABLED": "yes"},
         {"FA_TELEGRAM_BOT_TOKEN": None},
