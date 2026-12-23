@@ -69,13 +69,6 @@ class DecisionRepository(Repository):
         return self._run("apply a tap", lambda: self._apply(tap))
 
     def _apply(self, tap: Tap) -> Tapped:
-        seen = self._db.execute(
-            "INSERT INTO telegram_updates (update_id, kind) VALUES (%s, 'callback')"
-            " ON CONFLICT DO NOTHING",
-            (tap.update_id,),
-        ).rowcount
-        if seen != 1:
-            return Tapped(TapResult.DUPLICATE)
         token = self._db.execute(
             "SELECT draft_id::text, action FROM approval_tokens WHERE token_hash = %s",
             (tap.token_hash,),
@@ -83,6 +76,15 @@ class DecisionRepository(Repository):
         if token is None:
             self._note("tap_unknown_token", tap, None)
             return Tapped(TapResult.UNKNOWN_TOKEN)
+        # Only now: update ids count up, so a forged event could otherwise use up the
+        # id of the owner's next tap, which would then be taken for a repetition.
+        seen = self._db.execute(
+            "INSERT INTO telegram_updates (update_id, kind) VALUES (%s, 'callback')"
+            " ON CONFLICT DO NOTHING",
+            (tap.update_id,),
+        ).rowcount
+        if seen != 1:
+            return Tapped(TapResult.DUPLICATE)
         draft_id, action = token
         if draft_id is None:
             return self._switch(tap, action)

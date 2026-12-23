@@ -132,6 +132,19 @@ def test_a_forged_token_is_noted_and_changes_nothing(db: Conn, repo: DecisionRep
     assert rows(db, noted) == [(1,)]
 
 
+def test_a_forged_event_cannot_use_up_the_number_of_a_real_one(
+    db: Conn, repo: DecisionRepository
+) -> None:
+    """The numbers count up, so whoever forges one knows those of the next taps."""
+    _, hashes = card(db)
+    pause = command(db, "pause", "1" * 64)
+    for update_id in (5, 6):
+        assert repo.apply_tap(tap("0" * 64, update_id)).result == TapResult.UNKNOWN_TOKEN
+    assert rows(db, "SELECT * FROM telegram_updates") == []
+    assert repo.apply_tap(tap(hashes[Action.APPROVE], 5)).result == TapResult.APPROVED
+    assert repo.apply_tap(tap(pause, 6)).result == TapResult.PAUSED
+
+
 @pytest.mark.parametrize(
     "change",
     [
