@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, Valida
 
 from freelancer_agent.config import ConfigError
 from freelancer_agent.llm.transport import isolated_transport
+from freelancer_agent.telegram.prompts import Prompt
 from freelancer_agent.telegram.render import Card
 
 API_BASE_URL = "https://api.telegram.org"
@@ -110,6 +111,20 @@ class TelegramClient:
     def send_card(self, card: Card) -> int:
         """Send ``card`` to the owner; returns the new message id."""
         message = self._call("sendMessage", {"chat_id": self._chat_id, **_content(card)})
+        return message.message_id
+
+    def ask(self, prompt: Prompt) -> int:
+        """Ask the owner something they answer by replying; returns the message id."""
+        markup = {"force_reply": True, "input_field_placeholder": prompt.example}
+        message = self._call(
+            "sendMessage",
+            {
+                "chat_id": self._chat_id,
+                "text": prompt.text,
+                "link_preview_options": {"is_disabled": True},
+                "reply_markup": markup,
+            },
+        )
         return message.message_id
 
     def edit_card(self, message_id: int, card: Card) -> None:

@@ -6,6 +6,7 @@ import pytest
 
 from freelancer_agent.config import ConfigError
 from freelancer_agent.telegram.client import TelegramClient, TelegramError
+from freelancer_agent.telegram.prompts import Prompt
 from freelancer_agent.telegram.render import Card
 from tests.fixtures.telegram_stub import (
     BOT_TOKEN,
@@ -56,6 +57,19 @@ class TestSending:
         }
         assert "parse_mode" not in call.body
         assert message_id == 101
+
+    def test_a_question_opens_a_reply_to_it(self, telegram_stub: StubTelegram) -> None:
+        assert client(telegram_stub).ask(Prompt("New price?", "450 7")) == 101
+        (call,) = telegram_stub.calls
+        assert (call.method, call.body) == (
+            "sendMessage",
+            {
+                "chat_id": OWNER_CHAT_ID,
+                "text": "New price?",
+                "link_preview_options": {"is_disabled": True},
+                "reply_markup": {"force_reply": True, "input_field_placeholder": "450 7"},
+            },
+        )
 
     def test_an_edit_without_buttons_removes_the_keyboard(
         self, telegram_stub: StubTelegram
