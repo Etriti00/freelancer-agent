@@ -739,7 +739,7 @@ class TestCards:
         as_role(db, "fa_drafter")
         with pytest.raises(DraftNotAwaitingError):
             repo.replace_card_tokens(created.draft_id, 1, created.content_hash, hashes().items())
-        assert repo.record_card_message(created.draft_id, 1, 424242, 9001) is False
+        assert repo.record_card_message(created.draft_id, 1, 424242, 9001, ()) is False
 
     def test_a_minted_set_is_what_the_store_takes(self, repo: Repository, db: Conn) -> None:
         stored = project()
@@ -808,7 +808,7 @@ class TestCards:
         stored = project()
         repo.upsert_project(stored)
         created = repo.create_bid_draft(bid_draft(stored))
-        assert repo.record_card_message(created.draft_id, 1, 424242, 9001)
+        assert repo.record_card_message(created.draft_id, 1, 424242, 9001, ())
         repo.replace_card_tokens(created.draft_id, 1, created.content_hash, hashes("b").items())
         assert one(db, SENT, (created.draft_id,)) == (424242, None)
         set_status(db, created.draft_id, "rejected")
@@ -821,19 +821,19 @@ class TestCards:
         stored = project()
         repo.upsert_project(stored)
         created = repo.create_bid_draft(bid_draft(stored))
-        assert repo.record_card_message(created.draft_id, 2, 424242, 9001) is False
-        assert repo.record_card_message(created.draft_id, 1, 424242, 9001) is True
+        assert repo.record_card_message(created.draft_id, 2, 424242, 9001, ()) is False
+        assert repo.record_card_message(created.draft_id, 1, 424242, 9001, ()) is True
         assert one(
             db,
             "SELECT telegram_chat_id, telegram_message_id FROM drafts WHERE id = %s",
             (created.draft_id,),
         ) == (424242, 9001)
         unknown = "01900000-0000-7000-8000-000000000000"
-        assert repo.record_card_message(unknown, 1, 424242, 9003) is False
+        assert repo.record_card_message(unknown, 1, 424242, 9003, ()) is False
         set_status(db, created.draft_id, "rejected")
-        assert repo.record_card_message(created.draft_id, 1, 424242, 9002) is False
+        assert repo.record_card_message(created.draft_id, 1, 424242, 9002, ()) is False
         with pytest.raises(ValueError, match="positive"):
-            repo.record_card_message(created.draft_id, 1, 424242, 0)
+            repo.record_card_message(created.draft_id, 1, 424242, 0, ())
 
 
 class TestAuditAndRuns:

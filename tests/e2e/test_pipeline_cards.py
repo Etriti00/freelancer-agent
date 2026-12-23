@@ -684,9 +684,9 @@ class TestTwoJobsDrawOneCard:
     ) -> None:
         _, draft_id = shown_card(repo, db, telegram_stub, sleeps)
         as_owner(db, "SELECT %s", (1,))
-        assert not repo.record_card_message(draft_id, 1, OWNER_CHAT_ID, 101)
+        assert not repo.record_card_message(draft_id, 1, OWNER_CHAT_ID, 101, ())
         assert usable_hashes(db, draft_id) == set()
-        assert repo.record_card_message(draft_id, 1, OWNER_CHAT_ID, 101)
+        assert repo.record_card_message(draft_id, 1, OWNER_CHAT_ID, 101, ())
 
 
 class TestDeliveryFailures:

@@ -1123,7 +1123,7 @@ class Repository:
         return self._run("drop card tokens", work)
 
     def record_card_message(
-        self, draft_id: str, rev: int, chat_id: int, message_id: int, tokens: Collection[str] = ()
+        self, draft_id: str, rev: int, chat_id: int, message_id: int, tokens: Collection[str]
     ) -> bool:
         """Store the message a fresh card for ``rev`` was sent as. Runner only.
 
