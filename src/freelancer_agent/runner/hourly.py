@@ -72,6 +72,7 @@ class _Progress:
     proposed: Proposed = field(default_factory=Proposed)
     seen: int = 0
     capped: bool = False
+    unreadable: int = 0
     budget_reached: bool = False
     no_drafts: bool = False
     allowance_unknown: bool = False
@@ -138,6 +139,7 @@ def run_hourly(
         budget_reached=progress.budget_reached,
         no_drafts=progress.no_drafts,
         allowance_unknown=progress.allowance_unknown,
+        unreadable=progress.unreadable,
     )
 
 
@@ -172,6 +174,7 @@ def _steps(
         progress.faults.update(error.faults)
         raise
     progress.seen, progress.capped = found.seen, found.capped
+    progress.unreadable = found.rejected
     progress.faults.update(found.faults)
     if found.watermark is not None:
         # Safe before drafting: every candidate is stored, and what stays undecided

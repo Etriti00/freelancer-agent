@@ -39,6 +39,9 @@ class RunReport:
     budget_reached: bool = False
     no_drafts: bool = False
     allowance_unknown: bool = False
+    # Search entries nobody could read. One is no reason for a message, since it comes
+    # back every hour while the project is open; the log names them, and many end the run.
+    unreadable: int = 0
 
     def __post_init__(self) -> None:
         # A copy nobody else can change, so what is checked is what is shown.

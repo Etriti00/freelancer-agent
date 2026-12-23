@@ -259,6 +259,8 @@ def _report(
     log(_LOG, "run_finished", outcome=report.outcome, github_run_id=env.get("GITHUB_RUN_ID"))
     for code, times in report.faults.items():
         log(_LOG, "left_for_next_run", code=code, times=times)
+    if report.unreadable:
+        log(_LOG, "entries_unreadable", times=report.unreadable)
     if report.outcome != OK or not told:
         return FAILURE
     missed = None if heartbeat is None else heartbeat.ping()
