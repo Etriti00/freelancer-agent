@@ -172,7 +172,8 @@ class DraftConflictError(Exception):
 
 
 class ProjectNotDraftableError(DraftConflictError):
-    """The project is no longer ``new``, or its currency or type differ from the draft."""
+    """The project is no longer ``new``, the owner rejected a draft of it, or its
+    currency or type differ from the draft."""
 
 
 class RunKind(StrEnum):
@@ -877,6 +878,14 @@ class Repository:
                 " RETURNING id::text",
                 (new.project_id, new.injection_flag, new.ttl, analysis_id),
             )
+            # Only now: the insert may have waited for the owner to reject a draft of the
+            # laptop. This one holds the only place, so no other can be rejected any more.
+            if self._db.execute(
+                "SELECT 1 FROM drafts WHERE project_id = %s AND kind = 'bid'"
+                " AND status = 'rejected'",
+                (new.project_id,),
+            ).fetchone():
+                raise ProjectNotDraftableError(f"the owner rejected project {new.project_id}")
             content_hash = ApprovedContent(
                 kind="bid",
                 target_id=new.project_id,
@@ -1365,23 +1374,21 @@ class Repository:
                 (draft.project_id, draft.draft_id),
             )
 
-    def settle_rejected(self) -> int:
-        """Mark the projects whose draft the owner rejected; how many there were.
+    def settle_rejected(self) -> None:
+        """Mark the projects whose draft the owner rejected.
 
         The job that rejects a draft may not write projects, so reconcile does it. What
         was decided since then stands, and so does a newer draft the owner asked for.
         """
-        return self._run(
+        self._run(
             "settle rejected projects",
-            lambda: (
-                self._db.execute(
-                    "UPDATE projects SET disposition = 'rejected', skip_reason = NULL"
-                    " WHERE disposition IN ('new', 'drafted') AND id IN"
-                    " (SELECT project_id FROM drafts WHERE kind = 'bid' AND status = 'rejected')"
-                    " AND NOT EXISTS (SELECT 1 FROM drafts WHERE project_id = projects.id"
-                    " AND kind = 'bid' AND status = ANY(%s))",
-                    (_LIVE_BID,),
-                ).rowcount
+            lambda: self._db.execute(
+                "UPDATE projects SET disposition = 'rejected', skip_reason = NULL"
+                " WHERE disposition IN ('new', 'drafted') AND id IN"
+                " (SELECT project_id FROM drafts WHERE kind = 'bid' AND status = 'rejected')"
+                " AND NOT EXISTS (SELECT 1 FROM drafts WHERE project_id = projects.id"
+                " AND kind = 'bid' AND status = ANY(%s))",
+                (_LIVE_BID,),
             ),
         )
 
