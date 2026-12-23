@@ -192,18 +192,20 @@ class Proposer:
             clients_behind=self._repo.clients_of(behind),
             failed_drafts=sum(event == DRAFT_FAILED for event, _ in events),
         )
-        projects = Waiting(self._repo, self._reader, self._config, done).choose(
-            found,
-            already_bid,
-            now=now,
-            failed_before=run.behind,
-            late=lambda: self._late(started, TRIAGE_TIME_S),
-        )
-        self._draft_best(run, self._rank(run, self._triage(run, projects)), slots)
-        self._settle_unknown_countries(run)
-        done.llm_calls = allowance.calls
-        done.llm_cost_usd_micros = allowance.spent_usd_micros
-        done.seconds = self._clock() - started
+        try:
+            projects = Waiting(self._repo, self._reader, self._config, done).choose(
+                found,
+                already_bid,
+                now=now,
+                failed_before=run.behind,
+                late=lambda: self._late(started, TRIAGE_TIME_S),
+            )
+            self._draft_best(run, self._rank(run, self._triage(run, projects)), slots)
+            self._settle_unknown_countries(run)
+        finally:
+            done.llm_calls = allowance.calls
+            done.llm_cost_usd_micros = allowance.spent_usd_micros
+            done.seconds = self._clock() - started
         return done
 
     def _late(self, started: float, limit_s: float) -> bool:

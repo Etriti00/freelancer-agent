@@ -34,6 +34,7 @@ class TestDryRun:
         assert (report.outcome, dict(report.faults)) == ("ok", {})
         assert world.projects() == {1: "drafted", 2: "drafted", 3: "new"}
         assert world.last_run() == ("ok", None, 3, 3, 2, True)
+        assert world.costs_match()
         cards = world.cards()
         assert len(cards) == 2
         for card in cards:
@@ -69,6 +70,10 @@ class TestDryRun:
         asked, shown = len(world.claude.requests), len(world.cards())
         assert world.run().outcome == "ok"
         assert (len(world.claude.requests), len(world.cards())) == (asked, shown)
+        # They are only edited in place, and still without a token.
+        rows = [row for card in world.edits() for row in card["reply_markup"]["inline_keyboard"]]
+        assert {button["callback_data"] for row in rows for button in row} == {"test"}
+        assert world.rows("SELECT count(*) FROM approval_tokens") == [(0,)]
         assert world.drafts() == [(1, "awaiting_approval"), (2, "awaiting_approval")]
 
 
@@ -105,6 +110,7 @@ class TestOutages:
             world.api.reply(SELF, reply)
         report = world.run()
         assert (report.outcome, report.allowance_unknown) == ("ok", True)
+        assert dict(report.faults) == ({} if reply is None else {"allowance:503": 1})
         assert (world.projects(), world.claude.requests_for(TRIAGE)) == ({1: "new"}, [])
         world.api.success(SELF, self_json())
         world.run()
@@ -144,6 +150,21 @@ class TestOutages:
         world.post(1)
         runs = [world.run(budget=1, told=told) for told in (False, True, True)]
         assert [run.budget_reached for run in runs] == [True, True, False]
+
+    def test_the_budget_alert_follows_the_day_of_the_budget(self, world: World) -> None:
+        """Told late on the day before in UTC, which is still today in New York."""
+        midnight = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+        world.post(1)
+        assert world.run(budget=1).budget_reached
+        with world.admin.transaction():
+            world.admin.execute("SET LOCAL session_replication_role = replica")
+            world.admin.execute(
+                "UPDATE audit_log SET at = %s WHERE event = 'budget_reached'",
+                (midnight - timedelta(hours=1),),
+            )
+        config = make_config().model_copy(update={"timezone": "America/New_York"})
+        again = world.run(budget=1, config=config, now=midnight + timedelta(hours=2))
+        assert again.budget_reached
 
     def test_a_card_telegram_did_not_take_is_shown_by_the_next_run(self, world: World) -> None:
         world.post(1)
@@ -249,6 +270,29 @@ class TestReport:
         world.before_read = fail
         assert world.run().outcome.startswith("draft:ValueError:")
         assert world.last_run()[2:5] == (2, 2, 1)
+        assert world.costs_match()
+
+    def test_a_search_that_was_cut_is_reported(self, world: World) -> None:
+        world.post(*range(1, 101))
+        config = make_config(discovery={"max_projects_fetched": 100})
+        assert world.run(config=config, budget=1).capped
+        assert world.rows("SELECT capped FROM runs") == [(True,)]
+
+    def test_a_run_the_database_would_not_open_says_so(self, world: World) -> None:
+        world.admin.execute("REVOKE INSERT ON runs FROM fa_drafter")
+        assert world.run().outcome == "start:store:42501"
+        assert world.api.requests == []
+
+    def test_cards_that_may_have_arrived_or_were_not_recorded_are_reported(
+        self, world: World
+    ) -> None:
+        world.post(1)
+        world.telegram.queue("sendMessage", TelegramReply(raw=b"<html>"))
+        assert dict(world.run().faults) == {"card:send_unknown:http_200": 1}
+        with world.admin.transaction():
+            world.admin.execute("ALTER TABLE drafts ADD CHECK (telegram_message_id IS NULL)")
+        world.post()
+        assert dict(world.run().faults) == {"card:store_failed:23514": 1}
 
     def test_a_bid_to_check_is_named_even_if_reconcile_broke_off(self, world: World) -> None:
         world.post()

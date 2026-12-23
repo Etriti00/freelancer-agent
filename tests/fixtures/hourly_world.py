@@ -116,6 +116,7 @@ class World:
         dry_run: bool = True,
         config: AppConfig | None = None,
         told: bool = True,
+        now: datetime | None = None,
     ) -> RunReport:
         """``told`` is whether the owner got the alert, as the start command finds out."""
         config = config or make_config()
@@ -155,7 +156,7 @@ class World:
                 start_submit=self._start_submit,
                 config=config,
             )
-            report = run_hourly(parts, now=datetime.now(UTC), submits_allowed=True)
+            report = run_hourly(parts, now=now or datetime.now(UTC), submits_allowed=True)
             if told:
                 note_told(repo, report)
             return report
@@ -174,6 +175,14 @@ class World:
             "SELECT outcome, error, projects_seen, projects_triaged, drafts_created,"
             " finished_at IS NOT NULL FROM runs ORDER BY started_at DESC LIMIT 1"
         )[0]
+
+    def costs_match(self) -> bool:
+        """The run row and the calls it paid for agree, and it did pay."""
+        ((run, calls),) = self.rows(
+            "SELECT (SELECT llm_cost_usd_micros FROM runs),"
+            " (SELECT sum(cost_usd_micros) FROM llm_calls)"
+        )
+        return run == calls and run > 0
 
     def cards(self) -> list[dict[str, Any]]:
         return [call.body for call in self.telegram.calls if call.method == "sendMessage"]

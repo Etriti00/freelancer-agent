@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Final, Protocol
 
 from freelancer_agent.config import AppConfig
-from freelancer_agent.domain.schedule import local_day_start, within_active_hours
+from freelancer_agent.domain.schedule import budget_day_start, local_day_start, within_active_hours
 from freelancer_agent.domain.selection import BidBudget, drafting_slots
 from freelancer_agent.freelancer.client import FreelancerApiError
 from freelancer_agent.llm.service import LLMService
@@ -64,7 +64,7 @@ class HourlyParts:
 class _Progress:
     """What the run has done so far, kept outside the steps so a failure can tell it."""
 
-    stage: str = "token"
+    stage: str = "start"
     settled: Reconciled = field(default_factory=Reconciled)
     proposed: Proposed = field(default_factory=Proposed)
     seen: int = 0
@@ -102,22 +102,14 @@ def run_hourly(
     unfinished; the report still says what happened.
     """
     repo = parts.repo
-    day_start = local_day_start(now, parts.config)
     progress = _Progress()
     error: str | None = None
     run_id: str | None = None
-    cost = 0
     try:
         run_id = repo.start_run(RunKind.HOURLY, github_run_id)
-        spent_before = repo.llm_cost_since(day_start)
-        try:
-            _steps(parts, progress, now, day_start, submits_allowed=submits_allowed)
-        except Exception as failure:  # the run's outer boundary
-            error = f"{progress.stage}:{_code(failure, progress)}"
-        cost = repo.llm_cost_since(day_start) - spent_before
-    except StoreError as failure:
-        # The first failure is the cause; a lost connection also fails what follows.
-        error = error or f"{progress.stage}:{_code(failure, progress)}"
+        _steps(parts, progress, now, submits_allowed=submits_allowed)
+    except Exception as failure:  # the run's outer boundary
+        error = f"{progress.stage}:{_code(failure, progress)}"
     if run_id is not None:
         summary = RunSummary(
             outcome=OK if error is None else FAILED,
@@ -125,7 +117,7 @@ def run_hourly(
             projects_seen=progress.seen,
             projects_triaged=progress.proposed.triaged,
             drafts_created=len(progress.proposed.created),
-            llm_cost_usd_micros=cost,
+            llm_cost_usd_micros=progress.proposed.llm_cost_usd_micros,
             error=error,
         )
         try:
@@ -148,11 +140,11 @@ def _steps(
     parts: HourlyParts,
     progress: _Progress,
     now: datetime,
-    day_start: datetime,
     *,
     submits_allowed: bool,
 ) -> None:
     repo, config = parts.repo, parts.config
+    progress.stage = "token"
     _check_token(parts.reader)
 
     progress.stage = "reconcile"
@@ -179,7 +171,7 @@ def _steps(
     budget = BidBudget(
         remaining_bids=allowance.remaining,
         drafts_pending=repo.drafts_pending(),
-        drafted_today=repo.drafts_created_since(day_start),
+        drafted_today=repo.drafts_created_since(local_day_start(now, config)),
     )
     Proposer(repo, parts.reader, parts.llm, config).run(
         found.candidates,
@@ -190,7 +182,7 @@ def _steps(
     )
     # Told once a day, not every hour until midnight.
     progress.budget_reached = progress.proposed.budget_reached and not repo.recorded_since(
-        _BUDGET_REACHED, day_start
+        _BUDGET_REACHED, budget_day_start(now)
     )
 
     progress.stage = "cards"
