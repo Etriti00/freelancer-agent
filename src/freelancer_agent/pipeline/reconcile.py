@@ -45,7 +45,7 @@ MAX_PROJECT_CHECKS: Final = 40
 # down, and going on would only use up the job's time. A missing or unreadable
 # project is that draft's own problem and does not count.
 MAX_FAILED_READS: Final = 3
-_OUTAGE: Final = frozenset({"unavailable", "401", "403", "429"})
+_OUTAGE: Final = frozenset({"unavailable", "403", "429"})
 # How far Freelancer's clock may be behind ours when a bid is matched to an approval.
 CLOCK_MARGIN: Final = timedelta(minutes=5)
 # The status of a project that still takes bids.
@@ -130,11 +130,15 @@ class Reconciler:
         unknown = self._open(DraftStatus.SUBMIT_UNKNOWN)
         if not unknown:
             return
+        user: SelfUser | None = None
         try:
+            user = self._reader.get_self()
             # All bids, not only those on these projects: a filter the API did not
             # apply as expected would look like proof that no bid exists.
-            bids = self._reader.own_bids(self._reader.get_self().id).bids
+            bids = self._reader.own_bids(user.id).bids
         except FreelancerApiError as error:
+            if error.code == "401" or (user is None and error.code == "403"):
+                raise  # The token is refused: nothing may be decided or started.
             done.faults.append(_api_code("own_bids", error))
             # The others may still settle by themselves; nothing to look at yet.
             for draft in [draft for draft in unknown if draft.stalled]:
@@ -179,6 +183,8 @@ class Reconciler:
             try:
                 project = self._reader.get_project(draft.project_id)
             except FreelancerApiError as error:
+                if error.code == "401":
+                    raise  # Unlike a 403, which can be about this one project.
                 # Not proof that it closed: the draft keeps its status.
                 done.faults.append(_api_code("project", error))
                 if error.code in _OUTAGE or error.code.startswith("5"):

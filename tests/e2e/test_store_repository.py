@@ -821,13 +821,14 @@ class TestAuditAndRuns:
         stored = project()
         repo.upsert_project(stored)
         repo.record_audit("told", draft_id=repo.create_bid_draft(bid_draft(stored)).draft_id)
-        assert not repo.recorded_since("told", earlier)
-        repo.record_audit("told")
-        assert repo.recorded_since("told", earlier)
-        assert not repo.recorded_since("told", later)
-        assert not repo.recorded_since("other", earlier)
+        assert not repo.recorded_since("told", earlier, {})
+        repo.record_audit("told", details={"day": "2026-12-23", "n": 1})
+        assert repo.recorded_since("told", earlier, {"day": "2026-12-23"})
+        assert not repo.recorded_since("told", earlier, {"day": "2026-12-24"})
+        assert not repo.recorded_since("told", later, {})
+        assert not repo.recorded_since("other", earlier, {})
         with pytest.raises(ValueError, match="since"):
-            repo.recorded_since("told", now.replace(tzinfo=None))
+            repo.recorded_since("told", now.replace(tzinfo=None), {})
 
     def test_audit_details_refuse_free_text(self, repo: Repository, db: Conn) -> None:
         with pytest.raises(ValueError, match="free text"):

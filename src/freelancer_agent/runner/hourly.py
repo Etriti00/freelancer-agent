@@ -188,7 +188,7 @@ def _steps(
     )
     # Told once a day, not every hour until midnight.
     progress.budget_reached = progress.proposed.budget_reached and not repo.recorded_since(
-        _BUDGET_REACHED, budget_day_start(now)
+        _BUDGET_REACHED, budget_day_start(now), _budget_day(now)
     )
 
     progress.stage = "cards"
@@ -196,15 +196,18 @@ def _steps(
         _note_cards(progress, parts.cards.show_pending())
 
 
-def note_told(repo: Repository, report: RunReport, *, started: datetime, told: datetime) -> None:
+def note_told(repo: Repository, report: RunReport, *, started: datetime) -> None:
     """Remember what the owner needs to hear only once a day.
 
     Called after the alert was delivered: if that failed, the next run tells it again.
-    One delivered after midnight was about the day before, so it is not noted: the new
-    day has a budget of its own.
+    It is noted for the day the run started in, however late it is written down.
     """
-    if report.budget_reached and budget_day_start(started) == budget_day_start(told):
-        repo.record_audit(_BUDGET_REACHED)
+    if report.budget_reached:
+        repo.record_audit(_BUDGET_REACHED, details=_budget_day(started))
+
+
+def _budget_day(moment: datetime) -> dict[str, object]:
+    return {"day": budget_day_start(moment).date().isoformat()}
 
 
 def _check_token(reader: HourlyReader) -> None:

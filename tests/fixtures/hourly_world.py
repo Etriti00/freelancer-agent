@@ -115,10 +115,10 @@ class World:
         budget: int = 10_000_000,
         dry_run: bool = True,
         config: AppConfig | None = None,
-        told: bool | datetime = True,
+        told: bool = True,
         now: datetime | None = None,
     ) -> RunReport:
-        """``told`` is whether, or when, the owner got the alert."""
+        """``told`` is whether the owner got the alert."""
         config = config or make_config()
         world, sleeps = self, Sleeps()
 
@@ -159,7 +159,7 @@ class World:
             now = now or datetime.now(UTC)
             report = run_hourly(parts, now=now, submits_allowed=True)
             if told:
-                note_told(repo, report, started=now, told=told if told is not True else now)
+                note_told(repo, report, started=now)
             return report
 
     def rows(self, query: Any) -> list[tuple[Any, ...]]:
