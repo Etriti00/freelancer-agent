@@ -1,7 +1,7 @@
 # 0006: Deterministic price policy around an LLM suggestion
 
 Date: 2026-11-09
-Status: Accepted (revised after review of PR 1; revised again after review round 2: floor check after value analysis and a stored policy snapshot; rounding rules aligned with the implemented and reviewed code in PR 3)
+Status: Accepted (revised after review of PR 1; revised again after review round 2: floor check after value analysis and a stored policy snapshot; rounding rules aligned with the implemented and reviewed code in PR 3; revised 2026-12-23: a price of the owner outside the limits is always refused, PR 34)
 
 ## Context
 
