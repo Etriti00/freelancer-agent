@@ -762,7 +762,7 @@ class TestCards:
         repo.replace_card_tokens(created.draft_id, 1, created.content_hash, hashes().items())
         assert len(tokens_of(db, created.draft_id)) == len(hashes())
         with pytest.raises(StoreError) as caught:
-            repo.record_card_message(created.draft_id, 1, 424242, 9001)
+            repo.record_card_message(created.draft_id, 1, 424242, 9001, hashes().values())
         assert caught.value.sqlstate == "42501"  # the runner alone records new messages
 
     @pytest.mark.parametrize(

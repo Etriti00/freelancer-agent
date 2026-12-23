@@ -13,7 +13,7 @@ from freelancer_agent.domain.content_hash import ApprovedContent
 from freelancer_agent.domain.money import from_minor
 from freelancer_agent.pipeline import cards
 from freelancer_agent.pipeline.cards import CardOutcome, CardResult, CardsService
-from freelancer_agent.store.repository import MAX_CARDS_PER_PASS, Repository
+from freelancer_agent.store.repository import MAX_CARDS_PER_PASS, CardSource, Repository
 from freelancer_agent.telegram.client import TelegramClient
 from freelancer_agent.telegram.render import CALLBACK_PREFIX, Card, StatusNote
 from tests.e2e.test_store_repository import ACME, bid_draft, one, project
@@ -507,6 +507,129 @@ class TestRedrawing:
         with pytest.raises(ValueError, match="positive"):
             repo.keep_card_message(draft_id, 1, 0)
         assert repo.keep_card_message(draft_id, 1, 101)
+
+    def test_a_card_that_cannot_be_shown_is_left_to_the_next_run(
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        cards, draft_id = shown_card(repo, db, telegram_stub, sleeps)
+        as_owner(db, "UPDATE projects SET currency = 'USD' WHERE id = %s", (40810453,))
+        as_approver(db)
+        # The edit before this ended every older button.
+        db.execute("UPDATE approval_tokens SET used_at = now() WHERE draft_id = %s", (draft_id,))
+        assert cards.redraw(draft_id) == CardOutcome(
+            draft_id, CardResult.SKIPPED, "currency_mismatch"
+        )
+        assert (len(telegram_stub.calls), usable_hashes(db, draft_id)) == (1, set())
+        # Refused under the runner's name, not the owner's.
+        as_owner(db, "SELECT %s", (1,))
+        assert repo.drafts_needing_cards(5) == [draft_id]
+        assert cards.show(draft_id).result is CardResult.REFUSED
+        noted = "SELECT actor FROM audit_log WHERE event = 'card_refused' AND draft_id = %s"
+        reset_role(db)
+        assert one(db, noted, (draft_id,)) == ("runner",)
+
+
+class TestTwoJobsDrawOneCard:
+    """The hourly run and decide may overlap; nothing tells whose edit came last."""
+
+    @staticmethod
+    def overlap(repo: Repository, db: Conn, monkeypatch: pytest.MonkeyPatch, rival: Any) -> None:
+        """Let ``rival`` do all its work between the next mint and the edit that follows."""
+        mint = repo.replace_card_tokens
+
+        def mint_then_wait(*given: Any, **options: Any) -> Any:
+            monkeypatch.setattr(repo, "replace_card_tokens", mint)
+            minted = mint(*given, **options)
+            rival()
+            return minted
+
+        monkeypatch.setattr(repo, "replace_card_tokens", mint_then_wait)
+
+    @pytest.mark.parametrize("last", ["decide", "hourly"])
+    @pytest.mark.parametrize("unclear", [False, True])
+    def test_a_card_whose_buttons_died_is_drawn_again(  # noqa: PLR0913, PLR0917
+        self,
+        repo: Repository,
+        db: Conn,
+        telegram_stub: StubTelegram,
+        sleeps: Sleeps,
+        monkeypatch: pytest.MonkeyPatch,
+        last: str,
+        unclear: bool,
+    ) -> None:
+        cards, draft_id = shown_card(repo, db, telegram_stub, sleeps)
+
+        def decide() -> CardOutcome:
+            as_approver(db)
+            return cards.redraw(draft_id)
+
+        def hourly() -> CardOutcome:
+            reset_role(db)
+            as_role(db, "fa_drafter")
+            return cards.show(draft_id)
+
+        slow, fast = (decide, hourly) if last == "decide" else (hourly, decide)
+        # What decide read before the hourly run began to draw. Later it would find no
+        # recorded card, and leave the draft alone.
+        early = repo.card_source(draft_id)
+        read = repo.card_source
+
+        def read_early(_: str) -> CardSource | None:
+            return early
+
+        rivals: list[CardOutcome] = []
+
+        def rival() -> None:
+            if fast is decide:
+                monkeypatch.setattr(repo, "card_source", read_early)
+            rivals.append(fast())
+            monkeypatch.setattr(repo, "card_source", read)
+            assert len(usable_hashes(db, draft_id)) == 4
+            if unclear:
+                broken = TelegramReply(status=502, raw=b"<html>Bad Gateway")
+                telegram_stub.queue("editMessageText", broken, broken, broken)
+            if slow is decide:
+                as_approver(db)
+            else:
+                reset_role(db)
+                as_role(db, "fa_drafter")
+
+        self.overlap(repo, db, monkeypatch, rival)
+        result = slow().result
+        assert result is (CardResult.SEND_UNKNOWN if unclear else CardResult.STALE)
+        assert [outcome.result for outcome in rivals] == [
+            CardResult.SENT if fast is hourly else CardResult.RERENDERED
+        ]
+        assert usable_hashes(db, draft_id) == set()
+        reset_role(db)
+        as_role(db, "fa_drafter")
+        assert repo.drafts_needing_cards(5) == [draft_id]
+        assert hourly().result in {CardResult.SENT, CardResult.RERENDERED}
+        assert button_hashes(telegram_stub.calls[-1].body) == usable_hashes(db, draft_id)
+        assert repo.drafts_needing_cards(5) == []
+
+    def test_a_tap_on_the_card_just_drawn_does_not_end_it(
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        _, draft_id = shown_card(repo, db, telegram_stub, sleeps)
+        tokens = usable_hashes(db, draft_id)
+        db.execute(
+            "UPDATE approval_tokens SET used_at = now()"
+            " WHERE draft_id = %s AND action = 'edit_price'",
+            (draft_id,),
+        )
+        db.execute("UPDATE drafts SET telegram_message_id = NULL WHERE id = %s", (draft_id,))
+        assert repo.keep_card_message(draft_id, 1, 101, tokens)
+        assert len(usable_hashes(db, draft_id)) == 3
+
+    def test_a_dry_run_card_over_a_live_one_ends_the_live_buttons(
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        _, draft_id = shown_card(repo, db, telegram_stub, sleeps)
+        as_owner(db, "SELECT %s", (1,))
+        assert not repo.record_card_message(draft_id, 1, OWNER_CHAT_ID, 101)
+        assert usable_hashes(db, draft_id) == set()
+        assert repo.record_card_message(draft_id, 1, OWNER_CHAT_ID, 101)
 
 
 class TestDeliveryFailures:
