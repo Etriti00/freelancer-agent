@@ -43,7 +43,6 @@ pricing:
   min_hourly_rate_usd: 25
   min_fixed_price_usd: 30
   max_over_budget_ratio: 1.5
-  owner_below_floor: refuse
 
 # What proposals may claim about the developer. The critic flags any claim
 # outside these facts. No links by default: a link in a proposal blocks it.

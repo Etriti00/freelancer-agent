@@ -148,8 +148,6 @@ class PricingConfig(_Strict):
     min_hourly_rate_usd: PositiveUsd
     min_fixed_price_usd: PositiveUsd
     max_over_budget_ratio: StrictNumber = Field(default=1.5, ge=1, le=10, allow_inf_nan=False)
-    owner_below_floor: Literal["refuse", "confirm"] = "refuse"
-    owner_above_ceiling: Literal["refuse", "confirm"] = "refuse"
 
 
 # One printable line, no markup characters a model or a card could misread.

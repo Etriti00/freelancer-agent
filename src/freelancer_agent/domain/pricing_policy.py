@@ -87,9 +87,7 @@ class PolicyResult:
 
 class OwnerPriceVerdict(StrEnum):
     ACCEPT = "accept"
-    CONFIRM_BELOW_FLOOR = "confirm_below_floor"
     REFUSE_BELOW_FLOOR = "refuse_below_floor"
-    CONFIRM_ABOVE_CEILING = "confirm_above_ceiling"
     REFUSE_ABOVE_CEILING = "refuse_above_ceiling"
 
 
@@ -175,18 +173,14 @@ def apply_policy(
 def check_owner_price(
     amount: Decimal, ctx: PricingContext, pricing: PricingConfig, est_hours_low: Decimal
 ) -> OwnerPriceVerdict:
-    """Judge a price the owner typed. Never silently changes it."""
+    """Judge a price the owner typed: refused outside the bounds, never silently changed."""
     _validate_amount(amount, "owner price")
     if amount != amount.quantize(CENT):
         raise ValueError("owner price must have at most two decimals")
     bounds = price_bounds(ctx, pricing, est_hours_low)
     if amount < bounds.floor:
-        if pricing.owner_below_floor == "confirm":
-            return OwnerPriceVerdict.CONFIRM_BELOW_FLOOR
         return OwnerPriceVerdict.REFUSE_BELOW_FLOOR
     if amount > bounds.ceiling:
-        if pricing.owner_above_ceiling == "confirm":
-            return OwnerPriceVerdict.CONFIRM_ABOVE_CEILING
         return OwnerPriceVerdict.REFUSE_ABOVE_CEILING
     return OwnerPriceVerdict.ACCEPT
 
