@@ -112,6 +112,7 @@ class Reconciler:
         # Read again after each step: a step acts on what the one before left.
         self._resolve_unknown(done)
         self._retire(done)
+        self._settle_rejected(done)
         if submits_allowed:
             self._dispatch(done)
         endings = [(m.draft_id, _NOTES[m.reason]) for m in done.moved if m.reason in _NOTES]
@@ -195,6 +196,14 @@ class Reconciler:
             failed_reads = 0
             if project.status != _OPEN:
                 self._move(done, draft, DraftStatus.CANCELLED, Reason.PROJECT_CLOSED)
+
+    def _settle_rejected(self, done: Reconciled) -> None:
+        try:
+            self._repo.settle_rejected()
+        except StoreError as error:
+            if error.sqlstate is None:
+                raise  # The connection is gone: nothing after this can work.
+            done.faults.append(f"store:{error.sqlstate}")
 
     def _dispatch(self, done: Reconciled) -> None:
         for draft in self._open(DraftStatus.APPROVED):

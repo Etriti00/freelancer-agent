@@ -389,6 +389,18 @@ class TestLeftovers:
         as_role(stage.db, "fa_drafter")
         assert stage.repo.undecided_projects(since, 5) == [1]
 
+    def test_a_rejected_project_is_never_drafted_again(self, stage: Stage) -> None:
+        """Also right after the tap, before any run could settle the project."""
+        found = stage.store(item(1), item(2))
+        reset_role(stage.db)
+        for project_id in (1, 2):
+            add_revision(stage.db, new_draft(stage.db, project_id, source="mcp"))
+        stage.db.execute("UPDATE drafts SET status = 'rejected'")
+        as_role(stage.db, "fa_drafter")
+        done = stage.run(found[:1])  # one found again, the other left from before
+        assert (done.triaged, done.created, done.backlog) == (0, [], 0)
+        assert not stage.repo.can_be_drafted(1)
+
     def test_new_projects_come_first_and_the_limit_covers_both(self, stage: Stage) -> None:
         stage.store(item(1, hours=2), item(2, hours=3))
         found = stage.store(item(3, hours=4))
