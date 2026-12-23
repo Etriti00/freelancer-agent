@@ -165,6 +165,15 @@ def _steps(
 
     progress.stage = "allowance"
     allowance = _allowance(parts, progress, now)
+    budget = BidBudget(
+        remaining_bids=allowance.remaining,
+        drafts_pending=repo.drafts_pending(),
+        drafted_today=repo.drafts_created_since(local_day_start(now, config)),
+    )
+    slots = drafting_slots(budget, config.caps)
+    if slots == 0:
+        # Noted before the search, which may end the run.
+        repo.record_audit(_NOT_ALLOWED)
 
     progress.stage = "discover"
     try:
@@ -183,14 +192,6 @@ def _steps(
         repo.advance_watermark(found.watermark)
 
     progress.stage = "draft"
-    budget = BidBudget(
-        remaining_bids=allowance.remaining,
-        drafts_pending=repo.drafts_pending(),
-        drafted_today=repo.drafts_created_since(local_day_start(now, config)),
-    )
-    slots = drafting_slots(budget, config.caps)
-    if slots == 0:
-        repo.record_audit(_NOT_ALLOWED)
     Proposer(repo, parts.reader, parts.llm, config).run(
         found.candidates,
         allowance.already_bid,
@@ -198,6 +199,13 @@ def _steps(
         now=now,
         done=progress.proposed,
     )
+
+    progress.stage = "cards"
+    if progress.proposed.created:
+        _note_cards(progress, parts.cards.show_pending())
+
+    # After the cards, which must not wait for what is only looked up for an alert.
+    progress.stage = "look_back"
     # Told once a day, not every hour until midnight.
     progress.budget_reached = progress.proposed.budget_reached and not _told_today(
         repo, _BUDGET_REACHED, now
@@ -208,10 +216,6 @@ def _steps(
         and repo.drafting_stalled(now - STALLED_AFTER)
         and not _told_today(repo, _NO_DRAFTS, now)
     )
-
-    progress.stage = "cards"
-    if progress.proposed.created:
-        _note_cards(progress, parts.cards.show_pending())
 
 
 def note_told(repo: Repository, report: RunReport, *, started: datetime) -> None:

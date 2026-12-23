@@ -245,6 +245,30 @@ class TestOutages:
         )
         assert world.run(now=later).no_drafts
 
+    def test_a_failed_run_without_a_free_bid_is_remembered(self, world: World) -> None:
+        world.post()
+        world.run()
+        two_days_of_runs(world)
+        fresh = {"time_submitted": int(datetime.now(UTC).timestamp())}
+        world.api.success(BIDS, {"bids": [bid_json(100 + n) | fresh for n in range(5)]})
+        world.api.reply(SEARCH, DOWN)
+        assert world.run().outcome.startswith("discover:")
+        world.api.success(BIDS, {"bids": []})
+        world.post()
+        assert not world.run().no_drafts
+
+    def test_a_new_card_does_not_wait_for_the_look_back(self, world: World) -> None:
+        world.admin.execute(
+            "REVOKE SELECT ON runs FROM fa_drafter;"
+            " GRANT SELECT (id, finished_at) ON runs TO fa_drafter"
+        )
+        world.post(1)
+        try:
+            assert world.run().outcome == "look_back:store:42501"
+        finally:  # The tests of this file share the server.
+            world.admin.execute("GRANT SELECT ON runs TO fa_drafter")
+        assert len(world.cards()) == 1
+
     def test_a_stall_and_a_used_up_budget_are_each_told_once(self, world: World) -> None:
         world.post(1)
         assert world.run(budget=1).budget_reached
