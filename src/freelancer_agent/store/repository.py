@@ -1411,6 +1411,19 @@ class Repository:
         )
         return [(row[0], row[1]) for row in rows]
 
+    def recorded_since(self, event: str, since: datetime) -> bool:
+        """Whether the runner recorded this event, about no draft, since then."""
+        _require_aware(since, "since")
+        row = self._run(
+            "look for an audit event",
+            lambda: self._db.execute(
+                "SELECT 1 FROM audit_log WHERE draft_id IS NULL AND at >= %s"
+                " AND event = %s AND actor = 'runner' LIMIT 1",
+                (since, event),
+            ).fetchone(),
+        )
+        return row is not None
+
     # Runtime state and runs ------------------------------------------------
 
     def runtime_state(self) -> RuntimeState:

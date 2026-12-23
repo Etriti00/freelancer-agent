@@ -39,6 +39,7 @@ OK: Final = "ok"
 FAILED: Final = "failed"
 TEST_NOTICE: Final = "TEST RUN: these buttons do nothing"
 _TEST_BUTTON: Final = "test"
+_BUDGET_REACHED: Final = "budget_reached"
 _TOKEN_REFUSED: Final = frozenset({"401", "403"})
 _NOT_SHOWN: Final = frozenset(
     {CardResult.SEND_FAILED, CardResult.SEND_UNKNOWN, CardResult.STORE_FAILED}
@@ -163,8 +164,7 @@ def run_hourly(
         faults=progress.faults,
         token_refused=progress.token_refused,
         capped=progress.capped,
-        # Told once, by the run that used it up, not every hour until midnight.
-        budget_reached=progress.budget_reached and cost > 0,
+        budget_reached=progress.budget_reached,
         allowance_unknown=progress.allowance_unknown,
     )
 
@@ -209,7 +209,10 @@ def _steps(
         now=now,
     )
     progress.triaged, progress.created = proposed.triaged, len(proposed.created)
-    progress.budget_reached = proposed.budget_reached
+    if proposed.budget_reached and not repo.recorded_since(_BUDGET_REACHED, day_start):
+        # Told once a day, not every hour until midnight.
+        progress.budget_reached = True
+        repo.record_audit(_BUDGET_REACHED)
     progress.faults.update(proposed.faults)
 
     progress.stage = "cards"

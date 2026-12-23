@@ -112,6 +112,16 @@ class TestOutages:
         world.run()
         assert world.projects() == {1: "drafted", 2: "drafted"}
 
+    def test_a_budget_that_earlier_runs_used_up_is_told_too(self, world: World) -> None:
+        """This run cannot afford one call, so it spends nothing itself."""
+        world.post(1)
+        assert not world.run().budget_reached
+        world.post(2)
+        spent = world.rows("SELECT sum(cost_usd_micros)::bigint FROM llm_calls")[0][0]
+        asked = len(world.claude.requests)
+        assert [world.run(budget=spent).budget_reached for _ in range(2)] == [True, False]
+        assert len(world.claude.requests) == asked
+
     def test_a_card_telegram_did_not_take_is_shown_by_the_next_run(self, world: World) -> None:
         world.post(1)
         refused = TelegramReply(status=400, body={"ok": False, "error_code": 400})

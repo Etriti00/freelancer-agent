@@ -808,6 +808,27 @@ class TestCards:
 
 
 class TestAuditAndRuns:
+    def test_only_the_runners_own_recent_events_about_no_draft_count(
+        self, repo: Repository, db: Conn
+    ) -> None:
+        now = datetime.now(UTC)
+        earlier, later = now - timedelta(hours=1), now + timedelta(hours=1)
+        reset_role(db)
+        as_role(db, "fa_mcp")  # The laptop must not be able to silence the runner.
+        db.execute("INSERT INTO audit_log (event) VALUES ('told')")
+        reset_role(db)
+        as_role(db, "fa_drafter")
+        stored = project()
+        repo.upsert_project(stored)
+        repo.record_audit("told", draft_id=repo.create_bid_draft(bid_draft(stored)).draft_id)
+        assert not repo.recorded_since("told", earlier)
+        repo.record_audit("told")
+        assert repo.recorded_since("told", earlier)
+        assert not repo.recorded_since("told", later)
+        assert not repo.recorded_since("other", earlier)
+        with pytest.raises(ValueError, match="since"):
+            repo.recorded_since("told", now.replace(tzinfo=None))
+
     def test_audit_details_refuse_free_text(self, repo: Repository, db: Conn) -> None:
         with pytest.raises(ValueError, match="free text"):
             repo.record_audit("note", details={"title": "Python scraper for product pages"})
