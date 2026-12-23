@@ -14,11 +14,19 @@ from typing import Final
 
 from freelancer_agent.domain.content_hash import ApprovedContent, normalize_text
 from freelancer_agent.domain.money import MINOR_PER_UNIT, from_minor
-from freelancer_agent.domain.pricing_policy import MAX_PERIOD_DAYS, MIN_PERIOD_DAYS
+from freelancer_agent.domain.pricing_policy import (
+    MAX_PERIOD_DAYS,
+    MIN_PERIOD_DAYS,
+    OwnerPriceVerdict,
+    check_owner_price,
+)
 from freelancer_agent.domain.proposal_checks import AllowedLink, ProposalIssue, check_proposal
 
-# "450", "450 7", "450.50 7" or "450,50 7"; a thousands separator matches nothing.
-_PRICE: Final = re.compile(r"([0-9]{1,8})(?:[.,]([0-9]{1,2}))?(?:\s+([0-9]{1,3}))?")
+# "450", "450 7", "450.50 7" or "450,50 7"; a point or comma before three digits
+# matches nothing.
+_PRICE: Final = re.compile(r"([0-9]{1,8})(?:[.,]([0-9]{1,2}))?(?:[ \t\n]+([0-9]{1,3}))?")
+# "1 200" could be 1200 as well as 1 for 200 days. "1.00 200" is clear.
+_THOUSANDS: Final = re.compile(r"[0-9]{1,3}[ \t\n]+[0-9]{3}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,20 +72,28 @@ class EditRefusal:
     issue: ProposalIssue | None = None
 
 
+_LIMITS: Final = {
+    OwnerPriceVerdict.REFUSE_BELOW_FLOOR: EditProblem.BELOW_FLOOR,
+    OwnerPriceVerdict.REFUSE_ABOVE_CEILING: EditProblem.ABOVE_CEILING,
+}
+
+
 def edit_price(current: BidRevision, typed: str) -> BidRevision | EditRefusal:
     """``typed`` is the new price, and the days if they change too."""
-    match = _PRICE.fullmatch(typed.strip())
-    if match is None:
+    typed = typed.strip()
+    match = _PRICE.fullmatch(typed)
+    if match is None or _THOUSANDS.fullmatch(typed):
         return EditRefusal(EditProblem.NOT_A_PRICE)
     whole, cents, days = match.groups()
     amount = int(whole) * MINOR_PER_UNIT + int((cents or "0").ljust(2, "0"))
     period = current.period_days if days is None else int(days)
     if not MIN_PERIOD_DAYS <= period <= MAX_PERIOD_DAYS:
         return EditRefusal(EditProblem.BAD_PERIOD)
-    if amount < current.floor_minor:
-        return EditRefusal(EditProblem.BELOW_FLOOR)
-    if amount > current.ceiling_minor:
-        return EditRefusal(EditProblem.ABOVE_CEILING)
+    verdict = check_owner_price(
+        from_minor(amount), from_minor(current.floor_minor), from_minor(current.ceiling_minor)
+    )
+    if verdict is not OwnerPriceVerdict.ACCEPT:
+        return EditRefusal(_LIMITS[verdict])
     if (amount, period) == (current.amount_minor, current.period_days):
         return EditRefusal(EditProblem.UNCHANGED)
     return replace(current, rev=current.rev + 1, amount_minor=amount, period_days=period)

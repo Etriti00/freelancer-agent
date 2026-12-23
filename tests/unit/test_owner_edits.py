@@ -22,10 +22,10 @@ NOW = BidRevision(
     rev=1,
     amount_minor=12000,
     currency="USD",
-    period_days=3,
+    period_days=9,
     text=TEXT,
     floor_minor=3000,
-    ceiling_minor=37500,
+    ceiling_minor=150000,
 )
 LINKS = (AllowedLink.parse("github.com/example"),)
 
@@ -34,13 +34,14 @@ LINKS = (AllowedLink.parse("github.com/example"),)
     ("typed", "amount", "days"),
     [
         ("200 7", 20000, 7),
-        ("200", 20000, 3),
-        ("120 365", 12000, 365),
+        ("200", 20000, 9),
+        ("120.00 365", 12000, 365),
+        ("1200 100", 120000, 100),
         (" 200.5\n1 ", 20050, 1),
-        ("200,05", 20005, 3),
+        ("200,05", 20005, 9),
         ("200.50 7", 20050, 7),
-        ("30", 3000, 3),
-        ("375", 37500, 3),
+        ("30", 3000, 9),
+        ("1500", 150000, 9),
     ],
 )
 def test_a_price_makes_the_next_revision(typed: str, amount: int, days: int) -> None:
@@ -53,12 +54,12 @@ def test_a_price_makes_the_next_revision(typed: str, amount: int, days: int) -> 
     [
         ("29.99", EditProblem.BELOW_FLOOR),
         ("0", EditProblem.BELOW_FLOOR),
-        ("375.01", EditProblem.ABOVE_CEILING),
+        ("1500.01", EditProblem.ABOVE_CEILING),
         ("99999999", EditProblem.ABOVE_CEILING),
         ("200 0", EditProblem.BAD_PERIOD),
-        ("200 366", EditProblem.BAD_PERIOD),
+        ("200.00 366", EditProblem.BAD_PERIOD),
         ("120", EditProblem.UNCHANGED),
-        ("120.00 3", EditProblem.UNCHANGED),
+        ("120.00 9", EditProblem.UNCHANGED),
     ],
 )
 def test_a_price_outside_the_limits_is_refused(typed: str, problem: EditProblem) -> None:
@@ -75,6 +76,11 @@ def test_a_price_outside_the_limits_is_refused(typed: str, problem: EditProblem)
         "1,200",
         "1.200",
         "1 200 7",
+        "1 200",
+        "100 250",
+        "12\t500",
+        "200\u00a07",
+        "1\u202f200",
         "2e2",
         "200 USD",
         "$200",
@@ -86,11 +92,23 @@ def test_a_price_outside_the_limits_is_refused(typed: str, problem: EditProblem)
         "200.505",
         "123456789",
         "200 1000",
+        "200 365",
         "NaN",
     ],
 )
 def test_anything_unclear_is_no_price(typed: str) -> None:
     assert edit_price(NOW, typed) == EditRefusal(EditProblem.NOT_A_PRICE)
+
+
+def test_no_stored_limit_lets_an_impossible_price_through() -> None:
+    """The laptop may write the limits. The content hash would refuse such a price later,
+    as an error instead of an answer."""
+    wide = replace(NOW, floor_minor=0, ceiling_minor=2_000_000_000)
+    assert edit_price(wide, "15000000") == EditRefusal(EditProblem.ABOVE_CEILING)
+    assert edit_price(wide, "0") == EditRefusal(EditProblem.BELOW_FLOOR)
+    highest = edit_price(wide, "10000000")
+    assert isinstance(highest, BidRevision)
+    assert highest.content_hash() != wide.content_hash()
 
 
 def test_a_text_is_stored_in_its_normal_form() -> None:
@@ -112,6 +130,7 @@ def test_only_an_allowed_link_may_be_added() -> None:
     [
         (" \n", ProposalIssue.EMPTY),
         ("ok", ProposalIssue.TOO_SHORT),
+        ("ok me@example.com", ProposalIssue.TOO_SHORT),  # the first of two
         (f"{TEXT} me@example.com", ProposalIssue.CONTACT_DETAILS),
         (f"{TEXT}\u200b now", ProposalIssue.HIDDEN_CHARACTERS),
         (f"{TEXT}\x00", ProposalIssue.HIDDEN_CHARACTERS),
