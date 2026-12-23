@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Final
 
@@ -29,6 +29,8 @@ from freelancer_agent.telegram.render import Action
 
 # How long the owner may take to answer an edit prompt; never longer than the draft.
 PROMPT_TTL: Final = timedelta(hours=1)
+# How long the button that confirms /pause or /resume works.
+COMMAND_TTL: Final = timedelta(minutes=10)
 _MAX_BIGINT: Final = 2**63 - 1
 _TOKEN_HASH: Final = re.compile(r"[0-9a-f]{64}")
 
@@ -105,6 +107,20 @@ class Answered:
     current: BidRevision | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class Status:
+    """What ``/status`` tells the owner."""
+
+    paused: bool
+    # Bids only, like everything the hourly run counts.
+    waiting: int
+    approved: int
+    # Claimed or sent, without an answer from Freelancer so far.
+    unconfirmed: int
+    last_run: datetime | None
+    last_outcome: str | None
+
+
 type Edit = Callable[[Action, BidRevision], BidRevision | EditRefusal]
 
 
@@ -130,6 +146,55 @@ class DecisionRepository(Repository):
         """``edit`` turns the current revision into the next one, or refuses. It runs
         while the draft is locked, so it must be pure."""
         return self._run("apply an answer", lambda: self._answer(answer, edit))
+
+    def offer_switch(self, action: str, digest: str, github_run_id: int) -> None:
+        """Store the token of a button that confirms ``/pause`` or ``/resume``.
+
+        Earlier confirmations of the same action end, so that repeated commands leave
+        no pile of live buttons behind. The other action keeps its button: a forged
+        ``/resume`` could otherwise end every ``/pause`` before the owner taps it.
+        """
+        if action not in _PAUSE:
+            raise ValueError("only pause and resume are confirmed")
+        if not _TOKEN_HASH.fullmatch(digest):
+            raise ValueError("a token is stored as its SHA 256 in lowercase hex")
+        _check_ids(github_run_id)
+
+        def work() -> None:
+            self._lock_switch()
+            self._db.execute(
+                "UPDATE approval_tokens SET used_at = clock_timestamp()"
+                " WHERE draft_id IS NULL AND action = %s AND used_at IS NULL",
+                (action,),
+            )
+            self._db.execute(
+                "INSERT INTO approval_tokens (token_hash, action, expires_at)"
+                " VALUES (%s, %s, clock_timestamp() + %s)",
+                (digest, action, COMMAND_TTL),
+            )
+            details: dict[str, object] = {"action": action, "github_run_id": github_run_id}
+            self._insert_audit("switch_offered", None, None, None, details)
+
+        self._run("offer a switch", work)
+
+    def status(self) -> Status:
+        row = self._run(
+            "read the status",
+            lambda: self._db.execute(
+                "SELECT s.paused,"
+                " (SELECT count(*) FROM drafts WHERE kind = 'bid'"
+                "   AND status = 'awaiting_approval' AND expires_at > clock_timestamp()),"
+                " (SELECT count(*) FROM drafts WHERE kind = 'bid' AND status = 'approved'),"
+                " (SELECT count(*) FROM drafts WHERE kind = 'bid'"
+                "   AND status IN ('submitting', 'submit_unknown')),"
+                " r.started_at, r.outcome FROM runtime_state s"
+                " LEFT JOIN LATERAL (SELECT started_at, outcome FROM runs"
+                "   WHERE kind = 'hourly' ORDER BY started_at DESC LIMIT 1) r ON true"
+            ).fetchone(),
+        )
+        if row is None:
+            raise LookupError("runtime_state has no row")
+        return Status(*row)
 
     def prompt_sent(self, prompt_id: str, message_id: int) -> None:
         """Only from now on can the prompt be answered."""
@@ -309,7 +374,13 @@ class DecisionRepository(Repository):
         self._note(f"tap_{result.value}", tap, draft_id, rev=rev, content_hash=content_hash)
         return Tapped(result, draft_id, rev, prompt_id)
 
+    def _lock_switch(self) -> None:
+        """One offer or tap at a time: two offers at once would not see the token of each
+        other, and both buttons would stay live."""
+        self._db.execute("SELECT 1 FROM runtime_state FOR NO KEY UPDATE")
+
     def _switch(self, tap: Tap, action: str) -> Tapped:
+        self._lock_switch()
         if self._take_token(tap) is None:
             return self._outdated(tap, None, action)
         self._remember(tap)
