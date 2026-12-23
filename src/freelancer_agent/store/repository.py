@@ -1024,8 +1024,6 @@ class Repository:
         rev: int,
         content_hash: str,
         hashes: Iterable[tuple[str, str]],
-        *,
-        forget_message: bool = False,
     ) -> datetime:
         """Invalidate the draft's unused tokens and store a fresh set; one transaction.
 
@@ -1035,10 +1033,10 @@ class Repository:
         the expiry is returned. Runs as the runner (fa_drafter) or decide
         (fa_approver).
 
-        ``forget_message`` also clears the recorded card message in the same
-        transaction, under the same guard: the cards service re renders that way,
-        so until the new card is recorded the draft counts as having none and a
-        failure or crash leaves it for reconcile.
+        The recorded card message is forgotten in the same transaction, since its
+        buttons are dead from here on: until the new card is recorded the draft counts
+        as having none, and a failure or crash leaves it for reconcile. The caller may
+        not know of that message, when another job recorded it a moment ago.
 
         Lock order: the draft row first (``FOR NO KEY UPDATE``), then its
         ``approval_tokens`` rows. Decide must take the same order (lock the draft,
@@ -1081,10 +1079,9 @@ class Repository:
             if row is None:
                 raise DraftNotAwaitingError(f"draft {draft_id} is not awaiting approval on {rev}")
             expires_at: datetime = row[0]
-            if forget_message:
-                self._db.execute(
-                    "UPDATE drafts SET telegram_message_id = NULL WHERE id = %s", (draft_id,)
-                )
+            self._db.execute(
+                "UPDATE drafts SET telegram_message_id = NULL WHERE id = %s", (draft_id,)
+            )
             self._db.execute(
                 "UPDATE approval_tokens SET used_at = now()"
                 " WHERE draft_id = %s AND used_at IS NULL",
@@ -1125,28 +1122,89 @@ class Repository:
 
         return self._run("drop card tokens", work)
 
-    def record_card_message(self, draft_id: str, rev: int, chat_id: int, message_id: int) -> bool:
+    def record_card_message(
+        self, draft_id: str, rev: int, chat_id: int, message_id: int, tokens: Collection[str]
+    ) -> bool:
         """Store the message a fresh card for ``rev`` was sent as. Runner only.
 
-        False when nothing was stored: the draft is unknown, stopped waiting,
-        moved past ``rev`` or expired since the card went out. Decide edits the
-        existing card in place, so it never records a new message here (its
-        role, fa_approver, holds no grant on ``telegram_chat_id``).
+        ``tokens`` are the hashes behind the card's buttons, none for a dry run's card.
+        False when nothing was stored: the draft is unknown, stopped waiting, moved past
+        ``rev`` or expired since the card went out, or another job drew its card
+        meanwhile (see ``release_card``). Decide uses ``keep_card_message``, since its
+        role (fa_approver) holds no grant on ``telegram_chat_id``.
         """
         if chat_id <= 0 or message_id <= 0:
             raise ValueError("chat and message ids are positive")
-        updated = self._run(
+        return self._run(
             "record card message",
             lambda: (
-                self._db.execute(
+                self._card_is_ours(draft_id, tokens)
+                and self._db.execute(
                     "UPDATE drafts SET telegram_chat_id = %s, telegram_message_id = %s"
                     " WHERE id = %s AND status = 'awaiting_approval' AND current_rev = %s"
                     " AND expires_at > clock_timestamp()",
                     (chat_id, message_id, draft_id, rev),
                 ).rowcount
+                == 1
             ),
         )
-        return updated == 1
+
+    def keep_card_message(
+        self, draft_id: str, rev: int, message_id: int, tokens: Collection[str]
+    ) -> bool:
+        """Store again the message ``replace_card_tokens`` forgot, now that it shows ``rev``.
+
+        Like ``record_card_message``, but the chat stays as it was recorded, and a
+        message another job recorded since is not replaced.
+        """
+        if message_id <= 0:
+            raise ValueError("message ids are positive")
+        return self._run(
+            "keep card message",
+            lambda: (
+                self._card_is_ours(draft_id, tokens)
+                and self._db.execute(
+                    "UPDATE drafts SET telegram_message_id = %s"
+                    " WHERE id = %s AND status = 'awaiting_approval' AND current_rev = %s"
+                    " AND telegram_message_id IS NULL AND expires_at > clock_timestamp()",
+                    (message_id, draft_id, rev),
+                ).rowcount
+                == 1
+            ),
+        )
+
+    def release_card(self, draft_id: str, tokens: Collection[str]) -> None:
+        """After a card that may have arrived: end every button of the draft if another
+        job drew its card meanwhile.
+
+        Two jobs may draw the same card at once, and nothing tells whose edit Telegram
+        applied last. The buttons of the earlier token set are dead, so if that one came
+        last, the live tokens are on no card and nothing would ever draw it again.
+        Without any live token the next pass does. A lock around the drawing would do the
+        same, but the laptop's role could hold it and so block the owner's cards.
+        """
+        self._run("release card", lambda: self._card_is_ours(draft_id, tokens))
+
+    def _card_is_ours(self, draft_id: str, tokens: Collection[str]) -> bool:
+        """Whether the card drawn with ``tokens`` is the last one drawn; if not, no button
+        of the draft stays live. Inside the caller's transaction."""
+        # Whoever replaces the tokens locks the draft first too.
+        self._db.execute("SELECT 1 FROM drafts WHERE id = %s FOR NO KEY UPDATE", (draft_id,))
+        unused = {
+            row[0]
+            for row in self._db.execute(
+                "SELECT token_hash FROM approval_tokens WHERE draft_id = %s AND used_at IS NULL",
+                (draft_id,),
+            )
+        }
+        # One is enough: the owner may already have tapped a button of this very card.
+        if not unused.isdisjoint(tokens) or (not unused and not tokens):
+            return True
+        self._db.execute(
+            "UPDATE approval_tokens SET used_at = now() WHERE draft_id = %s AND used_at IS NULL",
+            (draft_id,),
+        )
+        return False
 
     def refuse_card(self, draft_id: str, rev: int, reason: str) -> bool:
         """Cancel a waiting draft whose card cannot be shown; False if it moved on.
