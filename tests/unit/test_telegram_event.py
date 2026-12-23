@@ -122,6 +122,8 @@ def test_the_limit_of_an_event_counts_bytes_not_characters() -> None:
     fits = event()
     fits += " " * (MAX_EVENT_BYTES - len(fits))
     assert isinstance(read_event(fits, OWNER), OtherEvent)
+    with pytest.raises(EventError, match="malformed"):
+        read_event(fits + " ", OWNER)
 
 
 def test_the_longest_text_fits_whatever_its_characters() -> None:
