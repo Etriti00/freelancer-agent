@@ -107,7 +107,6 @@ def test_minimal_config_gets_bid_conserving_defaults() -> None:
     assert config.caps.max_drafts_per_run == 2
     assert config.caps.max_drafts_per_day == 4
     assert config.caps.bids_kept_in_reserve == 1
-    assert config.pricing.owner_below_floor == "refuse"
     assert config.pricing.min_fixed_price_usd == Decimal(30)
     assert config.fit.max_triage_per_run == 40
 
@@ -161,7 +160,9 @@ def test_caps_may_use_the_whole_allowance_exactly() -> None:
         (("pricing", "min_fixed_price_usd"), 0, "greater than 0"),
         (("pricing", "min_hourly_rate_usd"), float("inf"), "finite number"),
         (("pricing", "min_hourly_rate_usd"), "12.345", "decimal places"),
-        (("pricing", "owner_below_floor"), "allow", "'refuse' or 'confirm'"),
+        # Prices outside the limits are always refused, so there is nothing to set.
+        (("pricing", "owner_below_floor"), "confirm", "Extra inputs are not permitted"),
+        (("pricing", "owner_above_ceiling"), "confirm", "Extra inputs are not permitted"),
         (("llm", "critic"), _model("mistral"), "anthropic"),
         (("llm", "critic"), {**_model(), "model": "   "}, "should match pattern"),
         (("profile", "signature"), "etrit", "should match pattern"),
