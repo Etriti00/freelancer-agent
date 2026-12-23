@@ -126,13 +126,22 @@ class _Fetched:
 def bid_allowance(reader: DiscoveryReader, config: AppConfig, now: datetime) -> BidAllowance:
     """The bids that can still be spent, and the projects that already have one."""
     user = reader.get_self()
+    limit = bid_limit(user, config)
+    bids = reader.own_bids(user.id)
+    return BidAllowance(bids_left(limit, bids, now), projects_already_bid(bids))
+
+
+def bid_limit(user: SelfUser, config: AppConfig) -> int:
     if user.membership_package is None:
         raise AllowanceUnknownError("the account reports no membership package")
-    bids = reader.own_bids(user.id)
+    return min(user.membership_package.bid_limit, config.caps.bid_allowance)
+
+
+def bids_left(limit: int, bids: BidPage, now: datetime) -> int:
+    """``bids`` are all of the owner's: a retracted one was spent as well."""
     window_start = (now - ALLOWANCE_WINDOW).timestamp()
     spent = sum(bid.time_submitted >= window_start for bid in bids.bids)
-    limit = min(user.membership_package.bid_limit, config.caps.bid_allowance)
-    return BidAllowance(max(0, limit - spent), projects_already_bid(bids))
+    return max(0, limit - spent)
 
 
 def discover(

@@ -49,6 +49,13 @@ class StatusNote(StrEnum):
     DRAFT_CHANGED = "This draft changed"
     EXPIRED = "Expired"
     REJECTED = "Rejected"
+    PRICE_POLICY = "Price no longer allowed, draft cancelled"
+    APPROVAL_MISMATCH = "Not what you approved, draft cancelled"
+    REFUSED = "Freelancer refused the bid"
+    UNCONFIRMED = "Sent, not confirmed yet"
+    NOT_SENT_YET = "Not sent yet, the hourly run tries again"
+    CAPS_REACHED = "Daily limit reached, not sent yet"
+    PAUSED = "Paused, not sent yet"
 
 
 class Action(StrEnum):

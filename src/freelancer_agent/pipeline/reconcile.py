@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Final, Protocol
 
 from freelancer_agent.config import AppConfig
@@ -49,7 +49,7 @@ _OUTAGE: Final = frozenset({"unavailable", "403", "429"})
 # How far Freelancer's clock may be behind ours when a bid is matched to an approval.
 CLOCK_MARGIN: Final = timedelta(minutes=5)
 # The status of a project that still takes bids.
-_OPEN: Final = "active"
+OPEN_PROJECT: Final = "active"
 _NOTES: Final = {
     Reason.DRAFT_TTL: StatusNote.EXPIRED,
     Reason.APPROVAL_EXPIRED: StatusNote.EXPIRED,
@@ -140,7 +140,7 @@ class Reconciler:
         except FreelancerApiError as error:
             if error.code == "401" or (user is None and error.code == "403"):
                 raise  # The token is refused: nothing may be decided or started.
-            done.faults.append(_api_code("own_bids", error))
+            done.faults.append(api_code("own_bids", error))
             # The others may still settle by themselves; nothing to look at yet.
             for draft in [draft for draft in unknown if draft.stalled]:
                 done.unconfirmed.append(draft.project_id)
@@ -149,7 +149,7 @@ class Reconciler:
             return
         for draft in unknown:
             placed = _bid_on(draft.project_id, bids)
-            if placed is not None and _can_be_from(draft, placed):
+            if placed is not None and placed_since(draft.approved_at, placed):
                 self._move(
                     done, draft, DraftStatus.SUBMITTED, Reason.OWN_BID_FOUND, remote_id=placed.id
                 )
@@ -187,14 +187,14 @@ class Reconciler:
                 if error.code == "401":
                     raise  # Unlike a 403, which can be about this one project.
                 # Not proof that it closed: the draft keeps its status.
-                done.faults.append(_api_code("project", error))
+                done.faults.append(api_code("project", error))
                 if error.code in _OUTAGE or error.code.startswith("5"):
                     failed_reads += 1
                     if failed_reads == MAX_FAILED_READS:
                         return
                 continue
             failed_reads = 0
-            if project.status != _OPEN:
+            if project.status != OPEN_PROJECT:
                 self._move(done, draft, DraftStatus.CANCELLED, Reason.PROJECT_CLOSED)
 
     def _settle_rejected(self, done: Reconciled) -> None:
@@ -251,13 +251,12 @@ def _bid_on(project_id: int, bids: Iterable[Bid]) -> Bid | None:
     )
 
 
-def _can_be_from(draft: OpenDraft, bid: Bid) -> bool:
-    """Whether one of the draft's submits could have placed this bid: one from before
+def placed_since(approved_at: datetime | None, bid: Bid) -> bool:
+    """Whether a submit of the draft approved then could have placed this bid: one from before
     the approval, retracted perhaps, says nothing about them. Not measured from the
     claim, since a retry has a new one and the first submit's bid may show up late."""
-    approved_at = draft.approved_at
     return approved_at is None or bid.time_submitted >= (approved_at - CLOCK_MARGIN).timestamp()
 
 
-def _api_code(call: str, error: FreelancerApiError) -> str:
+def api_code(call: str, error: FreelancerApiError) -> str:
     return f"{call}:{error.code}"

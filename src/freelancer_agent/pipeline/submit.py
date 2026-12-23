@@ -1,0 +1,230 @@
+"""Submit one approved bid (spec section 5, submit protocol).
+
+Until the bid is sent, everything that speaks against it either puts the draft back to
+approved, so that the hourly run tries again, or cancels it. Once it is sent, only what
+Freelancer answered counts: an unclear answer is left as unknown, and the hourly run
+settles it by looking for the bid.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from decimal import Decimal
+from enum import StrEnum
+from typing import Final, assert_never
+
+from freelancer_agent.config import AppConfig
+from freelancer_agent.domain.money import from_minor
+from freelancer_agent.domain.pricing_policy import may_still_send
+from freelancer_agent.domain.schedule import local_day_start
+from freelancer_agent.domain.transitions import DraftStatus, Reason
+from freelancer_agent.freelancer.bids import (
+    BidSender,
+    NotSent,
+    Placed,
+    Refused,
+    SendResult,
+    Unknown,
+)
+from freelancer_agent.freelancer.client import FreelancerApiError
+from freelancer_agent.freelancer.mapping import UnusableProjectError, pricing_context
+from freelancer_agent.freelancer.schemas import Bid, Project
+from freelancer_agent.pipeline.cards import CardResult, CardsService
+from freelancer_agent.pipeline.discover import AllowanceUnknownError, bid_limit, bids_left
+from freelancer_agent.pipeline.reconcile import (
+    OPEN_PROJECT,
+    ReconcileReader,
+    api_code,
+    placed_since,
+)
+from freelancer_agent.store.repository import StoreError
+from freelancer_agent.store.submits import Claim, ClaimRefusal, SubmitRepository
+from freelancer_agent.telegram.render import StatusNote
+
+
+class Lost(StrEnum):
+    """The claim ended while this job held it; whoever judged it stands."""
+
+    CLAIM_LOST = "claim_lost"
+
+
+@dataclass(frozen=True, slots=True)
+class Submitted:
+    """What one submit did, for the log and the owner's alert; codes and ids only."""
+
+    outcome: Reason | ClaimRefusal | Lost
+    project_id: int | None = None
+    # Freelancer's answer to a bid it refused.
+    answer: str | None = None
+    faults: tuple[str, ...] = ()
+    # Why the card does not show how it ended.
+    card_problem: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _End:
+    target: DraftStatus
+    reason: Reason
+    note: StatusNote
+    remote_id: int | None = None
+    fault: str | None = None
+    answer: str | None = None
+
+
+def _again(reason: Reason, note: StatusNote, fault: str | None = None) -> _End:
+    return _End(DraftStatus.APPROVED, reason, note, fault=fault)
+
+
+def _never(reason: Reason, note: StatusNote) -> _End:
+    return _End(DraftStatus.CANCELLED, reason, note)
+
+
+_NOT_YET: Final = StatusNote.NOT_SENT_YET
+
+
+class Submitter:
+    def __init__(  # noqa: PLR0913
+        self,
+        repo: SubmitRepository,
+        reader: ReconcileReader,
+        sender: BidSender,
+        cards: CardsService,
+        config: AppConfig,
+        *,
+        clock: Callable[[], datetime],
+    ) -> None:
+        self._repo = repo
+        self._reader = reader
+        self._sender = sender
+        self._cards = cards
+        self._config = config
+        self._clock = clock
+
+    def submit(self, draft_id: str) -> Submitted:
+        """At most one bid for this draft. The caller has checked the switches."""
+        claim = self._repo.claim(draft_id, timedelta(hours=self._config.caps.draft_ttl_hours))
+        if isinstance(claim, ClaimRefusal):
+            return Submitted(claim)
+        if claim.bid.content_hash() != claim.approved_hash:
+            return self._finish(
+                claim, _never(Reason.APPROVAL_MISMATCH, StatusNote.APPROVAL_MISMATCH)
+            )
+        try:
+            bidder_id, objection = self._preflight(claim)
+        except (FreelancerApiError, AllowanceUnknownError) as error:
+            code = (
+                api_code("preflight", error)
+                if isinstance(error, FreelancerApiError)
+                else "preflight:allowance_unknown"
+            )
+            return self._finish(claim, _again(Reason.PREFLIGHT_TRANSIENT, _NOT_YET, code))
+        if objection is not None:
+            return self._finish(claim, objection)
+        sent = self._sender.send(claim.bid, bidder_id, lambda: self._repo.may_send(claim))
+        return self._finish(claim, _judge(sent))
+
+    def _preflight(self, claim: Claim) -> tuple[int, _End | None]:
+        """The owner's Freelancer id, and what speaks against sending now."""
+        user = self._reader.get_self()
+        # All bids, not only those on this project: a filter the API did not apply as
+        # expected would look like proof that there is none.
+        bids = self._reader.own_bids(user.id)
+        project = self._reader.get_project(claim.project_id)
+        now = self._clock()
+        return user.id, (
+            _already_there(claim, bids.bids)
+            or self._not_allowed(claim, project)
+            or self._too_many(claim, bids_left(bid_limit(user, self._config), bids, now), now)
+            # Last, so that a pause of this very moment still counts.
+            or self._paused()
+        )
+
+    def _not_allowed(self, claim: Claim, project: Project) -> _End | None:
+        if project.status != OPEN_PROJECT:
+            return _never(Reason.PROJECT_CLOSED, StatusNote.PROJECT_CLOSED)
+        bid = claim.bid
+        try:
+            allowed = may_still_send(
+                from_minor(bid.amount_minor),
+                currency=bid.currency,
+                floor=from_minor(bid.floor_minor),
+                ceiling=from_minor(bid.ceiling_minor),
+                est_hours_low=claim.hours_low_clamped or Decimal(0),
+                ctx=pricing_context(project),
+                pricing=self._config.pricing,
+            )
+        except UnusableProjectError:
+            allowed = False
+        return None if allowed else _never(Reason.PRICE_POLICY, StatusNote.PRICE_POLICY)
+
+    def _too_many(self, claim: Claim, left: int, now: datetime) -> _End | None:
+        others = self._repo.other_submits(claim, local_day_start(now, self._config))
+        caps = self._config.caps
+        if left - others.unsettled <= caps.bids_kept_in_reserve:
+            return _again(Reason.NO_BIDS_LEFT, StatusNote.NO_BIDS_LEFT)
+        if others.today >= caps.max_drafts_per_day:
+            return _again(Reason.CAPS_REACHED, StatusNote.CAPS_REACHED)
+        return None
+
+    def _paused(self) -> _End | None:
+        if self._repo.runtime_state().paused:
+            return _again(Reason.KILL_SWITCH, StatusNote.PAUSED)
+        return None
+
+    def _finish(self, claim: Claim, end: _End) -> Submitted:
+        faults = [end.fault] if end.fault is not None else []
+        try:
+            kept = self._repo.settle(claim, end.target, end.reason, remote_id=end.remote_id)
+        except StoreError as error:
+            # The claim stays open, and the hourly run finds out what became of it.
+            faults.append(f"settle:store:{error.sqlstate}")
+            return Submitted(end.reason, claim.project_id, end.answer, tuple(faults))
+        if not kept:
+            return Submitted(Lost.CLAIM_LOST, claim.project_id, end.answer, tuple(faults))
+        return Submitted(
+            end.reason, claim.project_id, end.answer, tuple(faults), self._show(claim, end.note)
+        )
+
+    def _show(self, claim: Claim, note: StatusNote) -> str | None:
+        try:
+            shown = self._cards.close(claim.draft_id, note)
+        except StoreError as error:
+            return f"store:{error.sqlstate}"
+        return None if shown.result is CardResult.CLOSED else shown.detail or shown.result.value
+
+
+def _already_there(claim: Claim, bids: tuple[Bid, ...]) -> _End | None:
+    """A bid of the owner's on the project: never a second one.
+
+    One they retracted before they approved this draft is no longer in the way.
+    """
+    mine = [bid for bid in bids if bid.project_id == claim.project_id]
+    ours = [bid for bid in mine if placed_since(claim.approved_at, bid)]
+    counting = ours or [bid for bid in mine if not bid.retracted]
+    if not counting:
+        return None
+    newest = max(counting, key=lambda bid: bid.time_submitted)
+    note = StatusNote.SUBMITTED if ours else StatusNote.ALREADY_BID
+    return _End(DraftStatus.SUBMITTED, Reason.OWN_BID_FOUND, note, remote_id=newest.id)
+
+
+def _judge(sent: SendResult) -> _End:
+    match sent:
+        case Placed():
+            return _End(
+                DraftStatus.SUBMITTED,
+                Reason.BID_PLACED,
+                StatusNote.SUBMITTED,
+                remote_id=sent.bid_id,
+            )
+        case Refused():
+            answer = str(sent.status) if sent.code is None else f"{sent.status}:{sent.code}"
+            return _End(DraftStatus.FAILED, Reason.API_REJECTED, StatusNote.REFUSED, answer=answer)
+        case Unknown():
+            return _End(DraftStatus.SUBMIT_UNKNOWN, Reason.OUTCOME_UNKNOWN, StatusNote.UNCONFIRMED)
+        case NotSent():
+            return _again(Reason.PREFLIGHT_TRANSIENT, _NOT_YET, "too_late")
+        case _:
+            assert_never(sent)
