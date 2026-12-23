@@ -454,6 +454,54 @@ class TestDispatching:
         assert done.faults == ["dispatch:http_401"]
 
 
+class TestRejected:
+    @pytest.mark.parametrize("source", ["runner", "mcp"])
+    @pytest.mark.parametrize("before", ["new", "drafted"])
+    def test_a_rejected_project_is_settled(
+        self, reconciler: Reconciler, db: Conn, source: str, before: str
+    ) -> None:
+        insert_draft(db, insert_project(db, 1), status="rejected", source=source)
+        insert_project(db, 2)
+        db.execute("UPDATE projects SET disposition = %s", (before,))
+        done = run(reconciler, db, submits_allowed=False)
+        assert done.faults == []
+        assert dispositions(db) == {1: "rejected", 2: before}
+
+    @pytest.mark.parametrize("ended", ["expired", "cancelled"])
+    def test_other_endings_are_no_rejection(
+        self, reconciler: Reconciler, db: Conn, ended: Any
+    ) -> None:
+        insert_draft(db, insert_project(db, 1), status=ended, source="mcp")
+        run(reconciler, db)
+        assert dispositions(db) == {1: "new"}
+
+    def test_what_is_known_since_stands(
+        self, reconciler: Reconciler, db: Conn, freelancer_stub: StubFreelancer
+    ) -> None:
+        """A newer draft the owner asked for, and a fact learned after the rejection."""
+        for project_id in (1, 2):
+            insert_draft(db, insert_project(db, project_id), status="rejected")
+        insert_draft(db, 1, source="mcp")
+        db.execute("UPDATE projects SET disposition = 'closed' WHERE id = 2")
+        is_open(freelancer_stub, 1)
+        run(reconciler, db)
+        assert dispositions(db) == {1: "new", 2: "closed"}
+
+    def test_a_refused_change_is_reported_and_stops_nothing(
+        self, reconciler: Reconciler, db: Conn, submits: Submits
+    ) -> None:
+        reset_role(db)
+        db.execute("ALTER TABLE projects ADD CHECK (disposition <> 'rejected')")
+        insert_draft(db, insert_project(db, 1), status="rejected")
+        overdue = insert_open_draft(db, 2, "approved", approved_ago=OVERDUE)
+        assert "store:23514" in run(reconciler, db).faults
+        assert submits.started == [overdue]
+
+
+def dispositions(db: Conn) -> dict[int, str]:
+    return dict(db.execute("SELECT id, disposition FROM projects").fetchall())
+
+
 def test_a_draft_the_database_refuses_to_move_does_not_stop_the_others(
     reconciler: Reconciler, db: Conn
 ) -> None:
