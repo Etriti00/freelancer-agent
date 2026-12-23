@@ -74,7 +74,7 @@ def test_with_the_budget_used_up_the_projects_wait(world: World, config: Path) -
     assert world.command("hourly", config).code == 0
     assert (len(world.claude.requests), world.projects()) == (1, {1: "new", 2: "new"})
     (told,) = world.cards()
-    assert "budget" in told["text"]
+    assert "Daily LLM budget reached" in told["text"]
     # The next run may not ask at all, and says nothing new.
     assert world.command("hourly", config).code == 0
     assert (len(world.claude.requests), len(world.cards())) == (1, 1)
