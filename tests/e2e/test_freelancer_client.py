@@ -393,6 +393,15 @@ class TestClientProfile:
         assert freelancer_stub.requests == []
 
 
+class TestProject:
+    def test_an_answer_about_another_project_is_refused(
+        self, freelancer_stub: StubFreelancer
+    ) -> None:
+        freelancer_stub.success("projects/0.1/projects/7/", project_json(id=8))
+        with pytest.raises(FreelancerApiError, match="asked for project 7, got 8"):
+            client(freelancer_stub, Sleeps()).get_project(7)
+
+
 class TestConstruction:
     @pytest.mark.parametrize(
         "url",

@@ -43,12 +43,12 @@ from freelancer_agent.store.repository import AnalysisRecord
 
 TRIAGE = load("triage", 2)
 VALUE = load("value", 1)
-# UTF-8 bytes of client text per call: triage reads a summary, the value analysis
-# up to about 40,000 bytes of the post. With the system rules, the facts and a
-# schema correction, a request stays below the service's MAX_PROMPT_BYTES (a test
-# checks the worst case), so no post can make a call impossible.
-TRIAGE_DESCRIPTION_BYTES = 12_000
-VALUE_DESCRIPTION_BYTES = 40_000
+# UTF-8 bytes of client text per call. Triage reads as much as the value analysis:
+# bait it did not see would be found out only by the dearer model. With the system
+# rules, the facts and a schema correction, a request stays below the service's
+# MAX_PROMPT_BYTES (a test checks the worst case), so no post can make a call
+# impossible.
+DESCRIPTION_BYTES = 40_000
 TITLE_BYTES = 1_000
 # Skill names come from Freelancer's catalogue; each is bounded anyway.
 SKILL_NAME_CHARS = 60
@@ -133,7 +133,7 @@ def triage(llm: LLMService, project: Project, config: AppConfig, *, trace_id: st
             facts("facts", [*project_lines(project), _skills_line(project, own)]),
             facts("word_search", [f"warnings about the whole post: {warnings}"]),
             untrusted("project_title", clip(project.title, TITLE_BYTES)),
-            untrusted("project_description", clip(project.description, TRIAGE_DESCRIPTION_BYTES)),
+            untrusted("project_description", clip(project.description, DESCRIPTION_BYTES)),
         )
     )
     output = llm.complete(
@@ -142,6 +142,7 @@ def triage(llm: LLMService, project: Project, config: AppConfig, *, trace_id: st
         user=user,
         schema=TriageOutput,
         context=CallContext(trace_id=trace_id, prompt_version=TRIAGE.id, project_id=project.id),
+        fallback_when_answered=False,
     ).value
     return Triaged(
         project_id=project.id,
@@ -164,12 +165,21 @@ def analyse(
     """
     if triaged.project_id != project.id:
         raise ValueError("the triage result belongs to another project")
+    # The client may have changed the text since triage read it.
+    signals = tuple(
+        dict.fromkeys(
+            (
+                *triaged.signals,
+                *scan_untrusted(f"{project.title}\n{project.description or ''}"),
+            )
+        )
+    )
     ctx = pricing_context(project)
     user = "\n\n".join(
         (
             facts("facts", [*project_lines(project), _competition(project)]),
             untrusted("project_title", clip(project.title, TITLE_BYTES)),
-            untrusted("project_description", clip(project.description, VALUE_DESCRIPTION_BYTES)),
+            untrusted("project_description", clip(project.description, DESCRIPTION_BYTES)),
         )
     )
     value = llm.complete(
@@ -178,6 +188,7 @@ def analyse(
         user=user,
         schema=ValueOutput,
         context=CallContext(trace_id=trace_id, prompt_version=VALUE.id, project_id=project.id),
+        fallback_when_answered=False,
     ).value
     try:
         # Second floor check (ADR 0006): the estimate can raise the floor.
@@ -197,7 +208,7 @@ def analyse(
         red_flags=(
             *triaged.red_flags,
             *(f"scope: {risk}" for risk in value.scope_risks),
-            *(INJECTION_FLAG_PREFIX + signal.value for signal in triaged.signals),
+            *(INJECTION_FLAG_PREFIX + signal.value for signal in signals),
         ),
         prompt_versions=f"{TRIAGE.id},{VALUE.id}",
         price_rationale=value.price.rationale,
@@ -206,7 +217,7 @@ def analyse(
         record=record,
         policy=policy,
         period_days=value.price.period_days,
-        injection_flag=bool(triaged.signals),
+        injection_flag=bool(signals),
     )
 
 

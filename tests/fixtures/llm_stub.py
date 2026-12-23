@@ -68,10 +68,10 @@ def message(
     }
 
 
-def api_error(status: int, kind: str) -> Reply:
+def api_error(status: int, kind: str, *, message: str = "stub error") -> Reply:
     return Reply(
         status=status,
-        body={"type": "error", "error": {"type": kind, "message": "stub error"}},
+        body={"type": "error", "error": {"type": kind, "message": message}},
     )
 
 
@@ -124,10 +124,10 @@ def response(
     }
 
 
-def openai_error(status: int, kind: str) -> Reply:
+def openai_error(status: int, kind: str, *, code: str | None = None) -> Reply:
     return Reply(
         status=status,
-        body={"error": {"message": "stub error", "type": kind, "param": None, "code": None}},
+        body={"error": {"message": "stub error", "type": kind, "param": None, "code": code}},
     )
 
 

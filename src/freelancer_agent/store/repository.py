@@ -64,6 +64,15 @@ BID_SPENDING_STATUSES = (
     DraftStatus.SUBMIT_UNKNOWN,
 )
 
+# A project gets no second bid draft while one of these exists. They are the ones of
+# the index drafts_one_live_bid_per_project_idx.
+LIVE_BID_STATUSES = (*BID_SPENDING_STATUSES, DraftStatus.SUBMITTED)
+_LIVE_BID: Final = [status.value for status in LIVE_BID_STATUSES]
+# How far the clocks of Freelancer and of the database may differ.
+_CLOCK_SKEW: Final = timedelta(hours=1)
+# How long the check before a draft waits for a laptop draft that is being stored.
+_PROBE_WAIT: Final = "500ms"
+
 # An original submit can still be on the wire about 3.5 minutes after its claim
 # (spec section 5, step 4); a claim this old can no longer reach Freelancer.
 CLAIM_STALLED_AFTER = timedelta(minutes=10)
@@ -652,6 +661,116 @@ class Repository:
         )
         if updated != 1:
             raise LookupError(f"project {project_id} is not stored")
+
+    def decide_project(
+        self, project_id: int, disposition: Disposition, skip_reason: SkipReason | None = None
+    ) -> bool:
+        """Like ``set_disposition``, but only for a project nobody decided on yet.
+
+        False when it is no longer ``new``: that decision stands.
+        """
+        if skip_reason is not None and disposition not in _SKIPPED:
+            raise ValueError("a skip reason belongs only to a skipped disposition")
+        return self._run(
+            "decide project",
+            lambda: (
+                self._db.execute(
+                    "UPDATE projects SET disposition = %s, skip_reason = %s"
+                    " WHERE id = %s AND disposition = 'new'",
+                    (
+                        disposition.value,
+                        None if skip_reason is None else skip_reason.value,
+                        project_id,
+                    ),
+                ).rowcount
+                == 1
+            ),
+        )
+
+    def with_live_draft(self, project_ids: Collection[int]) -> set[int]:
+        """Those that can get no draft now, since one of them is live or was sent.
+
+        A project the laptop drafted is still ``new``: that role may not settle it.
+        """
+        rows = self._run(
+            "find live drafts",
+            lambda: self._db.execute(
+                "SELECT project_id FROM drafts WHERE project_id = ANY(%s)"
+                " AND kind = 'bid' AND status = ANY(%s)",
+                (list(project_ids), _LIVE_BID),
+            ).fetchall(),
+        )
+        return {row[0] for row in rows}
+
+    def undecided_projects(
+        self, since: datetime, limit: int, *, seed: int = 0, last: Collection[int] = ()
+    ) -> list[int]:
+        """Projects submitted since then that no run has decided on yet, without
+        those that have a live bid draft (see ``with_live_draft``).
+
+        The watermark moves past them, so this is how a later run finds them again.
+        They come in an order that differs with ``seed``: when there are more than
+        ``limit``, one client's flood of posts must not hide the others every time.
+        Those in ``last`` follow after all others.
+        """
+        _require_aware(since, "since")
+        if limit <= 0:
+            raise ValueError("the limit must be positive")
+        rows = self._run(
+            "list undecided projects",
+            lambda: self._db.execute(
+                "SELECT id FROM projects WHERE disposition = 'new' AND purged_at IS NULL"
+                # Seen after it was submitted; this is the column with an index.
+                " AND first_seen_at >= %s AND submitted_at >= %s"
+                " AND NOT EXISTS (SELECT 1 FROM drafts WHERE project_id = projects.id"
+                " AND kind = 'bid' AND status = ANY(%s))"
+                " ORDER BY id = ANY(%s::bigint[]), hashint8extended(id, %s), id LIMIT %s",
+                (since - _CLOCK_SKEW, since, _LIVE_BID, list(last), seed, limit),
+            ).fetchall(),
+        )
+        return [row[0] for row in rows]
+
+    def clients_of(self, project_ids: Collection[int]) -> set[int]:
+        """The clients of these projects, as far as they are known."""
+        rows = self._run(
+            "list clients",
+            lambda: self._db.execute(
+                "SELECT DISTINCT client_id FROM projects WHERE id = ANY(%s)"
+                " AND client_id IS NOT NULL",
+                (list(project_ids),),
+            ).fetchall(),
+        )
+        return {row[0] for row in rows}
+
+    def can_be_drafted(self, project_id: int) -> bool:
+        """Whether a draft could be stored now; asked before the models are paid.
+
+        Inserts one and takes it back. Only that meets a laptop draft that is not
+        committed yet (``StoreError``, 55P03, after ``_PROBE_WAIT``). Locking the
+        project instead would also meet every other row the laptop role may write about
+        it, and of those it can hold any number.
+        """
+
+        def work() -> bool:
+            row = self._db.execute(
+                "SELECT 1 FROM projects WHERE id = %s AND disposition = 'new'"
+                " AND purged_at IS NULL"
+                " AND NOT EXISTS (SELECT 1 FROM drafts WHERE project_id = projects.id"
+                " AND kind = 'bid' AND status = ANY(%s))",
+                (project_id, _LIVE_BID),
+            ).fetchone()
+            if row is None:
+                return False
+            with self._db.transaction(force_rollback=True):
+                self._db.execute("SELECT set_config('lock_timeout', %s, true)", (_PROBE_WAIT,))
+                self._db.execute(
+                    "INSERT INTO drafts (kind, project_id, source, expires_at)"
+                    " VALUES ('bid', %s, 'runner', now() + interval '1 hour')",
+                    (project_id,),
+                )
+            return True
+
+        return self._run("check project", work)
 
     # Bid allowance ---------------------------------------------------------
 
@@ -1274,6 +1393,23 @@ class Repository:
             " WHERE created_at >= %s",
             (since,),
         )
+
+    def runner_events(self, events: Collection[str], since: datetime) -> list[tuple[str, int]]:
+        """The runner's audit events of these kinds about projects without a draft, as
+        (event, project)."""
+        _require_aware(since, "since")
+        rows = self._run(
+            "list audit events",
+            lambda: self._db.execute(
+                # Every role may add rows, but the database sets the actor. The log
+                # only grows, and "no draft" lets the index on (draft_id, at) serve.
+                "SELECT event, project_id FROM audit_log WHERE draft_id IS NULL"
+                " AND at >= %s AND event = ANY(%s) AND actor = 'runner'"
+                " AND project_id IS NOT NULL",
+                (since, list(events)),
+            ).fetchall(),
+        )
+        return [(row[0], row[1]) for row in rows]
 
     # Runtime state and runs ------------------------------------------------
 

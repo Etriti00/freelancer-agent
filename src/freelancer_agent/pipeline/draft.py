@@ -12,13 +12,14 @@ price or period: those are bid fields the owner may change on their own.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from freelancer_agent.config import AppConfig
+from freelancer_agent.domain.content_hash import normalize_text
 from freelancer_agent.domain.pricing_policy import ProjectType
 from freelancer_agent.domain.proposal_checks import (
     MAX_PROPOSAL_UNITS,
@@ -27,11 +28,10 @@ from freelancer_agent.domain.proposal_checks import (
     ProposalWarning,
     check_proposal,
 )
-from freelancer_agent.domain.selection import SkipReason
 from freelancer_agent.freelancer.schemas import Project
 from freelancer_agent.llm.service import CallContext, LLMService
 from freelancer_agent.llm.types import Role
-from freelancer_agent.pipeline.analysis import Analysed, Skipped, project_lines
+from freelancer_agent.pipeline.analysis import Analysed, project_lines
 from freelancer_agent.prompts import clip, facts, load, untrusted
 from freelancer_agent.store.repository import NewBidDraft
 
@@ -79,7 +79,15 @@ class CriticOutput(BaseModel):
 class Proposal:
     text: str
     warnings: tuple[ProposalWarning, ...]
-    attempts: int
+    # Why each earlier attempt was turned down, as codes.
+    rejections: tuple[tuple[str, ...], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Rejected:
+    """No attempt was accepted; the codes say why, attempt by attempt."""
+
+    rejections: tuple[tuple[str, ...], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,11 +95,23 @@ class _Rejection:
     issues: tuple[ProposalIssue, ...]
     review: CriticOutput | None
 
+    @property
+    def codes(self) -> tuple[str, ...]:
+        review = self.review
+        if review is None:
+            return tuple(issue.value for issue in self.issues)
+        found = {
+            "critic_revise": review.verdict == "revise",
+            "followed_untrusted_instructions": review.followed_untrusted_instructions,
+            "unsupported_claims": review.unsupported_claims,
+        }
+        return tuple(code for code, raised in found.items() if raised)
+
 
 def write_proposal(
     llm: LLMService, project: Project, analysed: Analysed, config: AppConfig, *, trace_id: str
-) -> Proposal | Skipped:
-    """A proposal that passed the checks and the critic, or ``proposal_rejected``.
+) -> Proposal | Rejected:
+    """A proposal that passed the checks and the critic, or why none did.
 
     Raises the service's errors when a model cannot be reached within budget; a
     project is never drafted without its critic review.
@@ -99,18 +119,23 @@ def write_proposal(
     links = tuple(AllowedLink.parse(spec) for spec in config.profile.allowed_links)
     context = CallContext(trace_id=trace_id, prompt_version=PROPOSAL.id, project_id=project.id)
     rejection: _Rejection | None = None
-    for attempt in range(1, ATTEMPTS + 1):
-        text = llm.complete(
+    rejections: list[tuple[str, ...]] = []
+    for _ in range(ATTEMPTS):
+        written = llm.complete(
             Role.GENERATOR,
             system=PROPOSAL.system,
             user=_generator_request(project, analysed, config, rejection),
             schema=ProposalOutput,
             context=context,
+            fallback_when_answered=False,
         ).value.text
+        # As it will be stored: some characters grow, which could pass the limit.
+        text = normalize_text(written)
         report = check_proposal(text, links)
         if report.blocked:
             # Blocked text is never shown to the critic: it cannot be sent anyway.
             rejection = _Rejection(report.issues, None)
+            rejections.append(rejection.codes)
             continue
         review = llm.complete(
             Role.CRITIC,
@@ -118,21 +143,24 @@ def write_proposal(
             user=_critic_request(project, analysed, config, text, report.warnings),
             schema=CriticOutput,
             context=CallContext(trace_id=trace_id, prompt_version=CRITIC.id, project_id=project.id),
+            fallback_when_answered=False,
         ).value
         if review.accepts:
-            return Proposal(text=text, warnings=report.warnings, attempts=attempt)
+            return Proposal(text, report.warnings, tuple(rejections))
         rejection = _Rejection((), review)
-    return Skipped(SkipReason.PROPOSAL_REJECTED)
+        rejections.append(rejection.codes)
+    return Rejected(tuple(rejections))
 
 
 def new_bid_draft(
     project: Project, analysed: Analysed, proposal: Proposal, config: AppConfig, *, trace_id: str
 ) -> NewBidDraft:
     """What step 11 persists; the stored text is the text the checks and critic saw."""
+    versions = f"{analysed.record.prompt_versions},{PROPOSAL.id},{CRITIC.id}"
     return NewBidDraft(
         project_id=project.id,
         project_type=ProjectType(project.type),
-        analysis=analysed.record,
+        analysis=replace(analysed.record, prompt_versions=versions),
         policy=analysed.policy,
         period_days=analysed.period_days,
         text=proposal.text,

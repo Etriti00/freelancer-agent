@@ -8,11 +8,12 @@ written as an ``llm_calls`` row with metadata only.
 
 from __future__ import annotations
 
+import copy
 import json
 import random
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -43,6 +44,7 @@ from freelancer_agent.llm.policy import (
     worst_case_input_tokens,
 )
 from freelancer_agent.llm.types import (
+    AllowanceUsedUpError,
     BudgetExceededError,
     CallRecorder,
     LlmCallRecord,
@@ -79,6 +81,10 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+# The code of an ``AllowanceUsedUpError`` about time; the other one is about money.
+RUN_TIME = "run_time"
+
+
 @dataclass(frozen=True, slots=True)
 class RoleModel:
     adapter: ProviderAdapter
@@ -92,6 +98,29 @@ class CallContext:
     prompt_version: str
     draft_id: str | None = None
     project_id: int | None = None
+
+
+@dataclass(slots=True)
+class Allowance:
+    """What one part of a run may still use, and what it has used.
+
+    Like the daily cap it is checked before each attempt, so one attempt may end
+    over it. Lost replies count at their worst case price.
+    """
+
+    budget_usd_micros: int
+    expired: Callable[[], bool] = lambda: False
+    calls: int = 0
+    spent_usd_micros: int = 0
+    lost_replies: int = 0
+    # The roles that gave a usable answer.
+    usable: set[Role] = field(default_factory=set[Role])
+
+    def check(self) -> None:
+        if self.spent_usd_micros >= self.budget_usd_micros:
+            raise AllowanceUsedUpError("run_budget")
+        if self.expired():
+            raise AllowanceUsedUpError(RUN_TIME)
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +153,8 @@ class _Call[T: BaseModel]:
     context: CallContext
     attempts: int = 0
     cost_usd_micros: int = 0
+    # Whether any attempt got a reply, whatever became of the later ones.
+    answered: bool = False
 
 
 class LLMService:
@@ -141,14 +172,32 @@ class LLMService:
         self._recorder = recorder
         self._budget = daily_budget_usd_micros
         self._timing = timing or Timing()
+        self._allowances: tuple[Allowance, ...] = ()
 
-    def complete[T: BaseModel](
-        self, role: Role, *, system: str, user: str, schema: type[T], context: CallContext
+    def within(self, allowance: Allowance) -> LLMService:
+        """The same service, also bound to ``allowance``; earlier ones keep applying."""
+        bound = copy.copy(self)
+        bound._allowances = (*self._allowances, allowance)
+        return bound
+
+    def complete[T: BaseModel](  # noqa: PLR0913 (keyword only)
+        self,
+        role: Role,
+        *,
+        system: str,
+        user: str,
+        schema: type[T],
+        context: CallContext,
+        fallback_when_answered: bool = True,
     ) -> LLMResult[T]:
         """A validated ``schema`` instance from ``role``, or from the fallback role.
 
-        Raises ``BudgetExceededError`` when today's spend reached the cap, and
-        ``LLMUnavailableError`` when the role and its fallback both failed.
+        ``fallback_when_answered=False`` keeps the dearer fallback for outages: the
+        author of a text can provoke refusals and useless answers at will.
+
+        Raises ``BudgetExceededError`` when today's spend reached the cap,
+        ``AllowanceUsedUpError`` when an allowance did, and ``LLMUnavailableError``
+        when the role and its fallback both failed.
         """
         if role not in self._roles:
             raise ValueError(f"no model is configured for role {role.value}")
@@ -160,12 +209,24 @@ class LLMService:
         json_schema = json_schema_for(schema)
         call = _Call(system, user, schema, json_schema, declared_fields(json_schema), context)
         last_code = "no_attempt"
+        refused = False
         for target in chain:
-            outcome = self._run(target, call)
+            try:
+                outcome = self._run(target, call)
+            except AllowanceUsedUpError as exc:
+                exc.answered = call.answered
+                raise
             if not isinstance(outcome, LLMError):
+                for allowance in self._allowances:
+                    allowance.usable.add(role)
                 return outcome
             last_code = outcome.code
-        raise LLMUnavailableError(f"unavailable:{last_code}"[:64])
+            refused = refused or isinstance(outcome, RefusalError)
+            if call.answered and not fallback_when_answered:
+                break
+        raise LLMUnavailableError(
+            f"unavailable:{last_code}"[:64], role, answered=call.answered, refused=refused
+        )
 
     def _run[T: BaseModel](self, role: Role, call: _Call[T]) -> LLMResult[T] | LLMError:
         model = self._roles[role]
@@ -185,6 +246,9 @@ class LLMService:
                     system=call.system, user=request, json_schema=wire_schema
                 )
             except LLMError as exc:
+                # A request refused before it was read carries no usage.
+                if exc.usage is not None or isinstance(exc, RefusalError):
+                    call.answered = True
                 estimate = None
                 if exc.usage is None and exc.maybe_billed:
                     billed_losses += 1
@@ -215,6 +279,7 @@ class LLMService:
             try:
                 value = call.schema.model_validate_json(completion.text)
             except ValidationError as exc:
+                call.answered = True
                 code = f"schema_errors:{exc.error_count()}"
                 self._record(
                     role, model, call, started, _Outcome(completion.usage, "schema_invalid", code)
@@ -238,6 +303,8 @@ class LLMService:
         day_start = self._timing.clock().replace(hour=0, minute=0, second=0, microsecond=0)
         if self._recorder.llm_cost_since(day_start) >= self._budget:
             raise BudgetExceededError("daily_llm_budget")
+        for allowance in self._allowances:
+            allowance.check()
 
     def _record(
         self, role: Role, model: RoleModel, call: _Call[Any], started: float, result: _Outcome
@@ -253,6 +320,10 @@ class LLMService:
                 model.output_usd_per_mtok,
             )
         call.cost_usd_micros += cost
+        for allowance in self._allowances:
+            allowance.calls += 1
+            allowance.spent_usd_micros += cost
+            allowance.lost_replies += result.estimate is not None
         self._recorder.record_llm_call(
             LlmCallRecord(
                 trace_id=call.context.trace_id,

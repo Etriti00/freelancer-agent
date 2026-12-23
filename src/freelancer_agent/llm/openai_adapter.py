@@ -20,6 +20,7 @@ from __future__ import annotations
 import copy
 import logging
 from dataclasses import dataclass
+from http import HTTPStatus
 from typing import Any, cast
 
 import openai
@@ -55,6 +56,10 @@ API_BASE_URL = "https://api.openai.com/v1"
 ALLOWED_ENV = frozenset({"OPENAI_API_KEY"})
 # The name the format is sent under: letters, digits, underscores and dashes.
 SCHEMA_NAME = "reply"
+# Codes of a rejected request that blame the text of the prompt, as listed in
+# ``openai.types.responses.ResponseError``. Any other 400 is about us: a wrong
+# parameter, for example.
+_FLAGGED = frozenset({"invalid_prompt", "bio_policy"})
 # JSON nesting levels walked when making a schema strict (strict mode itself
 # allows 10 levels of objects, each a few JSON levels deep).
 MAX_SCHEMA_DEPTH = 64
@@ -207,6 +212,9 @@ class OpenAIAdapter:
                 exc.__cause__, timed_out=isinstance(exc, openai.APITimeoutError)
             )
         except openai.APIStatusError as exc:
+            code: object = exc.code  # As sent, so not always the text it should be.
+            if exc.status_code == HTTPStatus.BAD_REQUEST and str(code) in _FLAGGED:
+                return RefusalError(f"refusal:{code}")
             return status_failure(exc.status_code, exc.response.headers)
         try:
             return raw.parse()

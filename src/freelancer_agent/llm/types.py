@@ -87,8 +87,26 @@ class BudgetExceededError(LLMError):
     """Today's LLM spend reached the configured cap; no further calls are made."""
 
 
+class AllowanceUsedUpError(LLMError):
+    """A part of the run used up the money or the time set aside for it."""
+
+    # A model had already replied to this request, but gave nothing usable.
+    answered: bool = False
+
+
 class LLMUnavailableError(LLMError):
     """Every attempt on the role and its fallback failed."""
+
+    def __init__(
+        self, code: str, role: Role, *, answered: bool = False, refused: bool = False
+    ) -> None:
+        super().__init__(code)
+        self.role = role
+        # A model did reply, but refused or gave nothing usable: the provider is up.
+        self.answered = answered
+        # A model declined the content. Other useless answers can also be our fault,
+        # for example an output limit that is too low.
+        self.refused = refused
 
 
 @dataclass(frozen=True, slots=True)
