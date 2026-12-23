@@ -28,6 +28,7 @@ from freelancer_agent.llm.types import Role
 from freelancer_agent.pipeline.propose import (
     DRAFT_CUT_OFF,
     DRAFT_FAILED,
+    DRAFT_WASTED,
     LAST_CALL_S,
     REVIEWED,
     STAGE_BUDGET_S,
@@ -870,6 +871,17 @@ class TestBait:
         stage.api.success(client_path(2), client_json(id=1001, username="c1001"))
         stage.run(stage.store(new, item(3, **fresh)), slots=1, now=now)
         assert (stage.decisions()[2][0], stage.decisions()[3][0]) == ("new", "drafted")
+
+    def test_a_decision_of_the_owner_is_not_held_against_the_client(self, stage: Stage) -> None:
+        def clock() -> float:
+            if stage.asked(GENERATOR):  # Decided elsewhere while the draft is written.
+                stage.repo.set_disposition(1, Disposition.REJECTED)
+            return 0.0
+
+        done = stage.run(stage.store(item(1)), clock=clock)
+        assert (done.created, done.skipped, stage.asked(ANALYST)) == ([], {"conflict": 1}, 1)
+        since = datetime.now(UTC) - timedelta(hours=1)
+        assert stage.repo.runner_events([DRAFT_WASTED], since) == []
 
     @pytest.mark.parametrize("bids", [41, 3], ids=["cost_nothing", "got_its_draft"])
     def test_a_client_that_wasted_nothing_keeps_its_place(self, stage: Stage, bids: int) -> None:

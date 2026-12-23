@@ -128,10 +128,11 @@ class _Run:
     already_bid: Collection[int]
     # How often each project made the models fail lately, this run included.
     failures: Counter[int]
-    # Projects that cost a draft in earlier runs and got none; they come last.
+    # Projects that failed in triage, or cost a draft and got none, in earlier runs; they
+    # come last.
     behind: frozenset[int]
     # Their clients come last too, or a few accounts with one new post an hour could use
-    # up every run.
+    # up every run. A client is known only once a project of theirs reached drafting.
     clients_behind: Collection[int]
     # Drafts that failed that way in the last day, whatever the project.
     failed_drafts: int
@@ -296,10 +297,11 @@ class Proposer:
         # What this project alone uses, to tell whether it is what costs so much.
         own = Allowance(self._run_budget)
         tries.attempts += 1
-        before = len(done.created)
+        before = (len(done.created), done.skipped["conflict"])
         try:
             self._draft(run, run.llm.within(own), rated)
-            if own.calls and len(done.created) == before:
+            # A conflict is the work of the owner's laptop, not a fault of the client.
+            if own.calls and (len(done.created), done.skipped["conflict"]) == before:
                 self._repo.record_audit(
                     DRAFT_WASTED, project_id=project_id, trace_id=rated.trace_id
                 )
