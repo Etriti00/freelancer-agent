@@ -4,10 +4,14 @@ login on a real PostgreSQL where every step is committed."""
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -63,6 +67,20 @@ SEARCH = "projects/0.1/projects/active/"
 SELF = "users/0.1/self/"
 BIDS = "projects/0.1/bids/"
 DOWN = Reply(status=503, body="")
+
+
+@dataclass(frozen=True, slots=True)
+class Finished:
+    code: int
+    printed: str
+    github_output: str
+
+
+def events(printed: str) -> list[dict[str, Any]]:
+    """The log lines without what differs from run to run."""
+    lines = [json.loads(line) for line in printed.splitlines()]
+    dropped = ("timestamp", "level", "component", "github_run_id")
+    return [{k: v for k, v in line.items() if k not in dropped} for line in lines]
 
 
 class Killed(BaseException):
@@ -159,6 +177,63 @@ class World:
                 config=config,
             )
             return run_hourly(parts, now=datetime.now(UTC), submits_allowed=not dry_run)
+
+    def settings(self, config: Path, **changes: str | None) -> dict[str, str]:
+        """The environment of a job, with ``changes``; None leaves a variable out."""
+        urls = {
+            "freelancer": self.api.base_url,
+            "telegram": self.telegram.base_url,
+            "github": self.http.base_url,
+            "anthropic": self.claude.base_url,
+            "openai": self.claude.base_url,  # Answers 404; nothing may leave this machine.
+            "gemini": self.gemini.base_url,
+        }
+        given: dict[str, str | None] = {
+            "AGENT_ENABLED": "true",
+            "FA_CONFIG": str(config),
+            "FA_OWNER_CHAT_ID": str(OWNER_CHAT_ID),
+            "FA_LOCAL_ENDPOINTS": json.dumps(urls),
+            "FA_DATABASE_URL": self.runner_url.get_secret_value(),
+            "FA_FREELANCER_TOKEN": "secret-freelancer",
+            "FA_TELEGRAM_BOT_TOKEN": BOT_TOKEN,
+            "FA_ANTHROPIC_API_KEY": "secret-anthropic",
+            "FA_OPENAI_API_KEY": "secret-openai",
+            "FA_GEMINI_API_KEY": "secret-gemini",
+            "FA_GITHUB_TOKEN": "secret-github",
+            "FA_HEARTBEAT_URL": f"{self.http.base_url}/ping/secret-heartbeat",
+            "GITHUB_REPOSITORY": "owner/repo",
+            "GITHUB_RUN_ID": "77",
+            "GITHUB_OUTPUT": str(config.with_name("github_output")),
+            # The credential store of this computer must not fill a gap in a test.
+            "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring",
+            **changes,
+        }
+        return {name: value for name, value in given.items() if value is not None}
+
+    def start(self, name: str, config: Path, **changes: str | None) -> subprocess.Popen[str]:
+        """``python -m freelancer_agent.runner <name>`` as the workflow starts it."""
+        config.with_name("github_output").write_text("", encoding="utf-8")
+        base = {k: v for k, v in os.environ.items() if not k.startswith(("FA_", "GITHUB_"))}
+        return subprocess.Popen(  # noqa: S603
+            [sys.executable, "-m", "freelancer_agent.runner", name],
+            env=base | self.settings(config, **changes),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+
+    def command(self, name: str, config: Path, **changes: str | None) -> Finished:
+        """The same, waited for."""
+        process = self.start(name, config, **changes)
+        try:
+            printed, _ = process.communicate(timeout=100)
+        finally:
+            process.kill()
+        assert "secret-" not in printed
+        assert BOT_TOKEN not in printed
+        assert "throwaway" not in printed
+        output = config.with_name("github_output").read_text(encoding="utf-8")
+        return Finished(process.returncode, printed, output)
 
     def rows(self, query: Any) -> list[tuple[Any, ...]]:
         return self.admin.execute(query).fetchall()
