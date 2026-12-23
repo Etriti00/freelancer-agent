@@ -9,7 +9,7 @@ send_cards`` and reconcile all use this one path. For each draft it:
    a blocking proposal issue, a revision in another currency than the project,
    or a text the renderer refuses. Submit would refuse each of those, so the
    owner is never offered Approve on them, and cancelling keeps them from
-   holding the queue (the runner's drafts first, then oldest first). The
+   holding the queue (those never shown first, then the runner's, then oldest). The
    cancel invalidates the draft's unused tokens, and the owner gets a notice
    (the card shown before is replaced by it), built from the project id and the
    reason code only;
@@ -290,7 +290,8 @@ class CardsService:
         endings: Sequence[tuple[str, StatusNote]] = (),
     ) -> list[CardOutcome]:
         """Close the cards of the drafts in ``endings``, then send or re render every
-        waiting draft that needs a card, the runner's first, then oldest first.
+        waiting draft that needs a card: those never shown first, then the runner's, then
+        oldest first.
 
         Stops starting new cards once ``PASS_BUDGET_S`` has passed; the rest wait
         for the next run. Refused drafts are cancelled, so they never hold the

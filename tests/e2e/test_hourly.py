@@ -99,6 +99,33 @@ class TestOutages:
         assert [request.path for request in world.api.requests] == [SELF]
         assert (world.submits, world.drafts()) == ([], [(7, "submit_unknown")])
 
+    @pytest.mark.parametrize("status", [401, 403])
+    def test_a_token_refused_while_reconciling_decides_and_starts_nothing(
+        self, world: World, status: int
+    ) -> None:
+        world.post(1)
+        with world.admin.transaction():
+            insert_open_draft(world.admin, 7, "submit_unknown", claimed_ago=timedelta(days=9))
+            insert_open_draft(world.admin, 8, "approved", approved_ago=timedelta(minutes=6))
+        world.api.success(path(8), project_json(id=8))
+        world.api.reply(SELF, DOWN, DOWN, DOWN, Reply(status=status, body=""))
+        report = world.run(dry_run=False)
+        assert (report.outcome, report.token_refused) == (f"reconcile:freelancer:{status}", True)
+        assert (world.submits, world.drafts()) == ([], [(7, "submit_unknown"), (8, "approved")])
+
+    @pytest.mark.parametrize(
+        ("status", "outcome"), [(401, "reconcile:freelancer:401"), (403, "ok")]
+    )
+    def test_only_a_401_about_one_project_is_about_the_token(
+        self, world: World, status: int, outcome: str
+    ) -> None:
+        world.post()
+        with world.admin.transaction():
+            insert_open_draft(world.admin, 8, "approved", approved_ago=timedelta(minutes=6))
+        world.api.reply(path(8), Reply(status=status, body=""))
+        assert world.run(dry_run=False).outcome == outcome
+        assert len(world.submits) == (status == 403)
+
     @pytest.mark.parametrize("reply", [DOWN, None])
     def test_an_unknown_allowance_drafts_nothing_and_keeps_the_projects(
         self, world: World, reply: Reply | None
@@ -151,28 +178,17 @@ class TestOutages:
         runs = [world.run(budget=1, told=told) for told in (False, True, True)]
         assert [run.budget_reached for run in runs] == [True, True, False]
 
-    def test_an_alert_delivered_after_midnight_does_not_count_for_the_new_day(
-        self, world: World
-    ) -> None:
-        world.post(1)
-        now = datetime.now(UTC)
-        assert world.run(budget=1, now=now, told=now + timedelta(days=1)).budget_reached
-        assert world.run(budget=1, now=now).budget_reached
-
     def test_the_budget_alert_follows_the_day_of_the_budget(self, world: World) -> None:
-        """Told late on the day before in UTC, which is still today in New York."""
+        """The first is for a run before midnight UTC and only written down after it; in
+        New York both runs are on the same day."""
         midnight = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
-        world.post(1)
-        assert world.run(budget=1).budget_reached
-        with world.admin.transaction():
-            world.admin.execute("SET LOCAL session_replication_role = replica")
-            world.admin.execute(
-                "UPDATE audit_log SET at = %s WHERE event = 'budget_reached'",
-                (midnight - timedelta(hours=1),),
-            )
         config = make_config().model_copy(update={"timezone": "America/New_York"})
-        again = world.run(budget=1, config=config, now=midnight + timedelta(hours=2))
-        assert again.budget_reached
+        world.post(1)
+        told = [
+            world.run(budget=1, config=config, now=midnight + timedelta(hours=n)).budget_reached
+            for n in (-1, 2, 3)
+        ]
+        assert told == [True, True, False]
 
     def test_a_card_telegram_did_not_take_is_shown_by_the_next_run(self, world: World) -> None:
         world.post(1)
