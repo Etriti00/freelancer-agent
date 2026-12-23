@@ -65,7 +65,7 @@ from freelancer_agent.store.repository import (
     Repository,
     StoreError,
 )
-from freelancer_agent.telegram.client import TelegramError
+from freelancer_agent.telegram.delivery import UNREACHABLE, Failure, attempt
 from freelancer_agent.telegram.render import (
     NOT_ANALYSED,
     Card,
@@ -78,19 +78,8 @@ from freelancer_agent.telegram.render import (
 from freelancer_agent.telegram.tokens import mint_token_set
 
 NO_RATIONALE = "none given"
-MAX_ATTEMPTS = 3
-BACKOFF_S = 1.0
-# A flood control wait longer than this is left to the next run.
-MAX_WAIT_S = 10.0
 # One pass over waiting drafts stops starting new cards after this long.
 PASS_BUDGET_S = 120.0
-# Telegram itself refused (nothing applied), or asked us to slow down.
-_REFUSED_RETRYABLE = frozenset({"connect", "api_429"})
-# The call may have been applied and the failure may pass: a timeout, a dropped
-# connection, an unreadable reply; also an http_5xx error page from a gateway in
-# front of Telegram (matched by prefix).
-_UNCERTAIN = frozenset({"timeout", "connection", "bad_response"})
-_UNREACHABLE = _REFUSED_RETRYABLE | _UNCERTAIN
 # Telegram's answer when the message to edit is gone or can no longer be edited.
 _EDIT_IMPOSSIBLE = "api_400"
 
@@ -134,7 +123,7 @@ class CardOutcome:
 
 def _is_outage(outcome: CardOutcome) -> bool:
     code = outcome.detail
-    return code is not None and (code in _UNREACHABLE or code.startswith(("http_5", "api_5")))
+    return code is not None and (code in UNREACHABLE or code.startswith(("http_5", "api_5")))
 
 
 def refusal_notice(project_id: int, code: str) -> str:
@@ -261,14 +250,6 @@ def _split_flags(flags: tuple[str, ...]) -> tuple[tuple[str, ...], tuple[Injecti
 
 def _amount(minor: int | None) -> Decimal | None:
     return None if minor is None else from_minor(minor)
-
-
-@dataclass(frozen=True, slots=True)
-class _Failure:
-    """A call that never succeeded: its last error, and whether any attempt may have applied."""
-
-    error: TelegramError
-    uncertain: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -408,7 +389,7 @@ class CardsService:
     def _edit(self, draft_id: str, shown: int, card: Card) -> CardOutcome | None:
         """Edit that message and no other; the outcome if it failed."""
         edited = self._attempt(lambda: self._sender.edit_card(shown, card), repeatable=True)
-        if not isinstance(edited, _Failure):
+        if not isinstance(edited, Failure):
             return None
         result = CardResult.SEND_UNKNOWN if edited.uncertain else CardResult.SEND_FAILED
         return CardOutcome(draft_id, result, edited.error.code)
@@ -462,7 +443,7 @@ class CardsService:
         # buttons. Nothing resends a notice later, since a cancelled draft never
         # needs a card again: one still lost after the retries is reported.
         put = self._put(source.telegram_message_id, notice)
-        lost = put.error.code if isinstance(put, _Failure) else None
+        lost = put.error.code if isinstance(put, Failure) else None
         return CardOutcome(source.draft_id, CardResult.REFUSED, code, notice_error=lost)
 
     def _deliver(self, source: CardSource, drawn: _Drawn) -> CardOutcome:
@@ -470,7 +451,7 @@ class CardsService:
         draft_id = source.draft_id
         shown = source.telegram_message_id
         put = self._put(shown, drawn.card)
-        if isinstance(put, _Failure):
+        if isinstance(put, Failure):
             if not put.uncertain:
                 return CardOutcome(draft_id, CardResult.SEND_FAILED, put.error.code)
             self._repo.release_card(draft_id, drawn.tokens)
@@ -482,7 +463,7 @@ class CardsService:
             return CardOutcome(draft_id, CardResult.STALE)
         return CardOutcome(draft_id, CardResult.RERENDERED if put == shown else CardResult.SENT)
 
-    def _put(self, shown: int | None, card: Card) -> int | _Failure:
+    def _put(self, shown: int | None, card: Card) -> int | Failure:
         """Show ``card`` in place of message ``shown``, or as a new message; its message id.
 
         A new message follows an edit only when Telegram definitely refused it:
@@ -490,36 +471,11 @@ class CardsService:
         """
         if shown is not None:
             edited = self._attempt(lambda: self._sender.edit_card(shown, card), repeatable=True)
-            if not isinstance(edited, _Failure):
+            if not isinstance(edited, Failure):
                 return shown
             if edited.uncertain or edited.error.code != _EDIT_IMPOSSIBLE:
                 return edited
         return self._attempt(lambda: self._sender.send_card(card), repeatable=False)
 
-    def _attempt[T](self, call: Callable[[], T], *, repeatable: bool) -> T | _Failure:
-        """``call`` with bounded retries.
-
-        A failure Telegram itself reported (or a refused connection) is retried.
-        A failure that may have been applied is retried only for a
-        ``repeatable`` call (an edit); a send stops there, so it can never
-        duplicate a card.
-        """
-        uncertain = False
-        error = TelegramError("not_attempted")
-        for attempt in range(1, MAX_ATTEMPTS + 1):
-            try:
-                return call()
-            except TelegramError as failure:
-                error = failure
-            transient = error.code in _UNCERTAIN or error.code.startswith("http_5")
-            uncertain = uncertain or error.delivered_maybe or transient
-            refused = error.code in _REFUSED_RETRYABLE or error.code.startswith("api_5")
-            if not (refused or (repeatable and transient)) or attempt == MAX_ATTEMPTS:
-                break
-            wait = error.retry_after_s
-            if wait is None:
-                wait = BACKOFF_S * 2 ** (attempt - 1)
-            if wait > MAX_WAIT_S:
-                break
-            self._sleep(wait)
-        return _Failure(error, uncertain)
+    def _attempt[T](self, call: Callable[[], T], *, repeatable: bool) -> T | Failure:
+        return attempt(call, repeatable=repeatable, sleep=self._sleep)

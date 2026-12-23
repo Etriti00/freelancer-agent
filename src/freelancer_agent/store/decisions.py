@@ -196,6 +196,10 @@ class DecisionRepository(Repository):
             raise LookupError("runtime_state has no row")
         return Status(*row)
 
+    def bid(self, draft_id: str, rev: int) -> BidRevision | None:
+        """What an edit of this revision starts from, if it still waits for the owner."""
+        return self._run("read a bid", lambda: self._waiting_revision(draft_id, rev))
+
     def prompt_sent(self, prompt_id: str, message_id: int) -> None:
         """Only from now on can the prompt be answered."""
         _check_ids(message_id)

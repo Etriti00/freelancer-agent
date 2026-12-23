@@ -15,7 +15,7 @@ from pydantic import SecretStr
 
 from freelancer_agent.domain.transitions import DraftStatus, Reason
 from freelancer_agent.freelancer.client import FreelancerClient
-from freelancer_agent.pipeline.cards import MAX_ATTEMPTS, CardResult, CardsService
+from freelancer_agent.pipeline.cards import CardResult, CardsService
 from freelancer_agent.pipeline.reconcile import (
     CLOCK_MARGIN,
     MAX_FAILED_READS,
@@ -26,6 +26,7 @@ from freelancer_agent.pipeline.reconcile import (
 )
 from freelancer_agent.store.repository import Repository
 from freelancer_agent.telegram.client import TelegramClient
+from freelancer_agent.telegram.delivery import MAX_ATTEMPTS
 from tests.fixtures.config_factory import make_config
 from tests.fixtures.drafts import insert_open_draft
 from tests.fixtures.freelancer_stub import (
