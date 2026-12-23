@@ -1,0 +1,92 @@
+name: hourly
+
+# Finds projects, writes drafts and shows them to the owner. It is off until the
+# variable AGENT_ENABLED is "true", and a dry run until DRY_RUN is "false". The first must
+# be a variable of the repository: the condition of a job cannot see those of an
+# environment, so there it would be ignored without a word.
+#
+# GitHub turns a schedule off after 60 days without activity in a public repository. Only
+# the monitor behind FA_HEARTBEAT_URL notices that.
+on:
+  schedule:
+    # The active hours of config/config.yaml, which the run checks as well. Not on the
+    # hour, when GitHub delays or drops the most runs.
+    - cron: "17 7-22 * * *"
+      timezone: Europe/Belgrade
+  workflow_dispatch:
+
+permissions: {}
+
+# Two runs at once could spend the same allowance twice. Of several that wait, GitHub
+# keeps the newest; it finds everything the others would have found.
+concurrency:
+  group: hourly
+  cancel-in-progress: false
+
+jobs:
+  run:
+    # Without the switch no machine is started, so nothing is billed either.
+    if: github.ref == 'refs/heads/main' && vars.AGENT_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: runner
+    # Above the limits of all steps together, so that the last ones can still run.
+    timeout-minutes: 45
+    permissions:
+      contents: read # Starting submit runs needs more; that comes with their workflow.
+    env:
+      PYTHONPATH: src
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        timeout-minutes: 3
+        with:
+          version: "0.13.17" # With its checksum, since it runs next to the secrets.
+          checksum: aed32e5d7f83da8d91dc5cd266791282eb2c4d0393ae825d26786d1cf72ac55c
+          enable-cache: false # A cache could be filled by another workflow.
+      - name: Install
+        id: install
+        timeout-minutes: 5
+        # Only prebuilt packages with the hashes of the lock file: a build would fetch
+        # tools that no lock file pins and run them next to the secrets.
+        run: uv sync --frozen --no-dev --no-install-project --no-build
+      - name: Run
+        id: run
+        # The drafting stage ends within 18 minutes; the rest is reading and cards.
+        timeout-minutes: 30
+        env:
+          AGENT_ENABLED: ${{ vars.AGENT_ENABLED }}
+          SUBMIT_ENABLED: ${{ vars.SUBMIT_ENABLED }}
+          DRY_RUN: ${{ vars.DRY_RUN }}
+          # A secret only because the log prints variables, and the log is public.
+          FA_OWNER_CHAT_ID: ${{ secrets.FA_OWNER_CHAT_ID }}
+          FA_TELEGRAM_BOT_TOKEN: ${{ secrets.FA_TELEGRAM_BOT_TOKEN }}
+          FA_DATABASE_URL: ${{ secrets.FA_DATABASE_URL }}
+          FA_FREELANCER_TOKEN: ${{ secrets.FA_FREELANCER_TOKEN }}
+          FA_ANTHROPIC_API_KEY: ${{ secrets.FA_ANTHROPIC_API_KEY }}
+          FA_OPENAI_API_KEY: ${{ secrets.FA_OPENAI_API_KEY }}
+          FA_GEMINI_API_KEY: ${{ secrets.FA_GEMINI_API_KEY }}
+          FA_HEARTBEAT_URL: ${{ secrets.FA_HEARTBEAT_URL }}
+          FA_GITHUB_TOKEN: ${{ github.token }}
+        run: .venv/bin/python -m freelancer_agent.runner hourly
+      - name: Tell the owner
+        if: (failure() || cancelled()) && steps.install.outcome == 'success' && steps.run.outputs.alerted != 'true'
+        timeout-minutes: 2
+        env:
+          FA_OWNER_CHAT_ID: ${{ secrets.FA_OWNER_CHAT_ID }}
+          FA_TELEGRAM_BOT_TOKEN: ${{ secrets.FA_TELEGRAM_BOT_TOKEN }}
+        run: .venv/bin/python -m freelancer_agent.runner failed
+      - name: Tell the owner without the package
+        # Nothing of ours is there when the setup failed, so this needs only curl.
+        if: (failure() || cancelled()) && steps.install.outcome != 'success'
+        timeout-minutes: 2
+        env:
+          FA_OWNER_CHAT_ID: ${{ secrets.FA_OWNER_CHAT_ID }}
+          FA_TELEGRAM_BOT_TOKEN: ${{ secrets.FA_TELEGRAM_BOT_TOKEN }}
+        run: |
+          link="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          printf '{"chat_id":%s,"text":"Hourly run failed: setup\\nRun: %s"}' "$FA_OWNER_CHAT_ID" "$link" |
+            curl -fsS --max-time 20 --retry 2 -o /dev/null -H 'Content-Type: application/json' -d @- \
+              "https://api.telegram.org/bot$FA_TELEGRAM_BOT_TOKEN/sendMessage"
