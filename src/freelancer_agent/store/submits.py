@@ -1,8 +1,8 @@
 """The database side of one submit (spec section 5, submit protocol). Runner only.
 
 A bid is sent at most once per claim. The claim, the fence right before the POST and the
-outcome each check the claim time the database stamped, so a job that lost its claim or
-is too late can neither send nor write anything.
+outcome each check the claim time the database stamped: a job that lost its claim can
+neither send nor write, and one that is too late cannot send.
 """
 
 from __future__ import annotations
@@ -49,7 +49,7 @@ class Claim:
     # The hash the owner's tap stands for; ``bid`` must still have it.
     approved_hash: str
     exchange_rate: Decimal
-    hours_low: Decimal | None
+    hours_low_clamped: Decimal | None
     status: DraftStatus = field(default=DraftStatus.SUBMITTING, init=False)
 
     @property
@@ -63,7 +63,7 @@ class Claim:
 
 @dataclass(frozen=True, slots=True)
 class OtherSubmits:
-    # Claimed since midnight UTC, and sent as far as is known.
+    # Claimed since the owner's midnight and not known to have failed.
     today: int
     # Their outcome is open: they may cost a bid Freelancer does not show yet.
     unsettled: int
@@ -117,11 +117,11 @@ class SubmitRepository(Repository):
         )
         claimed = self._db.execute(
             "UPDATE drafts SET status = 'submitting', submit_attempts = submit_attempts + 1"
-            " WHERE id = %s RETURNING claimed_at",
+            " WHERE id = %s AND status = 'approved' RETURNING claimed_at",
             (draft_id,),
         ).fetchone()
         if claimed is None:
-            raise LookupError("a locked draft vanished")
+            return ClaimRefusal.NOT_APPROVED
         claim = Claim(bid, claimed[0], *row[12:])
         details: dict[str, object] = {
             "from": DraftStatus.APPROVED.value,
@@ -133,16 +133,16 @@ class SubmitRepository(Repository):
         self._insert_audit("draft_moved", bid.draft_id, bid.project_id, None, details)
         return claim
 
-    def other_submits(self, claim: Claim) -> OtherSubmits:
+    def other_submits(self, claim: Claim, day_start: datetime) -> OtherSubmits:
+        """``day_start`` is the owner's last midnight, as for every daily limit."""
         row = self._run(
             "count the other submits",
             lambda: self._db.execute(
-                "SELECT count(*) FILTER (WHERE claimed_at >="
-                "   date_trunc('day', clock_timestamp(), 'UTC')),"
+                "SELECT count(*) FILTER (WHERE claimed_at >= %s),"
                 " count(*) FILTER (WHERE status <> 'submitted')"
                 " FROM drafts WHERE kind = 'bid' AND id <> %s"
                 " AND status IN ('submitting', 'submit_unknown', 'submitted')",
-                (claim.draft_id,),
+                (day_start, claim.draft_id),
             ).fetchone(),
         )
         if row is None:

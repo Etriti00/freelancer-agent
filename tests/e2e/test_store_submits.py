@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -75,13 +75,34 @@ def test_a_claim_holds_what_was_approved(db: Conn, submits: SubmitRepository) ->
     assert (claim.bid.floor_minor, claim.bid.ceiling_minor) == (3000, 37500)
     assert claim.bid.text == "A proposal."
     assert claim.approved_hash == claim.bid.content_hash()
-    assert (claim.exchange_rate, claim.hours_low) == (Decimal(1), None)
+    assert (claim.exchange_rate, claim.hours_low_clamped) == (Decimal(1), None)
     assert "A proposal." not in repr(claim)
     assert db.execute("SELECT approved_at FROM approvals").fetchone() == (claim.approved_at,)
     row = db.execute("SELECT status, submit_attempts, claimed_at FROM drafts").fetchone()
     assert row == ("submitting", 1, claim.claimed_at)
     (noted,) = moves(db, draft_id)
     assert (noted["from"], noted["to"], noted["reason"]) == ("approved", "submitting", "claimed")
+
+
+def test_the_approved_revision_is_loaded_never_a_later_one(
+    db: Conn, submits: SubmitRepository
+) -> None:
+    draft_id = approved(db)
+    reset_role(db)
+    # The guards refuse this; here they are off.
+    db.execute("SET LOCAL session_replication_role = replica")
+    db.execute(
+        "INSERT INTO draft_revisions (draft_id, rev, amount_minor, currency, period_days,"
+        " text, content_hash, author, floor_minor, ceiling_minor, exchange_rate)"
+        " VALUES (%s, 2, 99, 'USD', 1, 'Another text.', %s, 'mcp', 1, 100, 1)",
+        (draft_id, HASH),
+    )
+    db.execute("UPDATE drafts SET current_rev = 2")
+    db.execute("SET LOCAL session_replication_role = origin")
+    as_role(db, "fa_drafter")
+    claim = submits.claim(draft_id, TTL)
+    assert isinstance(claim, Claim)
+    assert (claim.bid.rev, claim.bid.amount_minor, claim.bid.text) == (1, 12000, "A proposal.")
 
 
 @pytest.mark.parametrize("status", ["awaiting_approval", "submitting", "submit_unknown"])
@@ -107,8 +128,13 @@ def test_a_pause_refuses_the_claim_and_changes_nothing(db: Conn, submits: Submit
 def test_an_approval_holds_only_for_its_time(
     db: Conn, submits: SubmitRepository, ago: timedelta, good: bool
 ) -> None:
-    done = submits.claim(approved(db, approved_ago=ago), TTL)
-    assert isinstance(done, Claim) if good else done is ClaimRefusal.LAPSED
+    draft_id = approved(db, approved_ago=ago)
+    done = submits.claim(draft_id, TTL)
+    if good:
+        assert isinstance(done, Claim)
+    else:
+        assert done is ClaimRefusal.LAPSED
+        assert (state(db, draft_id)[0], moves(db, draft_id)) == ("approved", [])
 
 
 @pytest.mark.parametrize("gap", [-MARGIN, MARGIN])
@@ -121,6 +147,9 @@ def test_a_released_draft_is_claimed_again_only_when_the_last_claim_is_dead(
     again = submits.claim(claim.draft_id, TTL)
     if gap < timedelta(0):
         assert again is ClaimRefusal.TOO_FRESH
+        assert state(db, claim.draft_id)[0] == "approved"
+        assert len(moves(db, claim.draft_id)) == 2
+        assert db.execute("SELECT submit_attempts FROM drafts").fetchone() == (1,)
     else:
         assert isinstance(again, Claim)
         assert db.execute("SELECT submit_attempts FROM drafts").fetchone() == (2,)
@@ -217,7 +246,9 @@ def test_the_other_submits_are_counted(db: Conn, submits: SubmitRepository) -> N
             (sent,),
         )
     as_role(db, "fa_drafter")
-    assert submits.other_submits(claim) == OtherSubmits(today=2, unsettled=2)
+    since = datetime.now(UTC) - day / 2
+    assert submits.other_submits(claim, since) == OtherSubmits(today=2, unsettled=2)
+    assert submits.other_submits(claim, since - day) == OtherSubmits(today=4, unsettled=2)
 
 
 def test_two_jobs_at_once_make_one_claim(world: World) -> None:
