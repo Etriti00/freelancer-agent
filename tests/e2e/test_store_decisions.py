@@ -9,6 +9,8 @@ from typing import Any, LiteralString
 import psycopg
 import pytest
 
+from freelancer_agent.domain import transitions
+from freelancer_agent.domain.transitions import DraftStatus, InvalidTransitionError
 from freelancer_agent.store.decisions import DecisionRepository, Tap, TapResult
 from freelancer_agent.store.repository import DraftNotAwaitingError, StoreError
 from freelancer_agent.telegram.render import Action
@@ -21,6 +23,8 @@ __all__ = ["server", "world"]
 
 type Conn = psycopg.Connection[Any]
 OWNER = 42
+# In a private chat both are the same number; here not, so that no test takes one for the other.
+CHAT = 4242
 
 
 @pytest.fixture
@@ -41,8 +45,8 @@ def card(db: Conn, project_id: int = 1) -> tuple[str, dict[Action, str]]:
     return draft_id, hashes
 
 
-def tap(token_hash: str, update_id: int = 1) -> Tap:
-    return Tap(update_id, token_hash, user_id=OWNER, chat_id=OWNER, github_run_id=77)
+def tap(token_hash: str, update_id: int = 501) -> Tap:
+    return Tap(update_id, token_hash, user_id=OWNER, chat_id=CHAT, github_run_id=77)
 
 
 def rows(db: Conn, query: LiteralString) -> list[tuple[Any, ...]]:
@@ -70,13 +74,13 @@ def test_an_approval_is_bound_to_the_card_and_ends_all_its_buttons(
         db,
         "SELECT draft_id::text, rev, content_hash, telegram_user_id, telegram_update_id,"
         " github_run_id FROM approvals",
-    ) == [(draft_id, 1, HASH, OWNER, 1, 77)]
+    ) == [(draft_id, 1, HASH, OWNER, 501, 77)]
     assert unused(db) == 0
     ((actor, event, details),) = rows(
         db, "SELECT actor, event, details FROM audit_log WHERE event LIKE 'tap%'"
     )
     assert (actor, event) == ("owner", "tap_approved")
-    assert details == {"update_id": 1, "github_run_id": 77, "rev": 1, "content_hash": HASH}
+    assert details == {"update_id": 501, "github_run_id": 77, "rev": 1, "content_hash": HASH}
 
 
 def test_a_rejection_is_final(db: Conn, repo: DecisionRepository) -> None:
@@ -101,7 +105,7 @@ def test_an_edit_opens_one_prompt_and_decides_nothing(
         " AND p.expires_at > now() + interval '59 minutes'"
         " FROM pending_prompts p JOIN drafts d ON d.id = p.draft_id",
     )
-    assert (prompt, rest) == (done.prompt_id, [OWNER, 1, action.value, None, None, True])
+    assert (prompt, rest) == (done.prompt_id, [CHAT, 1, action.value, None, None, True])
     assert rows(db, "SELECT status, current_rev FROM drafts") == [("awaiting_approval", 1)]
     # The other buttons go on working, but this one opens no second prompt.
     assert (unused(db), repo.apply_tap(tap(hashes[action], 2)).result) == (3, TapResult.OUTDATED)
@@ -121,7 +125,7 @@ def test_a_repeated_update_does_nothing(db: Conn, repo: DecisionRepository) -> N
     # Even if it carried another token that would still work.
     assert repo.apply_tap(tap(hashes[Action.APPROVE])).result == TapResult.DUPLICATE
     assert (unused(db), rows(db, "SELECT count(*) FROM pending_prompts")) == (3, [(1,)])
-    assert rows(db, "SELECT update_id, kind FROM telegram_updates") == [(1, "callback")]
+    assert rows(db, "SELECT update_id, kind FROM telegram_updates") == [(501, "callback")]
 
 
 def test_a_forged_token_is_noted_and_changes_nothing(db: Conn, repo: DecisionRepository) -> None:
@@ -171,8 +175,10 @@ def test_an_outdated_card_decides_nothing(
     assert (done.result, done.draft_id) == (TapResult.OUTDATED, draft_id)
     assert rows(db, "SELECT status, current_rev FROM drafts") == before
     assert rows(db, "SELECT 1 FROM approvals UNION ALL SELECT 1 FROM pending_prompts") == []
-    noted = "SELECT event, draft_id::text FROM audit_log WHERE event LIKE 'tap%'"
-    assert rows(db, noted) == [("tap_outdated", draft_id)]
+    noted = (
+        "SELECT event, draft_id::text, details->>'action' FROM audit_log WHERE event LIKE 'tap%'"
+    )
+    assert rows(db, noted) == [("tap_outdated", draft_id, action.value)]
 
 
 def command(db: Conn, action: str, digest: str) -> str:
@@ -195,11 +201,13 @@ def test_pause_and_resume_work_once_each(db: Conn, repo: DecisionRepository) -> 
     assert rows(db, state) == [(False, None)]
     assert repo.apply_tap(tap(pause, 3)).result == TapResult.OUTDATED
     assert rows(db, state) == [(False, None)]
-    noted = "SELECT actor, event FROM audit_log WHERE event LIKE 'tap%' ORDER BY id"
+    noted = (
+        "SELECT actor, event, details->>'action' FROM audit_log WHERE event LIKE 'tap%' ORDER BY id"
+    )
     assert rows(db, noted) == [
-        ("owner", "tap_paused"),
-        ("owner", "tap_resumed"),
-        ("owner", "tap_outdated"),
+        ("owner", "tap_paused", None),
+        ("owner", "tap_resumed", None),
+        ("owner", "tap_outdated", "pause"),
     ]
 
 
@@ -226,6 +234,35 @@ def test_an_impossible_id_is_refused(name: str, bad: int) -> None:
     ids = {"update_id": 1, "user_id": 1, "chat_id": 1, "github_run_id": 1} | {name: bad}
     with pytest.raises(ValueError, match="positive"):
         Tap(token_hash="0" * 64, **ids)
+
+
+@pytest.mark.parametrize("bad", ["", "0" * 63, "0" * 65, "A" * 64, "0" * 64 + "\n", "a:raw-token"])
+def test_anything_but_a_hash_is_refused_and_not_repeated(bad: str) -> None:
+    """A raw token passed by mistake would otherwise be noted as a forgery."""
+    with pytest.raises(ValueError, match="SHA 256") as refused:
+        tap(bad)
+    assert not bad or bad not in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    ("action", "target"),
+    [(Action.APPROVE, DraftStatus.APPROVED), (Action.REJECT, DraftStatus.REJECTED)],
+)
+def test_a_decision_follows_the_status_rules_of_the_domain(
+    db: Conn,
+    repo: DecisionRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    action: Action,
+    target: DraftStatus,
+) -> None:
+    _, hashes = card(db)
+    edge = (DraftStatus.AWAITING_APPROVAL, target)
+    monkeypatch.setattr(
+        transitions, "ALLOWED", {k: v for k, v in transitions.ALLOWED.items() if k != edge}
+    )
+    with pytest.raises(InvalidTransitionError):
+        repo.apply_tap(tap(hashes[action]))
+    assert (unused(db), rows(db, "SELECT status FROM drafts")) == (4, [("awaiting_approval",)])
 
 
 def test_taps_at_the_same_time_decide_once(world: World) -> None:

@@ -8,16 +8,24 @@ afterwards is the caller's business; no message is sent from here.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import StrEnum
 from typing import Final
 
+from freelancer_agent.domain.transitions import (
+    DraftStatus,
+    Reason,
+    TransitionContext,
+    check_transition,
+)
 from freelancer_agent.store.repository import Repository
 
 # How long the owner may take to answer an edit prompt; never longer than the draft.
 PROMPT_TTL: Final = timedelta(hours=1)
 _MAX_BIGINT: Final = 2**63 - 1
+_TOKEN_HASH: Final = re.compile(r"[0-9a-f]{64}")
 
 
 class TapResult(StrEnum):
@@ -48,6 +56,8 @@ class Tap:
         for number in (self.update_id, self.user_id, self.chat_id, self.github_run_id):
             if not 0 < number <= _MAX_BIGINT:
                 raise ValueError("the ids of a tap are positive bigints")
+        if not _TOKEN_HASH.fullmatch(self.token_hash):
+            raise ValueError("a tap carries the SHA 256 of its token in lowercase hex")
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,11 +110,11 @@ class DecisionRepository(Repository):
         ).fetchone()
         token = self._take_token(tap)
         if draft is None or token is None:
-            return self._outdated(tap, draft_id)
+            return self._outdated(tap, draft_id, action)
         status, current_rev, alive = draft
         rev, content_hash = token
         if status != "awaiting_approval" or rev != current_rev or not alive:
-            return self._outdated(tap, draft_id)
+            return self._outdated(tap, draft_id, action)
         prompt_id: str | None = None
         if action == "approve":
             result = TapResult.APPROVED
@@ -114,10 +124,10 @@ class DecisionRepository(Repository):
                 " VALUES (%s, %s, %s, %s, %s, %s, clock_timestamp())",
                 (draft_id, rev, content_hash, tap.user_id, tap.update_id, tap.github_run_id),
             )
-            self._finish(draft_id, "approved")
+            self._finish(draft_id, DraftStatus.APPROVED, Reason.OWNER_APPROVED)
         elif action == "reject":
             result = TapResult.REJECTED
-            self._finish(draft_id, "rejected")
+            self._finish(draft_id, DraftStatus.REJECTED, Reason.OWNER_REJECTED)
         else:
             result = TapResult(action)
             prompt_id = self._scalar(
@@ -131,7 +141,7 @@ class DecisionRepository(Repository):
 
     def _switch(self, tap: Tap, action: str) -> Tapped:
         if self._take_token(tap) is None:
-            return self._outdated(tap, None)
+            return self._outdated(tap, None, action)
         paused, result = _PAUSE[action]
         self._db.execute(
             "UPDATE runtime_state SET paused = %s, pause_reason = %s",
@@ -149,17 +159,22 @@ class DecisionRepository(Repository):
             (tap.token_hash,),
         ).fetchone()
 
-    def _finish(self, draft_id: str, status: str) -> None:
+    def _finish(self, draft_id: str, status: DraftStatus, reason: Reason) -> None:
         """The draft is decided, so no other button of its card may work."""
-        self._db.execute("UPDATE drafts SET status = %s WHERE id = %s", (status, draft_id))
+        # The caller stored the approval for the current revision and its hash.
+        context = TransitionContext(
+            unknown_recoveries=0, approval_valid=reason is Reason.OWNER_APPROVED
+        )
+        check_transition(DraftStatus.AWAITING_APPROVAL, status, reason, context)
+        self._db.execute("UPDATE drafts SET status = %s WHERE id = %s", (status.value, draft_id))
         self._db.execute(
             "UPDATE approval_tokens SET used_at = clock_timestamp()"
             " WHERE draft_id = %s AND used_at IS NULL",
             (draft_id,),
         )
 
-    def _outdated(self, tap: Tap, draft_id: str | None) -> Tapped:
-        self._note("tap_outdated", tap, draft_id)
+    def _outdated(self, tap: Tap, draft_id: str | None, action: str) -> Tapped:
+        self._note("tap_outdated", tap, draft_id, action=action)
         return Tapped(TapResult.OUTDATED, draft_id)
 
     def _note(self, event: str, tap: Tap, draft_id: str | None, **details: object) -> None:
