@@ -469,7 +469,18 @@ Roles are `triage`, `analyst`, `generator`, `critic`, `fallback`. The service ch
 
 ### 6.4 Worker interface
 
-`POST /telegram/<WEBHOOK_PATH_SECRET>` from Telegram. Checks: method, content length under 16 KB, header `X-Telegram-Bot-Api-Secret-Token` equals secret (constant time), `callback_query.from.id` or `message.from.id` equals `OWNER_ID` and chat is private. Otherwise returns 200 with an empty body and does nothing (strangers learn nothing, no Actions minutes spent). On match: dispatch `telegram-event.yml` with the Worker's own fine grained token (owned by the relay identity, never the owner's) and a single input `event` (JSON of only `update_id`, `kind`, `token`, `from_id`, `chat_id`, `message_id`, `reply_to_message_id`, `text` capped at 4000 characters), with a dispatch timeout of 8 seconds. **Order of operations:** dispatch first. If the dispatch succeeds, return 200 with the webhook reply `{"method":"answerCallbackQuery","callback_query_id":"...","text":"Received"}` for callbacks. If the dispatch fails or times out, return 500 with no ack so Telegram retries delivery; the owner's spinner continues until the retry. Retries and duplicates are made harmless by single use tokens for button taps, by prompts that take one answer, and by the `telegram_updates` dedupe of both (section 5). A command that arrives twice is answered twice, which changes nothing. The commands themselves change nothing: `/pause` and `/resume` only produce a confirmation card whose button token must be tapped (section 4.4).
+`POST /telegram/<WEBHOOK_PATH_SECRET>` from Telegram. Checks: method, content length under 64 KB (Telegram may escape each letter outside ASCII to 6 bytes, so a long proposal can pass 16 KB), header `X-Telegram-Bot-Api-Secret-Token` equals secret (constant time), `callback_query.from.id` or `message.from.id` equals `OWNER_ID` and chat is private. Otherwise returns 200 with an empty body and does nothing (strangers learn nothing, no Actions minutes spent). On match: dispatch `telegram-event.yml` with the Worker's own fine grained token (owned by the relay identity, never the owner's) and a single input `event`, with a dispatch timeout of 8 seconds. The event is JSON with only these fields; `telegram/event.py` refuses any other field or type, and an optional field is left out or null:
+
+| Field | Value |
+|---|---|
+| `kind` | `callback` for a tap on a button, `message` for a text message |
+| `update_id`, `from_id`, `chat_id` | Positive integers as Telegram sent them |
+| `message_id` | The message of the tapped button, or the message itself |
+| `token` | Only for a callback: the button data **without** its prefix `t:`. Left out for button data without that prefix, such as the buttons of a test card |
+| `reply_to_message_id` | Only for a message that is a reply |
+| `text` | Only for a message with text, unchanged up to 4000 characters and cut there. Counted in code points (`Array.from`, not `slice`), since half an emoji makes the whole event invalid |
+
+**Order of operations:** dispatch first. If the dispatch succeeds, return 200 with the webhook reply `{"method":"answerCallbackQuery","callback_query_id":"...","text":"Received"}` for callbacks. If the dispatch fails or times out, return 500 with no ack so Telegram retries delivery; the owner's spinner continues until the retry. Retries and duplicates are made harmless by single use tokens for button taps, by prompts that take one answer, and by the `telegram_updates` dedupe of both (section 5). A command that arrives twice is answered twice, which changes nothing. The commands themselves change nothing: `/pause` and `/resume` only produce a confirmation card whose button token must be tapped (section 4.4).
 
 ### 6.5 MCP tools (stdio)
 
