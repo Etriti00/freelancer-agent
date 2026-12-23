@@ -36,10 +36,15 @@ SENT_IDS = "SELECT telegram_chat_id, telegram_message_id FROM drafts WHERE id = 
 
 
 def service(
-    repo: Repository, stub: StubTelegram, sleeps: Sleeps, *, timeout_s: float = 5.0
+    repo: Repository,
+    stub: StubTelegram,
+    sleeps: Sleeps,
+    *,
+    timeout_s: float = 5.0,
+    dry_run: bool = False,
 ) -> CardsService:
     client = TelegramClient(BOT_TOKEN, OWNER_CHAT_ID, base_url=stub.base_url, timeout_s=timeout_s)
-    return CardsService(repo, client, (), sleep=sleeps)
+    return CardsService(repo, client, (), dry_run=dry_run, sleep=sleeps)
 
 
 def new_draft(repo: Repository, text: str = PROPOSAL) -> str:
@@ -690,3 +695,27 @@ class TestClosedCards:
         with pytest.raises(ValueError, match="waiting draft"):
             svc.close(draft_id, StatusNote.EXPIRED)
         assert telegram_stub.calls == []
+
+
+class TestDryRun:
+    def test_a_dry_card_never_passes_for_a_working_one(
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        """The real card before it never arrived, so its tokens are still unused."""
+        draft_id = new_draft(repo)
+        telegram_stub.queue("sendMessage", api_error(400, "refused"))
+        assert service(repo, telegram_stub, sleeps).show(draft_id).result == "send_failed"
+        dry = service(repo, telegram_stub, sleeps, dry_run=True)
+        assert dry.show(draft_id).result == "sent"
+        assert one(db, SENT_IDS, (draft_id,))[1] is not None
+        assert one(db, "SELECT count(*) FROM approval_tokens WHERE used_at IS NULL") == (0,)
+        assert repo.drafts_needing_cards(5) == [draft_id]
+
+    def test_a_dry_run_leaves_a_draft_alone_that_moved_on(self, repo: Repository, db: Conn) -> None:
+        draft_id = new_draft(repo)
+        assert not repo.drop_card_tokens(draft_id, 2)
+        assert repo.drop_card_tokens(draft_id, 1)
+        reset_role(db)
+        db.execute("UPDATE drafts SET status = 'rejected' WHERE id = %s", (draft_id,))
+        as_role(db, "fa_drafter")
+        assert not repo.drop_card_tokens(draft_id, 1)

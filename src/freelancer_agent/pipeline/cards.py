@@ -66,6 +66,7 @@ from freelancer_agent.telegram.render import (
     CardView,
     ClientView,
     StatusNote,
+    inert_buttons,
     render,
 )
 from freelancer_agent.telegram.tokens import mint_token_set
@@ -262,15 +263,20 @@ class _Failure:
 
 
 class CardsService:
-    def __init__(
+    def __init__(  # noqa: PLR0913 (keyword only options)
         self,
         repo: Repository,
         sender: CardSender,
         allowed_links: tuple[AllowedLink, ...],
         *,
+        dry_run: bool = False,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        """In a dry run no approval token is made and every button does nothing. A draft
+        shown that way still counts as needing a card, so the first real run turns the
+        same message into a working one."""
+        self.dry_run = dry_run
         self._repo = repo
         self._sender = sender
         self._links = allowed_links
@@ -351,29 +357,41 @@ class CardsService:
         return CardOutcome(draft_id, CardResult.CLOSED)
 
     def _prepare(self, source: CardSource) -> Card | CardOutcome:
-        """The card with a fresh token set, or why none may be shown."""
+        """The card to send, or why none may be shown."""
         draft_id = source.draft_id
         if source.status is not DraftStatus.AWAITING_APPROVAL:
             return CardOutcome(draft_id, CardResult.NOT_WAITING)
         try:
-            view = card_view(source, self._links)
+            view = replace(card_view(source, self._links), test=self.dry_run)
             render(view, None)  # refuses a text it cannot frame, before any token exists
         except UnshowableCardError as refused:
             return self._refuse(source, refused.code)
         except ValueError:
             return self._refuse(source, "render")
+        card = self._inert(source, view) if self.dry_run else self._live(source, view)
+        return card or CardOutcome(draft_id, CardResult.NOT_WAITING)
+
+    def _live(self, source: CardSource, view: CardView) -> Card | None:
+        """The card with a fresh token set; None if the draft stopped waiting."""
         tokens = mint_token_set()
         try:
             self._repo.replace_card_tokens(
-                draft_id,
+                source.draft_id,
                 source.rev,
                 source.content_hash,
                 tokens.hashes.items(),
                 forget_message=source.telegram_message_id is not None,
             )
         except DraftNotAwaitingError:
-            return CardOutcome(draft_id, CardResult.NOT_WAITING)
+            return None
         return render(view, tokens.raw)
+
+    def _inert(self, source: CardSource, view: CardView) -> Card | None:
+        """The card of a dry run; older tokens go too, or the draft would seem to have
+        a working card and never get one."""
+        if not self._repo.drop_card_tokens(source.draft_id, source.rev):
+            return None
+        return replace(render(view, None), buttons=inert_buttons())
 
     def _refuse(self, source: CardSource, code: str) -> CardOutcome:
         """Cancel the draft, then tell the owner with a notice built from codes only."""

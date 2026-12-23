@@ -10,17 +10,17 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Final, Protocol
 
 from freelancer_agent.config import AppConfig
-from freelancer_agent.domain.schedule import local_day_start, within_active_hours
+from freelancer_agent.domain.schedule import budget_day_start, local_day_start, within_active_hours
 from freelancer_agent.domain.selection import BidBudget, drafting_slots
 from freelancer_agent.freelancer.client import FreelancerApiError
 from freelancer_agent.llm.service import LLMService
-from freelancer_agent.pipeline.cards import CardOutcome, CardResult, CardSender, CardsService
+from freelancer_agent.pipeline.cards import CardOutcome, CardResult, CardsService
 from freelancer_agent.pipeline.discover import (
     AllowanceUnknownError,
     BidAllowance,
@@ -30,15 +30,13 @@ from freelancer_agent.pipeline.discover import (
     discover,
 )
 from freelancer_agent.pipeline.propose import Proposer, ProposeReader
-from freelancer_agent.pipeline.reconcile import Reconciler, ReconcileReader
+from freelancer_agent.pipeline.reconcile import Reconciled, Reconciler, ReconcileReader
+from freelancer_agent.pipeline.settle import Proposed
 from freelancer_agent.store.repository import Repository, RunKind, RunSummary, StoreError
 from freelancer_agent.telegram.alerts import RunReport
-from freelancer_agent.telegram.render import Card
 
 OK: Final = "ok"
 FAILED: Final = "failed"
-TEST_NOTICE: Final = "TEST RUN: these buttons do nothing"
-_TEST_BUTTON: Final = "test"
 _BUDGET_REACHED: Final = "budget_reached"
 _TOKEN_REFUSED: Final = frozenset({"401", "403"})
 _NOT_SHOWN: Final = frozenset(
@@ -49,32 +47,6 @@ _PACKAGE: Final = Path(__file__).parents[1]
 
 class HourlyReader(DiscoveryReader, ReconcileReader, ProposeReader, Protocol):
     """What the run reads from Freelancer. There is no way to write."""
-
-
-class InertSender:
-    """Sends cards whose buttons decide nothing, for a dry run.
-
-    The approval tokens stay in the process: the message says that it is a test and
-    every button carries the same meaningless data.
-    """
-
-    def __init__(self, sender: CardSender) -> None:
-        self._sender = sender
-
-    @property
-    def owner_chat_id(self) -> int:
-        return self._sender.owner_chat_id
-
-    def send_card(self, card: Card) -> int:
-        return self._sender.send_card(_inert(card))
-
-    def edit_card(self, message_id: int, card: Card) -> None:
-        self._sender.edit_card(message_id, _inert(card))
-
-
-def _inert(card: Card) -> Card:
-    buttons = tuple(tuple((label, _TEST_BUTTON) for label, _ in row) for row in card.buttons)
-    return replace(card, text=f"{TEST_NOTICE}\n{card.text}", buttons=buttons)
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,16 +64,19 @@ class HourlyParts:
 class _Progress:
     """What the run has done so far, kept outside the steps so a failure can tell it."""
 
-    stage: str = "reconcile"
+    stage: str = "start"
+    settled: Reconciled = field(default_factory=Reconciled)
+    proposed: Proposed = field(default_factory=Proposed)
     seen: int = 0
-    triaged: int = 0
-    created: int = 0
     capped: bool = False
     budget_reached: bool = False
     allowance_unknown: bool = False
     token_refused: bool = False
-    unconfirmed: list[int] = field(default_factory=list[int])
+    # What the other steps left for the next run.
     faults: Counter[str] = field(default_factory=Counter[str])
+
+    def all_faults(self) -> Counter[str]:
+        return self.faults + Counter(self.settled.faults) + self.proposed.faults
 
 
 def gate_closed(repo: Repository, config: AppConfig, now: datetime) -> str | None:
@@ -127,30 +102,22 @@ def run_hourly(
     unfinished; the report still says what happened.
     """
     repo = parts.repo
-    day_start = local_day_start(now, parts.config)
     progress = _Progress()
     error: str | None = None
     run_id: str | None = None
-    cost = 0
     try:
         run_id = repo.start_run(RunKind.HOURLY, github_run_id)
-        spent_before = repo.llm_cost_since(day_start)
-        try:
-            _steps(parts, progress, now, day_start, submits_allowed=submits_allowed)
-        except Exception as failure:  # the run's outer boundary
-            error = f"{progress.stage}:{_code(failure, progress)}"
-        cost = repo.llm_cost_since(day_start) - spent_before
-    except StoreError as failure:
-        # The first failure is the cause; a lost connection also fails what follows.
-        error = error or f"{progress.stage}:{_code(failure, progress)}"
+        _steps(parts, progress, now, submits_allowed=submits_allowed)
+    except Exception as failure:  # the run's outer boundary
+        error = f"{progress.stage}:{_code(failure, progress)}"
     if run_id is not None:
         summary = RunSummary(
             outcome=OK if error is None else FAILED,
             capped=progress.capped,
             projects_seen=progress.seen,
-            projects_triaged=progress.triaged,
-            drafts_created=progress.created,
-            llm_cost_usd_micros=cost,
+            projects_triaged=progress.proposed.triaged,
+            drafts_created=len(progress.proposed.created),
+            llm_cost_usd_micros=progress.proposed.llm_cost_usd_micros,
             error=error,
         )
         try:
@@ -160,8 +127,8 @@ def run_hourly(
     return RunReport(
         outcome=error or OK,
         run_url=run_url,
-        unconfirmed_projects=tuple(progress.unconfirmed),
-        faults=progress.faults,
+        unconfirmed_projects=tuple(progress.settled.unconfirmed),
+        faults=progress.all_faults(),
         token_refused=progress.token_refused,
         capped=progress.capped,
         budget_reached=progress.budget_reached,
@@ -173,16 +140,20 @@ def _steps(
     parts: HourlyParts,
     progress: _Progress,
     now: datetime,
-    day_start: datetime,
     *,
     submits_allowed: bool,
 ) -> None:
     repo, config = parts.repo, parts.config
-    reconciler = Reconciler(repo, parts.reader, parts.cards, parts.start_submit, config)
-    settled = reconciler.run(submits_allowed=submits_allowed)
-    progress.unconfirmed = settled.unconfirmed
-    progress.faults.update(settled.faults)
-    _note_cards(progress, settled.cards)
+    progress.stage = "token"
+    _check_token(parts.reader)
+
+    progress.stage = "reconcile"
+    Reconciler(repo, parts.reader, parts.cards, parts.start_submit, config).run(
+        # Whatever the caller says, a dry run starts nothing.
+        submits_allowed=submits_allowed and not parts.cards.dry_run,
+        done=progress.settled,
+    )
+    _note_cards(progress, progress.settled.cards)
 
     progress.stage = "allowance"
     allowance = _allowance(parts, progress, now)
@@ -200,24 +171,44 @@ def _steps(
     budget = BidBudget(
         remaining_bids=allowance.remaining,
         drafts_pending=repo.drafts_pending(),
-        drafted_today=repo.drafts_created_since(day_start),
+        drafted_today=repo.drafts_created_since(local_day_start(now, config)),
     )
-    proposed = Proposer(repo, parts.reader, parts.llm, config).run(
+    Proposer(repo, parts.reader, parts.llm, config).run(
         found.candidates,
         allowance.already_bid,
         slots=drafting_slots(budget, config.caps),
         now=now,
+        done=progress.proposed,
     )
-    progress.triaged, progress.created = proposed.triaged, len(proposed.created)
-    if proposed.budget_reached and not repo.recorded_since(_BUDGET_REACHED, day_start):
-        # Told once a day, not every hour until midnight.
-        progress.budget_reached = True
-        repo.record_audit(_BUDGET_REACHED)
-    progress.faults.update(proposed.faults)
+    # Told once a day, not every hour until midnight.
+    progress.budget_reached = progress.proposed.budget_reached and not repo.recorded_since(
+        _BUDGET_REACHED, budget_day_start(now)
+    )
 
     progress.stage = "cards"
-    if proposed.created:
+    if progress.proposed.created:
         _note_cards(progress, parts.cards.show_pending())
+
+
+def note_told(repo: Repository, report: RunReport) -> None:
+    """Remember what the owner needs to hear only once a day.
+
+    Called after the alert was delivered: if that failed, the next run tells it again.
+    """
+    if report.budget_reached:
+        repo.record_audit(_BUDGET_REACHED)
+
+
+def _check_token(reader: HourlyReader) -> None:
+    """Stop before anything is decided or started if Freelancer refuses the token.
+
+    Any other failure is left to the steps, which know what they can do without.
+    """
+    try:
+        reader.get_self()
+    except FreelancerApiError as error:
+        if error.code in _TOKEN_REFUSED:
+            raise
 
 
 def _allowance(parts: HourlyParts, progress: _Progress, now: datetime) -> BidAllowance:

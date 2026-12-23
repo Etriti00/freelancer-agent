@@ -138,6 +138,9 @@ def test_the_worst_case_card_fits_and_keeps_every_fact(note: StatusNote | None) 
         text=EMOJI * (MAX_PROPOSAL_UNITS // 2),
         note=note,
     )
+    test = render.render(replace(worst, test=True), None)
+    assert test.text.startswith(render.TEST_NOTICE + "\nProject #40810453: ")
+    assert utf16_length(test.text) <= MAX_MESSAGE_UNITS
     card = render.render(worst, TOKENS)
     assert utf16_length(card.text) <= MAX_MESSAGE_UNITS
     lines = card.text.split("\n")
