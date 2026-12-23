@@ -149,7 +149,8 @@ class DecisionRepository(Repository):
 
     def prompt_not_sent(self, prompt_id: str) -> None:
         """Nobody can answer it, and every button of the card goes, so that the next
-        hourly run shows the card again with working ones."""
+        hourly run shows the card again with working ones. Nothing happens if the prompt
+        was closed before: a slow job may come after that new card and its prompts."""
 
         def work() -> None:
             draft_id = self._scalar(
@@ -157,7 +158,12 @@ class DecisionRepository(Repository):
                 " WHERE p.id = %s FOR NO KEY UPDATE OF d",
                 (prompt_id,),
             )
-            self._close_card(draft_id)
+            is_open = self._db.execute(
+                "SELECT 1 FROM pending_prompts WHERE id = %s AND consumed_at IS NULL",
+                (prompt_id,),
+            ).fetchone()
+            if is_open is not None:
+                self._close_card(draft_id)
 
         self._run("close a prompt", work)
 

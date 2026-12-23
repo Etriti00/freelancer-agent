@@ -273,6 +273,24 @@ def test_a_prompt_that_was_never_sent_brings_the_card_back(
     assert repo.drafts_needing_cards(5) == [draft_id]
 
 
+def test_a_late_failure_to_ask_spares_the_new_card_and_its_question(
+    db: Conn, repo: DecisionRepository
+) -> None:
+    draft_id, hashes = card(db)
+    slow = repo.apply_tap(tap(hashes[Action.EDIT_TEXT])).prompt_id
+    assert slow is not None
+    as_owner(db, "UPDATE pending_prompts SET created_at = now() - interval '11 minutes'")
+    fresh = mint_token_set().hashes
+    pairs = [(action.value, digest) for action, digest in fresh.items()]
+    repo.replace_card_tokens(draft_id, 1, HASH, pairs)
+    newer = repo.apply_tap(tap(fresh[Action.EDIT_PRICE], 502)).prompt_id
+    assert newer is not None
+    repo.prompt_sent(newer, PROMPT)
+    repo.prompt_not_sent(slow)
+    assert (unused(db), rows(db, OPEN)) == (3, [(1,)])
+    assert repo.apply_answer(answer(), edit("200")).result == AnswerResult.EDITED
+
+
 LEFT_BEHIND = [
     (
         "UPDATE pending_prompts SET expires_at = now() - interval '1 second'",
