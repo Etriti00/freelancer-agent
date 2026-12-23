@@ -838,11 +838,12 @@ class TestBait:
         stage.run(stage.store(new, item(3, **fresh)), slots=1, now=now)
         assert (stage.decisions()[2][0], stage.decisions()[3][0]) == ("new", "drafted")
 
-    def test_a_client_whose_post_cost_nothing_keeps_its_place(self, stage: Stage) -> None:
+    @pytest.mark.parametrize("bids", [41, 3], ids=["cost_nothing", "got_its_draft"])
+    def test_a_client_that_wasted_nothing_keeps_its_place(self, stage: Stage, bids: int) -> None:
         now = datetime.now(UTC)
         fresh = {"time_submitted": int(now.timestamp())}
         found = stage.store(item(1, owner_id=1001, **fresh))
-        stage.api.success(path(1), item(1, owner_id=1001, bid_stats={"bid_count": 41}, **fresh))
+        stage.api.success(path(1), item(1, owner_id=1001, bid_stats={"bid_count": bids}, **fresh))
         stage.run(found, now=now)
         new = item(2, owner_id=1001, bid_stats={"bid_count": 0}, **fresh)
         stage.api.success(client_path(2), client_json(id=1001, username="c1001"))
