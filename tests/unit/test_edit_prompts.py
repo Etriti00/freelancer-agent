@@ -25,7 +25,7 @@ def test_the_price_question_says_what_is_possible() -> None:
     assert prompt.text == (
         "New price for project #4242?\n"
         "Now: 1200.00 USD in 3 days. Allowed: 30.00 to 10000000.00 USD.\n"
-        "Reply with the price, and the days if they change too."
+        "Reply with the price, and the days if they change too. For example: 1200.00 3"
     )
     assert "in 1 day." in edit_prompt(Action.EDIT_PRICE, replace(NOW, period_days=1)).text
 
@@ -39,8 +39,11 @@ def test_the_example_and_the_limits_can_be_typed_as_shown() -> None:
 
 def test_the_text_question_does_not_repeat_the_text() -> None:
     prompt = edit_prompt(Action.EDIT_TEXT, NOW)
-    assert "project #4242" in prompt.text
-    assert "client" not in prompt.text
+    assert prompt.text == (
+        "New text for project #4242?\n"
+        "Reply with the whole text. It replaces the one on the card.\n"
+        "100 to 3200 characters, no contact details, and only links from your list."
+    )
 
 
 @pytest.mark.parametrize("action", [Action.APPROVE, Action.REJECT])
@@ -54,12 +57,12 @@ def test_only_edits_are_asked_about(action: Action) -> None:
     [
         (
             EditRefusal(EditProblem.NOT_A_PRICE),
-            "not clear as a price. Write it like 1200 or 1200.00 7",
+            "not clear as a price. Write only the price, like 1200 or",
         ),
-        (EditRefusal(EditProblem.BELOW_FLOOR), "below your minimum. Allowed: 30.00 to"),
-        (EditRefusal(EditProblem.ABOVE_CEILING), "above the limit. Allowed: 30.00 to"),
+        (EditRefusal(EditProblem.BELOW_FLOOR), "below the floor. Allowed: 30.00 to"),
+        (EditRefusal(EditProblem.ABOVE_CEILING), "above the highest allowed. Allowed: 30.00 to"),
         (EditRefusal(EditProblem.BAD_PERIOD), "the days must be 1 to 365"),
-        (EditRefusal(EditProblem.UNCHANGED), "what it says already"),
+        (EditRefusal(EditProblem.UNCHANGED), "that is the same as now"),
         (EditRefusal(EditProblem.BAD_TEXT), "it cannot be used"),
     ],
 )
@@ -68,7 +71,7 @@ def test_a_refusal_says_why_and_what_to_do(refusal: EditRefusal, words: str) -> 
     assert text.startswith("Project #4242 was not changed: ")
     assert words in text
     assert ".." not in text
-    assert text.endswith(".\nTo try again, reply to the question once more.")
+    assert text.endswith(".\nTo try again, reply to the same question message.")
 
 
 def test_every_problem_of_a_text_has_its_own_words() -> None:
@@ -86,8 +89,9 @@ def test_a_prompt_telegram_would_refuse_cannot_be_made(text: str, example: str) 
 def test_the_ways_to_write_a_price_that_are_named_work() -> None:
     now = replace(NOW, amount_minor=50000)
     named = re.findall(
-        r"like (\S+) or (\S+ \S+),", refusal_text(EditRefusal(EditProblem.NOT_A_PRICE), now)
+        r"like (\S+) or (\S+), .* like (\S+ \S+)\.",
+        refusal_text(EditRefusal(EditProblem.NOT_A_PRICE), now),
     )
-    ((first, second),) = named
-    for typed in (first, second, edit_prompt(Action.EDIT_PRICE, NOW).example):
+    ((first, second, both),) = named
+    for typed in (first, second, both, edit_prompt(Action.EDIT_PRICE, NOW).example):
         assert isinstance(edit_price(now, typed), BidRevision), typed

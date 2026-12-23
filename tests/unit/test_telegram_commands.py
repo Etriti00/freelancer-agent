@@ -7,12 +7,13 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from freelancer_agent.runner.hourly import FAILED, OK
 from freelancer_agent.store.decisions import Status
 from freelancer_agent.telegram.commands import Switch, confirmation, confirmed, status_card
 from freelancer_agent.telegram.tokens import mint_token, token_hash
 
 NOW = datetime(2026, 12, 23, 14, 30, tzinfo=UTC)
-STATUS = Status(False, 2, 1, 0, NOW - timedelta(minutes=73), "ok")
+STATUS = Status(False, 2, 1, 0, NOW - timedelta(minutes=73), OK)
 
 
 @pytest.mark.parametrize(("switch", "label"), [(Switch.PAUSE, "Pause"), (Switch.RESUME, "Resume")])
@@ -34,7 +35,7 @@ def test_only_a_real_token_gets_a_button() -> None:
 
 def test_afterwards_the_message_says_what_is_so_without_a_button() -> None:
     assert (confirmed(Switch.PAUSE).text, confirmed(Switch.PAUSE).buttons) == (
-        "The agent is paused.",
+        "The agent is paused. Send /resume to start it again.",
         (),
     )
     assert confirmed(Switch.RESUME).text == "The agent is running."
@@ -45,7 +46,7 @@ def test_the_status_is_short_and_dated() -> None:
         "The agent is not paused.\n"
         "Waiting for you: 2\n"
         "Approved, not submitted yet: 1\n"
-        "Last hourly run: 73 min ago, ok\n"
+        "Last hourly run: 73 min ago, finished\n"
         "As of 2026-12-23 14:30 UTC"
     )
 
@@ -53,12 +54,15 @@ def test_the_status_is_short_and_dated() -> None:
 @pytest.mark.parametrize(
     ("changed", "line"),
     [
-        (replace(STATUS, paused=True), "The agent is paused."),
+        (replace(STATUS, paused=True), "The agent is paused. Send /resume to start it again.\n"),
         (replace(STATUS, unconfirmed=1), "Submitted, not confirmed yet: 1"),
         (replace(STATUS, last_run=None), "Last hourly run: none yet"),
-        (replace(STATUS, last_run=NOW - timedelta(hours=3, minutes=59)), "3 h ago, ok"),
-        (replace(STATUS, last_run=NOW + timedelta(minutes=2)), "0 min ago, ok"),
-        (replace(STATUS, last_outcome=None), "73 min ago, not finished"),
+        (replace(STATUS, last_run=NOW - timedelta(hours=3, minutes=59)), "3 h ago, finished"),
+        (replace(STATUS, last_run=NOW - timedelta(hours=47, minutes=59)), "47 h ago, finished"),
+        (replace(STATUS, last_run=NOW - timedelta(hours=48)), "2 days ago, finished"),
+        (replace(STATUS, last_run=NOW + timedelta(minutes=2)), "0 min ago, finished"),
+        (replace(STATUS, last_outcome=None), "73 min ago, not finished yet"),
+        (replace(STATUS, last_outcome=FAILED), "73 min ago, failed\n"),
         (replace(STATUS, last_outcome="tap\nhere"), "73 min ago, unknown outcome"),
     ],
 )

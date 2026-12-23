@@ -6,7 +6,6 @@ and ``/resume`` only show a button, and its token does the work (spec section 4.
 
 from __future__ import annotations
 
-import re
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Final
@@ -15,7 +14,8 @@ from freelancer_agent.store.decisions import COMMAND_TTL, Status
 from freelancer_agent.telegram.render import CALLBACK_PREFIX, Card
 from freelancer_agent.telegram.tokens import RAW_TOKEN
 
-_CODE: Final = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+# How a run ends in the table. What went wrong was sent as an alert.
+_OUTCOMES: Final = {None: "not finished yet", "ok": "finished", "failed": "failed"}
 _MINUTES: Final = int(COMMAND_TTL.total_seconds() // 60)
 
 
@@ -32,7 +32,8 @@ _QUESTIONS: Final = {
     Switch.RESUME: "Resume the agent? Approved bids that are still valid are submitted.",
 }
 _LABELS: Final = {Switch.PAUSE: "Pause", Switch.RESUME: "Resume"}
-_DONE: Final = {Switch.PAUSE: "The agent is paused.", Switch.RESUME: "The agent is running."}
+_PAUSED: Final = "The agent is paused. Send /resume to start it again."
+_DONE: Final = {Switch.PAUSE: _PAUSED, Switch.RESUME: "The agent is running."}
 
 
 def confirmation(switch: Switch, raw_token: str) -> Card:
@@ -49,7 +50,7 @@ def confirmed(switch: Switch) -> Card:
 
 def status_card(status: Status, now: datetime) -> Card:
     lines = [
-        "The agent is paused." if status.paused else "The agent is not paused.",
+        _PAUSED if status.paused else "The agent is not paused.",
         f"Waiting for you: {status.waiting}",
         f"Approved, not submitted yet: {status.approved}",
     ]
@@ -58,20 +59,15 @@ def status_card(status: Status, now: datetime) -> Card:
     if status.last_run is None:
         lines.append("Last hourly run: none yet")
     else:
-        lines.append(f"Last hourly run: {_ago(now - status.last_run)}, {_outcome(status)}")
+        outcome = _OUTCOMES.get(status.last_outcome, "unknown outcome")
+        lines.append(f"Last hourly run: {_ago(now - status.last_run)}, {outcome}")
     lines.append(f"As of {now.astimezone(UTC):%Y-%m-%d %H:%M} UTC")
     return Card(text="\n".join(lines), buttons=())
-
-
-def _outcome(status: Status) -> str:
-    if status.last_outcome is None:
-        return "not finished"
-    # A code we wrote ourselves, checked again since it comes from a table.
-    return status.last_outcome if _CODE.fullmatch(status.last_outcome) else "unknown outcome"
 
 
 def _ago(past: timedelta) -> str:
     minutes = max(0, int(past.total_seconds() // 60))
     if minutes < 120:
         return f"{minutes} min ago"
-    return f"{minutes // 60} h ago"
+    hours = minutes // 60
+    return f"{hours} h ago" if hours < 48 else f"{hours // 24} days ago"
