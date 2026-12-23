@@ -1,0 +1,279 @@
+"""The whole hourly run in dry run mode: real clients over HTTP against stub servers,
+and the runner's own login on a real PostgreSQL where every step is committed.
+
+Shows that whatever fails, no project is lost and no bid can be placed twice.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from freelancer_agent.runner.hourly import TEST_NOTICE, gate_closed
+from freelancer_agent.store.connection import connect
+from freelancer_agent.store.repository import Repository
+from tests.e2e.test_pipeline_propose import TRIAGE, path, rating
+from tests.fixtures.config_factory import make_config
+from tests.fixtures.drafts import insert_open_draft
+from tests.fixtures.freelancer_stub import Reply, bid_json, project_json, self_json
+from tests.fixtures.hourly_world import BIDS, DOWN, SEARCH, SELF, Killed, World, server, world
+from tests.fixtures.llm_stub import api_error
+from tests.fixtures.telegram_stub import TelegramReply
+
+__all__ = ["server", "world"]
+
+
+class TestDryRun:
+    def test_a_normal_run_shows_the_best_projects_with_buttons_that_do_nothing(
+        self, world: World
+    ) -> None:
+        world.post(1, 2, 3)
+        report = world.run()
+        assert (report.outcome, dict(report.faults)) == ("ok", {})
+        assert world.projects() == {1: "drafted", 2: "drafted", 3: "new"}
+        assert world.last_run() == ("ok", None, 3, 3, 2, True)
+        cards = world.cards()
+        assert len(cards) == 2
+        for card in cards:
+            assert card["text"].startswith(TEST_NOTICE)
+            buttons = [b for row in card["reply_markup"]["inline_keyboard"] for b in row]
+            assert buttons
+            assert {b["callback_data"] for b in buttons} == {"test"}
+        assert world.nothing_was_submitted()
+
+    def test_a_run_that_finds_nothing_is_a_quiet_success(self, world: World) -> None:
+        world.post()
+        report = world.run()
+        assert (report.outcome, dict(report.faults)) == ("ok", {})
+        assert world.last_run() == ("ok", None, 0, 0, 0, True)
+        assert (world.cards(), world.claude.requests_for(TRIAGE)) == ([], [])
+
+    def test_a_second_run_repeats_nothing(self, world: World) -> None:
+        world.post(1, 2)
+        world.run()
+        asked, shown = len(world.claude.requests), len(world.cards())
+        assert world.run().outcome == "ok"
+        assert (len(world.claude.requests), len(world.cards())) == (asked, shown)
+        assert world.drafts() == [(1, "awaiting_approval"), (2, "awaiting_approval")]
+
+
+class TestOutages:
+    def test_with_the_api_down_the_next_run_finds_every_project(self, world: World) -> None:
+        world.api.reply(SEARCH, DOWN)
+        report = world.run()
+        assert report.outcome == "discover:freelancer:503"
+        assert world.last_run()[:2] == ("failed", "discover:freelancer:503")
+        assert world.projects() == {}
+        world.post(1, 2)
+        assert world.run().outcome == "ok"
+        assert world.projects() == {1: "drafted", 2: "drafted"}
+
+    def test_a_refused_token_stops_the_run_and_is_named(self, world: World) -> None:
+        world.post(1)
+        world.api.reply(SELF, Reply(status=401, body=""))
+        report = world.run()
+        assert (report.outcome, report.token_refused) == ("allowance:freelancer:401", True)
+        assert world.api.requests[-1].path == SELF
+
+    @pytest.mark.parametrize("reply", [DOWN, None])
+    def test_an_unknown_allowance_drafts_nothing_and_keeps_the_projects(
+        self, world: World, reply: Reply | None
+    ) -> None:
+        world.post(1)
+        if reply is None:
+            world.api.success(SELF, self_json() | {"membership_package": None})
+        else:
+            world.api.reply(SELF, reply)
+        report = world.run()
+        assert (report.outcome, report.allowance_unknown) == ("ok", True)
+        assert (world.projects(), world.claude.requests_for(TRIAGE)) == ({1: "new"}, [])
+        world.api.success(SELF, self_json())
+        world.run()
+        assert world.projects() == {1: "drafted"}
+
+    def test_with_the_models_down_the_projects_wait_for_the_next_run(self, world: World) -> None:
+        world.post(1, 2)
+        world.claude.reply(TRIAGE, api_error(401, "authentication_error"))
+        report = world.run()
+        assert (report.outcome, sum(report.faults.values())) == ("ok", 2)
+        assert world.projects() == {1: "new", 2: "new"}
+        world.claude.text(TRIAGE, rating())
+        world.post()  # The search no longer returns them.
+        world.run()
+        assert world.projects() == {1: "drafted", 2: "drafted"}
+
+    def test_a_used_up_budget_is_told_once_and_loses_nothing(self, world: World) -> None:
+        world.post(1, 2)
+        first = world.run(budget=1)
+        assert (first.outcome, first.budget_reached) == ("ok", True)
+        assert world.projects() == {1: "new", 2: "new"}
+        assert not world.run(budget=1).budget_reached
+        world.run()
+        assert world.projects() == {1: "drafted", 2: "drafted"}
+
+    def test_a_card_telegram_did_not_take_is_shown_by_the_next_run(self, world: World) -> None:
+        world.post(1)
+        refused = TelegramReply(status=400, body={"ok": False, "error_code": 400})
+        world.telegram.queue("sendMessage", refused)
+        assert dict(world.run().faults) == {"card:send_failed:api_400": 1}
+        world.post()
+        assert dict(world.run().faults) == {}
+        assert len(world.cards()) == 2
+        assert world.drafts() == [(1, "awaiting_approval")]
+
+
+class TestCrash:
+    @pytest.mark.parametrize(("dies_at", "drafted"), [(1, [1, 2]), (2, [1, 2, 3])])
+    def test_a_run_killed_halfway_is_finished_by_the_next(
+        self, world: World, dies_at: int, drafted: list[int]
+    ) -> None:
+        """Killed at 2, the first run had stored a draft; the next has two slots again."""
+        world.post(1, 2, 3)
+
+        def die(project_id: int) -> None:
+            if project_id == dies_at:
+                raise Killed
+
+        world.before_read = die
+        with pytest.raises(Killed):
+            world.run()
+        assert world.last_run()[-1] is False
+        assert set(world.projects()) == {1, 2, 3}
+        world.before_read = lambda _: None
+        world.post()  # Even if the search never returns them again.
+        assert world.run().outcome == "ok"
+        assert world.projects() == {n: "drafted" if n in drafted else "new" for n in (1, 2, 3)}
+        assert world.drafts() == [(n, "awaiting_approval") for n in drafted]
+        assert len(world.cards()) == len(drafted)
+        assert world.nothing_was_submitted()
+
+    def test_a_bug_is_reported_by_place_and_the_run_is_closed(self, world: World) -> None:
+        world.post(1)
+
+        def fail(_: int) -> None:
+            raise ValueError("private text")
+
+        world.before_read = fail
+        report = world.run()
+        assert report.outcome.startswith("draft:ValueError:propose:")
+        assert world.last_run()[:2] == ("failed", report.outcome)
+
+    def test_a_lost_database_is_reported(self, world: World) -> None:
+        world.post(1)
+
+        def cut(_: int) -> None:
+            world.cut_connection()
+
+        world.before_read = cut
+        assert world.run().outcome == "draft:store:connection"
+        world.before_read = lambda _: None
+        assert world.run().outcome == "ok"
+        assert world.projects() == {1: "drafted"}
+
+
+class TestReport:
+    """What each step found reaches the owner."""
+
+    def test_what_reconcile_found_is_reported(self, world: World) -> None:
+        world.post()
+        with world.admin.transaction():
+            insert_open_draft(world.admin, 7, "submitting", claimed_ago=timedelta(hours=3))
+        with world.admin.transaction():
+            insert_open_draft(world.admin, 8, "awaiting_approval")
+            world.admin.execute("UPDATE projects SET title = 'Scraper'")
+        # An older bid of the owner's on 7, so nobody can tell what became of the draft.
+        world.api.success(BIDS, {"bids": [bid_json(7)]})
+        world.api.success(path(8), project_json(id=8))
+        refused = TelegramReply(status=400, body={"ok": False, "error_code": 400})
+        world.telegram.queue("sendMessage", refused, refused, refused)
+        report = world.run(dry_run=False)
+        assert report.unconfirmed_projects == (7,)
+        assert dict(report.faults) == {"notice:api_400": 1}
+
+    def test_a_failed_read_while_reconciling_is_reported(self, world: World) -> None:
+        world.post()
+        world.api.success(path(7), project_json(id=7))
+        with world.admin.transaction():
+            insert_open_draft(world.admin, 7, "approved", approved_ago=timedelta(minutes=6))
+        world.submit_code = "http_403"
+        assert dict(world.run(dry_run=False).faults) == {"dispatch:http_403": 1}
+
+    def test_what_discovery_could_not_store_is_reported(self, world: World) -> None:
+        world.post(1)
+        with world.admin.transaction():
+            world.admin.execute("ALTER TABLE projects ADD CHECK (id <> 1)")
+        assert dict(world.run().faults) == {"23514:projects_id_check1": 1}
+
+    def test_the_first_failure_is_the_one_reported(self, world: World) -> None:
+        world.post(1)
+
+        def fail(_: int) -> None:
+            world.cut_connection()
+            raise ValueError("the cause")
+
+        world.before_read = fail
+        assert world.run().outcome.startswith("draft:ValueError:")
+
+
+class TestCaps:
+    def test_drafts_that_wait_and_those_of_today_count(self, world: World) -> None:
+        config = make_config(caps={"max_drafts_per_day": 3, "max_drafts_per_run": 2})
+        world.post(1, 2, 3, 4)
+        world.run(config=config)
+        world.run(config=config)
+        assert len(world.drafts()) == 3  # The third is the last one of today.
+
+    def test_waiting_drafts_hold_their_bids(self, world: World) -> None:
+        world.post(1, 2)
+        with world.admin.transaction():
+            for n in range(11, 15):
+                insert_open_draft(world.admin, n, "approved")
+            world.admin.execute("UPDATE drafts SET created_at = now() - interval '26 hours'")
+        for n in range(11, 15):
+            world.api.success(path(n), project_json(id=n))
+        world.run()
+        # Six bids, one in reserve and four taken by the waiting drafts.
+        assert len([p for p, _ in world.drafts() if p < 11]) == 1
+
+    def test_the_watermark_moves_on_after_the_projects_are_stored(self, world: World) -> None:
+        world.post(1)
+        world.run()
+        moved = world.rows("SELECT last_discovery_watermark IS NOT NULL FROM runtime_state")
+        assert moved == [(True,)]
+
+
+class TestNoSecondBid:
+    def test_a_project_with_our_bid_is_never_drafted(self, world: World) -> None:
+        world.post(1, 2)
+        world.api.success(BIDS, {"bids": [bid_json(1)]})
+        world.run()
+        assert world.projects() == {1: "bid_exists", 2: "drafted"}
+        assert len(world.claude.requests_for(TRIAGE)) == 1  # Known before it was rated.
+
+    def test_only_a_real_run_starts_a_submit_and_not_twice_for_a_claimed_draft(
+        self, world: World
+    ) -> None:
+        world.post()
+        world.api.success(path(7), project_json(id=7))
+        with world.admin.transaction():
+            draft = insert_open_draft(world.admin, 7, "approved", approved_ago=timedelta(minutes=6))
+        world.run()
+        assert world.nothing_was_submitted()
+        world.run(dry_run=False)
+        assert world.submits == [draft]
+        world.admin.execute("UPDATE drafts SET status = 'submitting', claimed_at = now()")
+        world.run(dry_run=False)
+        assert world.submits == [draft]
+
+
+class TestGate:
+    def test_it_closes_when_paused_and_outside_the_active_hours(self, world: World) -> None:
+        noon = datetime(2026, 12, 23, 11, tzinfo=UTC)
+        with connect(world.runner_url) as connection:
+            repo = Repository(connection)
+            assert gate_closed(repo, make_config(), noon) is None
+            night = noon - timedelta(hours=8)
+            assert gate_closed(repo, make_config(), night) == "outside_active_hours"
+            world.admin.execute("UPDATE runtime_state SET paused = true")
+            assert gate_closed(repo, make_config(), noon) == "paused"
