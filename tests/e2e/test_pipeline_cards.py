@@ -250,6 +250,19 @@ class TestRefusals:
         reason = self.refused(repo, db, telegram_stub, sleeps, draft_id)
         assert reason == "price_outside_bounds"
 
+    def test_a_text_the_card_cannot_frame_is_refused(
+        self,
+        repo: Repository,
+        db: Conn,
+        telegram_stub: StubTelegram,
+        sleeps: Sleeps,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The proposal checks stop such a text first, so only a lower limit gets here."""
+        monkeypatch.setattr("freelancer_agent.telegram.render.MAX_PROPOSAL_UNITS", 10)
+        reason = self.refused(repo, db, telegram_stub, sleeps, new_draft(repo))
+        assert reason == "render"
+
     def test_refused_drafts_leave_the_queue_for_the_others(
         self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
     ) -> None:
