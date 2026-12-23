@@ -41,6 +41,7 @@ _TEST_CALLBACK = "test"
 class StatusNote(StrEnum):
     """Fixed notes added when a card is edited after the fact."""
 
+    APPROVED = "Approved"
     SUBMITTED = "Submitted"
     PROJECT_CLOSED = "Project closed"
     ALREADY_BID = "You already bid"

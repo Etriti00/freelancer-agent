@@ -14,6 +14,7 @@ from freelancer_agent.domain.money import from_minor
 from freelancer_agent.pipeline import cards
 from freelancer_agent.pipeline.cards import CardOutcome, CardResult, CardsService
 from freelancer_agent.store.repository import MAX_CARDS_PER_PASS, CardSource, Repository
+from freelancer_agent.telegram import delivery
 from freelancer_agent.telegram.client import TelegramClient
 from freelancer_agent.telegram.render import CALLBACK_PREFIX, Card, StatusNote
 from tests.e2e.test_store_repository import ACME, bid_draft, one, project
@@ -406,7 +407,7 @@ class TestRerendering:
         telegram_stub.queue("editMessageText", TelegramReply(body={"ok": True}, delay_s=1.0))
         assert svc.show(draft_id) == CardOutcome(draft_id, CardResult.RERENDERED)
         assert [call.method for call in telegram_stub.calls][-2:] == ["editMessageText"] * 2
-        assert sleeps.calls == [cards.BACKOFF_S]
+        assert sleeps.calls == [delivery.BACKOFF_S]
 
     def test_a_repeated_edit_that_had_been_applied_sends_no_second_card(
         self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
@@ -707,7 +708,7 @@ class TestDeliveryFailures:
         telegram_stub.queue("sendMessage", down, down, down)
         outcome = service(repo, telegram_stub, sleeps).show(draft_id)
         assert outcome == CardOutcome(draft_id, CardResult.SEND_FAILED, "api_502")
-        assert len(telegram_stub.calls) == cards.MAX_ATTEMPTS
+        assert len(telegram_stub.calls) == delivery.MAX_ATTEMPTS
         assert sleeps.calls == [1.0, 2.0]
         # The tokens exist but no card was recorded: reconcile sends a fresh one.
         assert one(db, SENT_IDS, (draft_id,)) == (None, None)
