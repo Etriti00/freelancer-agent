@@ -231,10 +231,12 @@ def telegram_event(env: Mapping[str, str]) -> int:
         raise
     except Exception as error:
         code = f"event:{error.code}" if isinstance(error, EventError) else error_code(error)
-        done = Decided("not_decided", faults=(code,))
+        done = Decided("not_finished", faults=(code,))
     if done.approved_draft is not None and submits_allowed:
         _output(env, f"draft_id={done.approved_draft}")
     log(_LOG, "event_finished", outcome=done.outcome, github_run_id=contact.run_id)
+    if done.card_problem is not None:
+        log(_LOG, "card_not_updated", code=done.card_problem)
     for code in done.faults:
         log(_LOG, "event_fault", code=code)
         _send(env, telegram, event_alert(code, contact.run_url))

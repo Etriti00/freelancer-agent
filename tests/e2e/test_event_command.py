@@ -162,7 +162,7 @@ def test_resume_starts_the_submits_that_wait(world: World, inside: Inside) -> No
     assert world.rows("SELECT paused FROM runtime_state") == [(False,)]
     assert dispatched(world) == [f"/repos/owner/repo/actions/workflows/{WORKFLOW}/dispatches"]
     assert draft_id in str(world.http.requests[0])
-    assert "Submits started: 1." in world.edits()[-1]["text"]
+    assert "Submit started for 1 bid." in world.edits()[-1]["text"]
 
 
 @pytest.mark.parametrize(
@@ -200,6 +200,22 @@ def test_a_database_refusal_is_reported_and_leaves_the_draft(world: World, insid
     # Nothing was spent, so the same button still works.
     assert inside("telegram_event", **settings(world, tap, **LIVE))[0] == 0
     assert world.drafts() == [(1, "approved")]
+
+
+def test_a_card_that_cannot_be_updated_is_logged_and_the_bid_goes_on(
+    world: World, inside: Inside, config: Path
+) -> None:
+    world.post(1)
+    assert inside(DRY_RUN="false")[0] == 0
+    ((draft_id,),) = world.rows("SELECT id::text FROM drafts")
+    tap = event(kind="callback", token=button(world.cards()[0], "Approve"))
+    world.telegram.queue("editMessageText", api_error(400, "message can't be edited"))
+    output = config.with_name("github_output")
+    output.write_text("", encoding="utf-8")
+    code, printed = inside("telegram_event", **settings(world, tap, **LIVE))
+    assert (code, output.read_text(encoding="utf-8")) == (0, f"draft_id={draft_id}\n")
+    assert events(printed)[-1] == {"event": "card_not_updated", "code": "send_failed:api_400"}
+    assert world.cards()[-1]["text"].startswith("Approved. The card may not show it")
 
 
 def test_a_question_that_was_not_sent_fails_the_job(world: World, inside: Inside) -> None:
