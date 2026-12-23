@@ -30,7 +30,7 @@ jobs:
       actions: write # Starts the submit run of an approved draft.
     env:
       FA_OWNER_CHAT_ID: ${{ vars.FA_OWNER_CHAT_ID }}
-      FA_TELEGRAM_BOT_TOKEN: ${{ secrets.FA_TELEGRAM_BOT_TOKEN }}
+      PYTHONPATH: src
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,7 +40,9 @@ jobs:
           enable-cache: false # A cache could be filled by another workflow.
       - name: Install
         timeout-minutes: 5
-        run: uv sync --frozen --no-dev
+        # Only prebuilt packages with the hashes of the lock file: a build would fetch
+        # tools that no lock file pins and run them next to the secrets.
+        run: uv sync --frozen --no-dev --no-install-project --no-build
       - name: Run
         id: run
         # The drafting stage ends within 18 minutes; the rest is reading and cards.
@@ -49,6 +51,7 @@ jobs:
           AGENT_ENABLED: ${{ vars.AGENT_ENABLED }}
           SUBMIT_ENABLED: ${{ vars.SUBMIT_ENABLED }}
           DRY_RUN: ${{ vars.DRY_RUN }}
+          FA_TELEGRAM_BOT_TOKEN: ${{ secrets.FA_TELEGRAM_BOT_TOKEN }}
           FA_DATABASE_URL: ${{ secrets.FA_DATABASE_URL }}
           FA_FREELANCER_TOKEN: ${{ secrets.FA_FREELANCER_TOKEN }}
           FA_ANTHROPIC_API_KEY: ${{ secrets.FA_ANTHROPIC_API_KEY }}
@@ -60,4 +63,6 @@ jobs:
       - name: Tell the owner
         if: (failure() || cancelled()) && steps.run.outputs.alerted != 'true'
         timeout-minutes: 2
+        env:
+          FA_TELEGRAM_BOT_TOKEN: ${{ secrets.FA_TELEGRAM_BOT_TOKEN }}
         run: uv run --no-sync python -m freelancer_agent.runner failed

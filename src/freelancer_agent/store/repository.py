@@ -1070,6 +1070,27 @@ class Repository:
 
         return self._run("replace card tokens", work)
 
+    def drop_card_tokens(self, draft_id: str, rev: int) -> bool:
+        """Invalidate the draft's unused tokens without new ones, for a dry run's card;
+        False if it stopped waiting on ``rev``. Same lock order as above."""
+
+        def work() -> bool:
+            row = self._db.execute(
+                "SELECT 1 FROM drafts WHERE id = %s AND status = 'awaiting_approval'"
+                " AND current_rev = %s AND expires_at > clock_timestamp() FOR NO KEY UPDATE",
+                (draft_id, rev),
+            ).fetchone()
+            if row is None:
+                return False
+            self._db.execute(
+                "UPDATE approval_tokens SET used_at = now()"
+                " WHERE draft_id = %s AND used_at IS NULL",
+                (draft_id,),
+            )
+            return True
+
+        return self._run("drop card tokens", work)
+
     def record_card_message(self, draft_id: str, rev: int, chat_id: int, message_id: int) -> bool:
         """Store the message a fresh card for ``rev`` was sent as. Runner only.
 

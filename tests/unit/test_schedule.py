@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from freelancer_agent.config import AppConfig, parse_config
-from freelancer_agent.domain.schedule import local_day_start, within_active_hours
+from freelancer_agent.domain.schedule import budget_day_start, local_day_start, within_active_hours
 from tests.fixtures.config_factory import BASE, make_config
 
 CONFIG = make_config()  # Europe/Belgrade, 07:00 to 23:00
@@ -71,9 +71,18 @@ def test_the_day_starts_at_the_owners_midnight(now: datetime, start: datetime) -
     assert local_day_start(now, CONFIG) == start
 
 
+def test_the_budget_starts_anew_at_midnight_utc_wherever_the_owner_is() -> None:
+    evening = datetime(2026, 12, 23, 19, 30, tzinfo=ZoneInfo("America/New_York"))
+    assert budget_day_start(evening) == datetime(2026, 12, 24, tzinfo=UTC)
+    before = evening.replace(hour=18)
+    assert budget_day_start(before) == datetime(2026, 12, 23, tzinfo=UTC)
+
+
 def test_a_naive_time_is_refused() -> None:
     naive = datetime(2026, 6, 15, 12)
     with pytest.raises(ValueError, match="timezone aware"):
         within_active_hours(naive, CONFIG)
     with pytest.raises(ValueError, match="timezone aware"):
         local_day_start(naive, CONFIG)
+    with pytest.raises(ValueError, match="timezone aware"):
+        budget_day_start(naive)

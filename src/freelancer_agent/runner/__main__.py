@@ -35,14 +35,14 @@ from freelancer_agent.runner.heartbeat import Heartbeat
 from freelancer_agent.runner.hourly import (
     OK,
     HourlyParts,
-    InertSender,
     error_code,
     gate_closed,
+    note_told,
     run_hourly,
 )
 from freelancer_agent.runner.logs import configure_logging, log
 from freelancer_agent.store.connection import connect
-from freelancer_agent.store.repository import Repository
+from freelancer_agent.store.repository import Repository, StoreError
 from freelancer_agent.telegram.alerts import RunReport, run_alert
 from freelancer_agent.telegram.client import API_BASE_URL as TELEGRAM_URL
 from freelancer_agent.telegram.client import TelegramClient, TelegramError
@@ -146,13 +146,12 @@ def hourly(env: Mapping[str, str]) -> int:
             if reason is not None:
                 log(_LOG, "nothing_to_do", reason=reason)
                 return SUCCESS
-            sender = InertSender(telegram) if dry_run else telegram
             budget = int(config.caps.daily_llm_budget_usd * 1_000_000)
             parts = HourlyParts(
                 repo=repo,
                 reader=reader,
                 llm=LLMService(models, repo, daily_budget_usd_micros=budget),
-                cards=CardsService(repo, sender, links),
+                cards=CardsService(repo, telegram, links, dry_run=dry_run),
                 start_submit=start_submit,
                 config=config,
             )
@@ -163,6 +162,7 @@ def hourly(env: Mapping[str, str]) -> int:
                 github_run_id=contact.run_id,
                 run_url=contact.run_url,
             )
+            return _report(env, telegram, heartbeat, report, repo)
     except ConfigError:
         raise
     except Exception as error:  # before or after the run itself
@@ -216,9 +216,18 @@ def _submitter(contact: Contact) -> Callable[[str], str | None]:
 
 
 def _report(
-    env: Mapping[str, str], telegram: TelegramClient, heartbeat: Heartbeat | None, report: RunReport
+    env: Mapping[str, str],
+    telegram: TelegramClient,
+    heartbeat: Heartbeat | None,
+    report: RunReport,
+    repo: Repository | None = None,
 ) -> int:
     told = _send_alert(env, telegram, report)
+    if told and repo is not None:
+        try:
+            note_told(repo, report)
+        except StoreError as error:  # The owner hears it once more; nothing is lost.
+            log(_LOG, "not_remembered", code=error_code(error))
     log(_LOG, "run_finished", outcome=report.outcome, github_run_id=env.get("GITHUB_RUN_ID"))
     for code, times in report.faults.items():
         log(_LOG, "left_for_next_run", code=code, times=times)

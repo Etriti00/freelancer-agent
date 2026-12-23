@@ -38,7 +38,19 @@ def test_the_hourly_job_passes_every_setting_under_its_own_name() -> None:
         **{name: f"${{{{ secrets.{name} }}}}" for name in secrets},
         **{name: f"${{{{ vars.{name} }}}}" for name in variables},
         "FA_GITHUB_TOKEN": "${{ github.token }}",
+        "PYTHONPATH": "src",
     }
+    told = hourly["env"] | step(hourly, "runner failed")["env"]
+    assert {"FA_OWNER_CHAT_ID", "FA_TELEGRAM_BOT_TOKEN"} <= told.keys()
+
+
+def test_no_secret_is_in_reach_of_what_installs_the_packages() -> None:
+    hourly = job("hourly")
+    commands = ("runner hourly", "runner failed")
+    others = [one for one in hourly["steps"] if not one.get("run", "").endswith(commands)]
+    assert len(others) == len(hourly["steps"]) - 2
+    assert "secrets." not in str([hourly["env"], others])
+    assert "--no-build" in step(hourly, "--no-build")["run"]
 
 
 def test_the_owner_can_still_be_told_after_the_run_was_killed() -> None:

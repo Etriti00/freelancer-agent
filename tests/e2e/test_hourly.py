@@ -10,9 +10,10 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from freelancer_agent.runner.hourly import TEST_NOTICE, gate_closed
+from freelancer_agent.runner.hourly import gate_closed
 from freelancer_agent.store.connection import connect
 from freelancer_agent.store.repository import Repository
+from freelancer_agent.telegram.render import TEST_NOTICE
 from tests.e2e.test_pipeline_propose import TRIAGE, path, rating
 from tests.fixtures.config_factory import make_config
 from tests.fixtures.drafts import insert_open_draft
@@ -33,6 +34,7 @@ class TestDryRun:
         assert (report.outcome, dict(report.faults)) == ("ok", {})
         assert world.projects() == {1: "drafted", 2: "drafted", 3: "new"}
         assert world.last_run() == ("ok", None, 3, 3, 2, True)
+        assert world.costs_match()
         cards = world.cards()
         assert len(cards) == 2
         for card in cards:
@@ -41,6 +43,19 @@ class TestDryRun:
             assert buttons
             assert {b["callback_data"] for b in buttons} == {"test"}
         assert world.nothing_was_submitted()
+        assert world.rows("SELECT count(*) FROM approval_tokens") == [(0,)]
+
+    def test_the_first_real_run_makes_the_same_messages_work(self, world: World) -> None:
+        world.post(1)
+        world.run()
+        world.post()
+        world.run(dry_run=False)
+        assert len(world.cards()) == 1
+        edited = world.edits()[-1]
+        assert not edited["text"].startswith(TEST_NOTICE)
+        buttons = [b for row in edited["reply_markup"]["inline_keyboard"] for b in row]
+        assert all(b["callback_data"].startswith("t:") for b in buttons)
+        assert world.rows("SELECT count(*) FROM approval_tokens WHERE used_at IS NULL") == [(4,)]
 
     def test_a_run_that_finds_nothing_is_a_quiet_success(self, world: World) -> None:
         world.post()
@@ -55,6 +70,10 @@ class TestDryRun:
         asked, shown = len(world.claude.requests), len(world.cards())
         assert world.run().outcome == "ok"
         assert (len(world.claude.requests), len(world.cards())) == (asked, shown)
+        # They are only edited in place, and still without a token.
+        rows = [row for card in world.edits() for row in card["reply_markup"]["inline_keyboard"]]
+        assert {button["callback_data"] for row in rows for button in row} == {"test"}
+        assert world.rows("SELECT count(*) FROM approval_tokens") == [(0,)]
         assert world.drafts() == [(1, "awaiting_approval"), (2, "awaiting_approval")]
 
 
@@ -70,11 +89,15 @@ class TestOutages:
         assert world.projects() == {1: "drafted", 2: "drafted"}
 
     def test_a_refused_token_stops_the_run_and_is_named(self, world: World) -> None:
+        """Before anything is decided or started without an answer from Freelancer."""
         world.post(1)
+        with world.admin.transaction():
+            insert_open_draft(world.admin, 7, "submit_unknown", claimed_ago=timedelta(days=9))
         world.api.reply(SELF, Reply(status=401, body=""))
         report = world.run()
-        assert (report.outcome, report.token_refused) == ("allowance:freelancer:401", True)
-        assert world.api.requests[-1].path == SELF
+        assert (report.outcome, report.token_refused) == ("token:freelancer:401", True)
+        assert [request.path for request in world.api.requests] == [SELF]
+        assert (world.submits, world.drafts()) == ([], [(7, "submit_unknown")])
 
     @pytest.mark.parametrize("reply", [DOWN, None])
     def test_an_unknown_allowance_drafts_nothing_and_keeps_the_projects(
@@ -87,6 +110,7 @@ class TestOutages:
             world.api.reply(SELF, reply)
         report = world.run()
         assert (report.outcome, report.allowance_unknown) == ("ok", True)
+        assert dict(report.faults) == ({} if reply is None else {"allowance:503": 1})
         assert (world.projects(), world.claude.requests_for(TRIAGE)) == ({1: "new"}, [])
         world.api.success(SELF, self_json())
         world.run()
@@ -121,6 +145,26 @@ class TestOutages:
         asked = len(world.claude.requests)
         assert [world.run(budget=spent).budget_reached for _ in range(2)] == [True, False]
         assert len(world.claude.requests) == asked
+
+    def test_a_budget_alert_that_was_not_delivered_is_told_again(self, world: World) -> None:
+        world.post(1)
+        runs = [world.run(budget=1, told=told) for told in (False, True, True)]
+        assert [run.budget_reached for run in runs] == [True, True, False]
+
+    def test_the_budget_alert_follows_the_day_of_the_budget(self, world: World) -> None:
+        """Told late on the day before in UTC, which is still today in New York."""
+        midnight = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+        world.post(1)
+        assert world.run(budget=1).budget_reached
+        with world.admin.transaction():
+            world.admin.execute("SET LOCAL session_replication_role = replica")
+            world.admin.execute(
+                "UPDATE audit_log SET at = %s WHERE event = 'budget_reached'",
+                (midnight - timedelta(hours=1),),
+            )
+        config = make_config().model_copy(update={"timezone": "America/New_York"})
+        again = world.run(budget=1, config=config, now=midnight + timedelta(hours=2))
+        assert again.budget_reached
 
     def test_a_card_telegram_did_not_take_is_shown_by_the_next_run(self, world: World) -> None:
         world.post(1)
@@ -176,7 +220,8 @@ class TestCrash:
             world.cut_connection()
 
         world.before_read = cut
-        assert world.run().outcome == "draft:store:connection"
+        # Linux still reads the server's last words (57P01), Windows sees the connection drop.
+        assert world.run().outcome in {"draft:store:connection", "draft:store:57P01"}
         world.before_read = lambda _: None
         assert world.run().outcome == "ok"
         assert world.projects() == {1: "drafted"}
@@ -214,6 +259,55 @@ class TestReport:
         with world.admin.transaction():
             world.admin.execute("ALTER TABLE projects ADD CHECK (id <> 1)")
         assert dict(world.run().faults) == {"23514:projects_id_check1": 1}
+
+    def test_what_was_done_before_a_step_broke_off_is_reported(self, world: World) -> None:
+        world.post(1, 2)
+
+        def fail(_: int) -> None:
+            if world.drafts():
+                raise ValueError("after the first draft")
+
+        world.before_read = fail
+        assert world.run().outcome.startswith("draft:ValueError:")
+        assert world.last_run()[2:5] == (2, 2, 1)
+        assert world.costs_match()
+
+    def test_a_search_that_was_cut_is_reported(self, world: World) -> None:
+        world.post(*range(1, 101))
+        config = make_config(discovery={"max_projects_fetched": 100})
+        assert world.run(config=config, budget=1).capped
+        assert world.rows("SELECT capped FROM runs") == [(True,)]
+
+    def test_a_run_the_database_would_not_open_says_so(self, world: World) -> None:
+        world.admin.execute("REVOKE INSERT ON runs FROM fa_drafter")
+        assert world.run().outcome == "start:store:42501"
+        assert world.api.requests == []
+
+    def test_cards_that_may_have_arrived_or_were_not_recorded_are_reported(
+        self, world: World
+    ) -> None:
+        world.post(1)
+        world.telegram.queue("sendMessage", TelegramReply(raw=b"<html>"))
+        assert dict(world.run().faults) == {"card:send_unknown:http_200": 1}
+        with world.admin.transaction():
+            world.admin.execute("ALTER TABLE drafts ADD CHECK (telegram_message_id IS NULL)")
+        world.post()
+        assert dict(world.run().faults) == {"card:store_failed:23514": 1}
+
+    def test_a_bid_to_check_is_named_even_if_reconcile_broke_off(self, world: World) -> None:
+        world.post()
+        with world.admin.transaction():
+            insert_open_draft(world.admin, 7, "submitting", claimed_ago=timedelta(hours=3))
+            insert_open_draft(world.admin, 8, "awaiting_approval")
+        world.api.success(BIDS, {"bids": [bid_json(7)]})
+
+        def fail(_: int) -> None:
+            raise ValueError("after the first decision")
+
+        world.before_read = fail
+        report = world.run()
+        assert report.outcome.startswith("reconcile:ValueError:")
+        assert report.unconfirmed_projects == (7,)
 
     def test_the_first_failure_is_the_one_reported(self, world: World) -> None:
         world.post(1)
