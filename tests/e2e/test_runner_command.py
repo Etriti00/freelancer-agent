@@ -7,7 +7,7 @@ import json
 import logging
 import os
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -16,11 +16,12 @@ import pytest
 import yaml
 
 from freelancer_agent.runner.__main__ import main
-from freelancer_agent.runner.hourly import TEST_NOTICE
-from tests.e2e.test_pipeline_propose import ANALYST, CRITIC, GENERATOR, TRIAGE, path
+from freelancer_agent.telegram.render import TEST_NOTICE
+from tests.e2e.test_pipeline_propose import ANALYST, CRITIC, GENERATOR, TRIAGE, path, rating
 from tests.fixtures.drafts import insert_open_draft
 from tests.fixtures.freelancer_stub import project_json, self_json
 from tests.fixtures.hourly_world import DOWN, SEARCH, SELF, World, events, server, world
+from tests.fixtures.llm_stub import Reply, message
 from tests.fixtures.telegram_stub import TelegramReply
 
 __all__ = ["server", "world"]
@@ -33,7 +34,9 @@ RUN_LINK = "https://github.com/owner/repo/actions/runs/77"
 def config(tmp_path: Path) -> Path:
     """The shipped config, open all day, with one model name per role for the stubs."""
     raw: dict[str, Any] = yaml.safe_load(Path("config/config.yaml").read_text(encoding="utf-8"))
-    raw["active_hours"] = [{"start": "00:00", "end": "23:59"}]
+    # Where it is noon now, so no test ever starts outside the active hours.
+    ahead = 12 - datetime.now(UTC).hour
+    raw["timezone"] = f"Etc/GMT{-ahead:+d}"  # POSIX counts the other way round.
     names = {"triage": TRIAGE, "analyst": ANALYST, "generator": GENERATOR, "critic": CRITIC}
     for role, model in names.items():
         raw["llm"][role]["model"] = model
@@ -177,6 +180,25 @@ def test_a_good_run_fails_when_the_owner_could_not_be_told_something(
     assert {"event": "run_finished", "outcome": "ok"} in events(printed)
     assert {"event": "alert_not_sent", "code": "api_403"} in events(printed)
     assert world.http.requests == []
+
+
+def test_the_budget_alert_counts_as_told_only_when_it_arrived(
+    world: World, inside: Inside, config: Path
+) -> None:
+    world.post(1)
+    refused = TelegramReply(status=403, body={"ok": False, "error_code": 403})
+    world.telegram.queue("sendMessage", refused)
+    told = "SELECT count(*) FROM audit_log WHERE event = 'budget_reached'"
+    raw = yaml.safe_load(config.read_text(encoding="utf-8"))
+    raw["caps"] |= {"daily_llm_budget_usd": 0.01, "run_llm_budget_usd": 0.01}
+    config.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    # This one rating costs 0.02 USD, more than the whole day may.
+    dear = Reply(body=message(rating(), model=TRIAGE, usage=(200_000, 200)))
+    world.claude.reply(TRIAGE, dear)
+    assert (inside()[0], world.rows(told)) == (1, [(0,)])
+    assert (inside()[0], world.rows(told)) == (0, [(1,)])
+    assert (inside()[0], world.rows(told)) == (0, [(1,)])
+    assert sum("budget" in card["text"] for card in world.cards()) == 2
 
 
 def test_a_killed_run_is_reported_by_the_second_command(world: World, config: Path) -> None:
