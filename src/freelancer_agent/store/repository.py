@@ -1129,9 +1129,9 @@ class Repository:
         """Store the message a fresh card for ``rev`` was sent as. Runner only.
 
         False when nothing was stored: the draft is unknown, stopped waiting,
-        moved past ``rev`` or expired since the card went out. Decide edits the
-        existing card in place, so it never records a new message here (its
-        role, fa_approver, holds no grant on ``telegram_chat_id``).
+        moved past ``rev`` or expired since the card went out. Decide uses
+        ``keep_card_message``, since its role (fa_approver) holds no grant on
+        ``telegram_chat_id``.
         """
         if chat_id <= 0 or message_id <= 0:
             raise ValueError("chat and message ids are positive")
@@ -1143,6 +1143,27 @@ class Repository:
                     " WHERE id = %s AND status = 'awaiting_approval' AND current_rev = %s"
                     " AND expires_at > clock_timestamp()",
                     (chat_id, message_id, draft_id, rev),
+                ).rowcount
+            ),
+        )
+        return updated == 1
+
+    def keep_card_message(self, draft_id: str, rev: int, message_id: int) -> bool:
+        """Store that ``rev`` is shown by the message that was forgotten for its tokens.
+
+        False when nothing was stored: the draft moved on or expired, or a hourly run
+        recorded another message since. The chat stays as it was recorded.
+        """
+        if message_id <= 0:
+            raise ValueError("message ids are positive")
+        updated = self._run(
+            "keep card message",
+            lambda: (
+                self._db.execute(
+                    "UPDATE drafts SET telegram_message_id = %s"
+                    " WHERE id = %s AND status = 'awaiting_approval' AND current_rev = %s"
+                    " AND telegram_message_id IS NULL AND expires_at > clock_timestamp()",
+                    (message_id, draft_id, rev),
                 ).rowcount
             ),
         )

@@ -110,6 +110,21 @@ def as_owner(db: Conn, query: LiteralString, params: tuple[object, ...]) -> None
     as_role(db, "fa_drafter")
 
 
+def as_approver(db: Conn) -> None:
+    reset_role(db)
+    as_role(db, "fa_approver")
+
+
+def shown_card(
+    repo: Repository, db: Conn, stub: StubTelegram, sleeps: Sleeps
+) -> tuple[CardsService, str]:
+    """A card the hourly run sent as message 101, seen from the decide job."""
+    cards, draft_id = service(repo, stub, sleeps), new_draft(repo)
+    assert cards.show(draft_id).result is CardResult.SENT
+    as_approver(db)
+    return cards, draft_id
+
+
 class TestSending:
     def test_a_new_draft_gets_a_card_whose_buttons_are_its_only_usable_tokens(
         self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
@@ -406,6 +421,92 @@ class TestRerendering:
         assert [call.method for call in telegram_stub.calls].count("sendMessage") == 1
         # No message is recorded, so reconcile sends a fresh card next time.
         assert repo.drafts_needing_cards(5) == [draft_id]
+
+
+class TestRedrawing:
+    """What decide does after an edit, as its own role."""
+
+    def test_the_card_the_owner_has_is_edited_with_fresh_tokens(
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        cards, draft_id = shown_card(repo, db, telegram_stub, sleeps)
+        old = usable_hashes(db, draft_id)
+        assert cards.redraw(draft_id) == CardOutcome(draft_id, CardResult.RERENDERED)
+        call = telegram_stub.calls[-1]
+        assert (call.method, call.body["message_id"]) == ("editMessageText", 101)
+        assert button_hashes(call.body) == usable_hashes(db, draft_id)
+        assert not old & usable_hashes(db, draft_id)
+        assert one(db, SENT_IDS, (draft_id,)) == (OWNER_CHAT_ID, 101)
+        assert repo.drafts_needing_cards(5) == []
+
+    @pytest.mark.parametrize("code", [400, 403])
+    def test_a_card_that_cannot_be_edited_is_left_to_the_next_run(
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps, code: int
+    ) -> None:
+        cards, draft_id = shown_card(repo, db, telegram_stub, sleeps)
+        telegram_stub.queue("editMessageText", api_error(code, "no"))
+        assert cards.redraw(draft_id) == CardOutcome(
+            draft_id, CardResult.SEND_FAILED, f"api_{code}"
+        )
+        assert [call.method for call in telegram_stub.calls] == ["sendMessage", "editMessageText"]
+        assert repo.drafts_needing_cards(5) == [draft_id]
+
+    def test_a_card_that_was_never_recorded_is_left_to_the_next_run(
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        draft_id = new_draft(repo)
+        as_approver(db)
+        cards = service(repo, telegram_stub, sleeps)
+        assert cards.redraw(draft_id) == CardOutcome(draft_id, CardResult.NO_CARD)
+        assert (telegram_stub.calls, usable_hashes(db, draft_id)) == ([], set())
+
+    def test_a_draft_that_moved_on_keeps_its_card(
+        self, repo: Repository, db: Conn, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        cards, draft_id = shown_card(repo, db, telegram_stub, sleeps)
+        db.execute("UPDATE drafts SET status = 'rejected' WHERE id = %s", (draft_id,))
+        assert cards.redraw(draft_id) == CardOutcome(draft_id, CardResult.NOT_WAITING)
+        assert len(telegram_stub.calls) == 1
+
+    @pytest.mark.parametrize(
+        "meanwhile",
+        [
+            "UPDATE drafts SET status = 'rejected' WHERE id = %s",
+            "UPDATE drafts SET expires_at = clock_timestamp() WHERE id = %s",
+            "UPDATE drafts SET telegram_message_id = 555 WHERE id = %s",
+        ],
+    )
+    def test_what_changed_during_the_edit_is_not_overwritten(  # noqa: PLR0913, PLR0917
+        self,
+        repo: Repository,
+        db: Conn,
+        telegram_stub: StubTelegram,
+        sleeps: Sleeps,
+        meanwhile: LiteralString,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cards, draft_id = shown_card(repo, db, telegram_stub, sleeps)
+        keep = repo.keep_card_message
+
+        def late(*given: Any) -> bool:
+            as_owner(db, meanwhile, (draft_id,))
+            as_approver(db)
+            return keep(*given)
+
+        monkeypatch.setattr(repo, "keep_card_message", late)
+        assert cards.redraw(draft_id) == CardOutcome(draft_id, CardResult.STALE)
+        kept = 555 if "555" in meanwhile else None
+        assert one(db, SENT_IDS, (draft_id,)) == (OWNER_CHAT_ID, kept)
+
+    def test_only_the_shown_revision_is_kept_and_only_a_possible_message(
+        self, repo: Repository, db: Conn
+    ) -> None:
+        draft_id = new_draft(repo)
+        as_approver(db)
+        assert not repo.keep_card_message(draft_id, 2, 101)
+        with pytest.raises(ValueError, match="positive"):
+            repo.keep_card_message(draft_id, 1, 0)
+        assert repo.keep_card_message(draft_id, 1, 101)
 
 
 class TestDeliveryFailures:

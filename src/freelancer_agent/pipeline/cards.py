@@ -335,6 +335,25 @@ class CardsService:
             return prepared
         return self._deliver(source, prepared)
 
+    def redraw(self, draft_id: str) -> CardOutcome:
+        """Show the current revision on the card the draft has, with fresh tokens.
+
+        For decide, which may not record a new message as the card. If the card can no
+        longer be edited, the draft counts as having none, and the next pass sends one.
+        """
+        source = self._repo.card_source(draft_id)
+        if source is None or source.telegram_message_id is None:
+            return CardOutcome(draft_id, CardResult.NO_CARD)
+        prepared = self._prepare(source)
+        if isinstance(prepared, CardOutcome):
+            return prepared
+        shown = source.telegram_message_id
+        failed = self._edit(draft_id, shown, prepared)
+        if failed is not None:
+            return failed
+        kept = self._repo.keep_card_message(draft_id, source.rev, shown)
+        return CardOutcome(draft_id, CardResult.RERENDERED if kept else CardResult.STALE)
+
     def close(self, draft_id: str, note: StatusNote) -> CardOutcome:
         """Show on a draft's existing card how it ended, and remove the buttons.
 
@@ -351,11 +370,15 @@ class CardsService:
             card = render(replace(card_view(source, self._links), note=note), None)
         except (UnshowableCardError, ValueError):
             card = Card(text=f"Draft for project #{source.project_id}: {note.value}", buttons=())
+        return self._edit(draft_id, shown, card) or CardOutcome(draft_id, CardResult.CLOSED)
+
+    def _edit(self, draft_id: str, shown: int, card: Card) -> CardOutcome | None:
+        """Edit that message and no other; the outcome if it failed."""
         edited = self._attempt(lambda: self._sender.edit_card(shown, card), repeatable=True)
-        if isinstance(edited, _Failure):
-            result = CardResult.SEND_UNKNOWN if edited.uncertain else CardResult.SEND_FAILED
-            return CardOutcome(draft_id, result, edited.error.code)
-        return CardOutcome(draft_id, CardResult.CLOSED)
+        if not isinstance(edited, _Failure):
+            return None
+        result = CardResult.SEND_UNKNOWN if edited.uncertain else CardResult.SEND_FAILED
+        return CardOutcome(draft_id, result, edited.error.code)
 
     def _prepare(self, source: CardSource) -> Card | CardOutcome:
         """The card to send, or why none may be shown."""
