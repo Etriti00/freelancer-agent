@@ -1,4 +1,4 @@
-"""What the owner must know after an hourly run, as one Telegram message (spec section 9).
+"""What the owner must know after a run, as one Telegram message (spec section 9).
 
 Everything shown is a code, a number or our own run link, never text from a client
 or a model, so an alert cannot carry anything hostile.
@@ -21,6 +21,8 @@ _CODE = re.compile(r"[A-Za-z0-9_.:>+-]{1,128}")
 _RUN_URL = re.compile(
     r"https://github\.com/[A-Za-z0-9_.-]{1,64}/[A-Za-z0-9_.-]{1,100}/actions/runs/[0-9]{1,19}"
 )
+# A GitHub login; that of an app ends in "[bot]".
+ACTOR: Final = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,98})(?:\[bot\])?")
 _MAX_ID: Final = 2**63 - 1
 _MAX_COUNT: Final = 99_999
 
@@ -83,6 +85,36 @@ def run_alert(report: RunReport) -> Card | None:
     if report.run_url is not None:
         lines.append(f"Run: {report.run_url}")
     return Card(text="\n".join(lines), buttons=())
+
+
+def event_alert(code: str, run_url: str | None) -> Card:
+    """A tap, an answer or a command that was not carried out to the end."""
+    if not _CODE.fullmatch(code):
+        raise ValueError("a failure must be a short code")
+    return _with_link(
+        f"A tap or message was not finished: {code}\n"
+        "It may not be saved. Send /status to check."
+        " If the card still has buttons, you can tap again.",
+        run_url,
+    )
+
+
+def rejected_actor_alert(actor: str, run_url: str | None) -> Card:
+    """Somebody else than the Worker started the decide job. Nothing was done."""
+    known = actor if ACTOR.fullmatch(actor) else "an unknown account"
+    return _with_link(
+        f"A job was started by {known}, not by the Telegram relay, so it was stopped.\n"
+        "Nothing was done. If this was not you, rotate your GitHub tokens.",
+        run_url,
+    )
+
+
+def _with_link(text: str, run_url: str | None) -> Card:
+    if run_url is None:
+        return Card(text=text, buttons=())
+    if not _RUN_URL.fullmatch(run_url):
+        raise ValueError("the run URL must be the link of an Actions run")
+    return Card(text=f"{text}\nRun: {run_url}", buttons=())
 
 
 def _faults(faults: Mapping[str, int]) -> str:
