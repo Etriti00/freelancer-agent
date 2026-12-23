@@ -178,11 +178,14 @@ class Decider:
             sent = self._attempt(lambda: self._telegram.ask(prompt), repeatable=False)
             if isinstance(sent, Failure):
                 self._faults.append(f"prompt:{sent.error.code}")
-                self._repo.prompt_not_sent(prompt_id)
+                # It may have arrived. Approve and Reject stay good then, and a question
+                # without a message brings the card back after a while.
+                if not sent.uncertain:
+                    self._repo.prompt_not_sent(prompt_id)
             else:
                 self._repo.prompt_sent(prompt_id, sent)
         except StoreError as error:
-            # A question without a message brings the card back after a while.
+            # The card comes back like that of an uncertain question.
             self._faults.append(f"prompt:store:{error.sqlstate}")
 
     def _start_submits(self) -> str:

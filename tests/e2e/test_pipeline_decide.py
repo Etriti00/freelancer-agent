@@ -340,11 +340,17 @@ def test_a_question_that_cannot_be_sent_gives_the_card_back(desk: Desk) -> None:
 
 
 def test_a_question_that_may_have_arrived_is_not_asked_twice(desk: Desk) -> None:
-    desk.show()
-    token = desk.button("Edit text")
+    draft_id = desk.show()
+    token, approve = desk.button("Edit text"), desk.button("Approve")
     desk.telegram.queue("sendMessage", UNCLEAR)
     assert desk.tap(token).faults == ("prompt:http_502",)
     assert desk.methods().count("sendMessage") == 2
+    # Nobody can answer it, so the card comes back with all buttons, but not at once.
+    assert desk.repo.drafts_needing_cards(5) == []
+    desk.prepare("UPDATE pending_prompts SET created_at = now() - interval '11 minutes'")
+    assert desk.repo.drafts_needing_cards(5) == [draft_id]
+    # Until then the other buttons of the old card work.
+    assert desk.tap(approve) == Decided("tap_approved", draft_id)
 
 
 @pytest.mark.parametrize("token", ["A" * 22, "test"])
