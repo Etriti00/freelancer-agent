@@ -51,21 +51,24 @@ from freelancer_agent.telegram.prompts import edit_prompt, refusal_text
 from freelancer_agent.telegram.render import Action, Card, StatusNote
 from freelancer_agent.telegram.tokens import mint_token
 
-DRAFT_CHANGED: Final = "This draft changed, use the latest card."
+DRAFT_CHANGED: Final = (
+    "This draft changed or no longer waits for approval. If there is a newer card, use that one."
+)
 SWITCH_OUTDATED: Final = "That button no longer works. Send /pause or /resume again."
 ANSWER_OUTDATED: Final = "That question is closed. Use the buttons of the latest card."
 NOT_A_QUESTION: Final = "That message takes no answer. Use the buttons of a card."
 _OLD_BUTTONS: Final = "The card may not show it, but its buttons no longer work."
 _SAVED: Final = "Your change is saved."
+# An update that failed on the way may have arrived, and then the buttons do work.
 _NEW_CARD: Final = (
-    f"{_SAVED} The card may not show it, and its buttons no longer work."
-    " A new card comes with the next hourly run, and needs your approval again."
+    f"{_SAVED} If the card still shows the old bid, its buttons no longer work."
+    " A new card comes with the next hourly run, unless you decide before that."
 )
 _NO_CARD: Final = (
     f"{_SAVED} But it cannot be shown on a card."
     " The next hourly run closes this draft and tells you why."
 )
-_NOT_READ: Final = "Approved bids could not be read. The next hourly run submits them."
+_NOT_READ: Final = "Approved bids could not be read. The next hourly run starts their submits."
 
 
 @dataclass(frozen=True, slots=True)

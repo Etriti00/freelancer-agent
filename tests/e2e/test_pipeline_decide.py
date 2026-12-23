@@ -252,20 +252,26 @@ def test_a_new_card_is_announced_when_the_old_one_cannot_be_edited(
     desk: Desk, replies: tuple[TelegramReply, ...], problem: str
 ) -> None:
     desk.show()
+    old = desk.button("Approve")
     desk.tap(desk.button("Change price"))
     desk.telegram.queue("editMessageText", *replies)
     assert desk.reply("9500", 102) == Decided("answer_edited", None, (), problem)
     assert desk.last["text"] == (
-        "Your change is saved. The card may not show it, and its buttons no longer work."
-        " A new card comes with the next hourly run, and needs your approval again."
+        "Your change is saved. If the card still shows the old bid, its buttons no longer work."
+        " A new card comes with the next hourly run, unless you decide before that."
     )
     assert len(desk.repo.drafts_needing_cards(5)) == 1
+    # The edit may have arrived after all, and what it shows may be approved.
+    new = desk.button("Approve", desk.methods().index("editMessageText"))
+    assert desk.tap(old).outcome == "tap_outdated"
+    assert desk.tap(new).outcome == "tap_approved"
+    assert desk.repo.drafts_needing_cards(5) == []
 
 
 @pytest.mark.parametrize(
     ("change", "problem", "words"),
     [
-        (EXPIRES_MEANWHILE, "not_waiting", "This draft changed, use the latest card."),
+        (EXPIRES_MEANWHILE, "not_waiting", decide.DRAFT_CHANGED),
         (
             "UPDATE projects SET currency = 'EUR'",
             "skipped:currency_mismatch",

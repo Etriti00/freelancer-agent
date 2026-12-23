@@ -532,7 +532,7 @@ Every step of the hourly job has a time limit (30 minutes for the run), and the 
 | Dispatch to GitHub fails | Worker returns 500 with no ack, so Telegram retries delivery; the retry is deduplicated by `telegram_updates` | Spinner on the button for a moment, then ack |
 | Duplicate or replayed callback or reply | Single use token or closed prompt, plus the id in `telegram_updates`, checked in the decide transaction | Ignored; card unchanged |
 | ForceReply reply arrives twice or after an edit | `pending_prompts` consumed once; `rev` must still be current | Ignored, or "This draft changed" |
-| Stale approval after edit | Token bound to rev and hash; old tokens invalidated | Answer "This draft changed, use the latest card" |
+| Stale approval after edit | Token bound to rev and hash; old tokens invalidated | Answer "This draft changed or no longer waits for approval. If there is a newer card, use that one" |
 | Tampered or forged callback | No matching token hash, wrong user id: ignored and audited | Nothing |
 | `telegram-event.yml` dispatched by an identity other than the Worker's (for example the laptop token) | `decide` compares `GITHUB_ACTOR` with `RELAY_ACTOR` before any other work; mismatch stops with no side effect, audit `rejected_actor`, and a Telegram alert. Even if that check were bypassed, every state change (approve, edit, `/pause`, `/resume`) still needs a valid single use token that was only ever sent to the owner's chat | Alert "Rejected workflow dispatch from <actor>" |
 | Forged `/pause` or `/resume` | The command only produces a confirmation card; nothing changes without the tap on its token | A confirmation card the owner ignores |
