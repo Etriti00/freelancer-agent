@@ -331,7 +331,11 @@ def test_what_ends_the_command_shows_as_a_code_and_no_traceback(
             raise error
 
     with logging_restored():
-        assert main(["hourly"], Broken()) == 1
+        try:
+            code = main(["hourly"], Broken())
+        except KeyboardInterrupt:  # It would end the whole test run.
+            pytest.fail("the interrupt left the command")
+    assert code == 1
     captured = capsys.readouterr()
     printed = captured.out + captured.err
     assert [event["event"] for event in events(printed)] == [expected]
