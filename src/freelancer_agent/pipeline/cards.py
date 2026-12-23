@@ -50,6 +50,7 @@ from typing import Protocol
 from freelancer_agent.domain.content_hash import ApprovedContent
 from freelancer_agent.domain.injection_heuristics import INJECTION_FLAG_PREFIX, InjectionSignal
 from freelancer_agent.domain.money import from_minor
+from freelancer_agent.domain.pricing_policy import OwnerPriceVerdict, check_owner_price
 from freelancer_agent.domain.proposal_checks import AllowedLink, check_proposal
 from freelancer_agent.domain.transitions import (
     DraftStatus,
@@ -191,7 +192,8 @@ def card_view(source: CardSource, allowed_links: tuple[AllowedLink, ...]) -> Car
         raise UnshowableCardError("content_invalid") from invalid
     if content_hash != source.content_hash:
         raise UnshowableCardError("content_hash_mismatch")
-    if not source.floor_minor <= source.amount_minor <= source.ceiling_minor:
+    limits = from_minor(source.floor_minor), from_minor(source.ceiling_minor)
+    if check_owner_price(amount, *limits) is not OwnerPriceVerdict.ACCEPT:
         raise UnshowableCardError("price_outside_bounds")
     report = check_proposal(source.text, allowed_links)
     if report.issues:

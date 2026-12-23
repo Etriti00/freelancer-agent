@@ -170,18 +170,18 @@ def apply_policy(
     )
 
 
-def check_owner_price(
-    amount: Decimal, ctx: PricingContext, pricing: PricingConfig, est_hours_low: Decimal
-) -> OwnerPriceVerdict:
-    """Judge a price the owner typed: refused outside the bounds, never silently changed."""
-    _validate_amount(amount, "owner price")
-    if amount != amount.quantize(CENT):
-        raise ValueError("owner price must have at most two decimals")
-    bounds = price_bounds(ctx, pricing, est_hours_low)
-    if amount < bounds.floor:
-        return OwnerPriceVerdict.REFUSE_BELOW_FLOOR
-    if amount > bounds.ceiling:
+def check_owner_price(amount: Decimal, floor: Decimal, ceiling: Decimal) -> OwnerPriceVerdict:
+    """Judge a price by the limits stored with its draft: refused outside them, never
+    silently changed. The laptop may have stored any limits, so what can be no price at
+    all is refused whatever they say."""
+    if not amount.is_finite():
+        raise ValueError("a price must be finite")
+    if amount > min(ceiling, MAX_AMOUNT):
         return OwnerPriceVerdict.REFUSE_ABOVE_CEILING
+    if amount != amount.quantize(CENT):
+        raise ValueError("a price must have at most two decimals")
+    if amount <= 0 or amount < floor:
+        return OwnerPriceVerdict.REFUSE_BELOW_FLOOR
     return OwnerPriceVerdict.ACCEPT
 
 

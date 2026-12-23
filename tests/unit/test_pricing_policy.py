@@ -5,6 +5,7 @@ from decimal import Decimal
 import pytest
 
 from freelancer_agent.domain.pricing_policy import (
+    MAX_AMOUNT,
     FloorAboveCeilingError,
     OwnerPriceVerdict,
     PricingContext,
@@ -95,27 +96,35 @@ class TestApplyPolicy:
 
 
 class TestOwnerPrice:
-    def test_price_inside_bounds_is_accepted(self) -> None:
-        verdict = check_owner_price(D(150), fixed_usd(), PRICING, est_hours_low=D(4))
-        assert verdict is OwnerPriceVerdict.ACCEPT
+    @pytest.mark.parametrize(
+        ("amount", "verdict"),
+        [
+            (D(150), OwnerPriceVerdict.ACCEPT),
+            (D("100.00"), OwnerPriceVerdict.ACCEPT),
+            (D("375.00"), OwnerPriceVerdict.ACCEPT),
+            (D("99.99"), OwnerPriceVerdict.REFUSE_BELOW_FLOOR),
+            (D(0), OwnerPriceVerdict.REFUSE_BELOW_FLOOR),
+            (D(-5), OwnerPriceVerdict.REFUSE_BELOW_FLOOR),
+            (D("375.01"), OwnerPriceVerdict.REFUSE_ABOVE_CEILING),
+            (D("1e30"), OwnerPriceVerdict.REFUSE_ABOVE_CEILING),
+        ],
+    )
+    def test_a_price_is_judged_by_the_stored_limits(
+        self, amount: Decimal, verdict: OwnerPriceVerdict
+    ) -> None:
+        assert check_owner_price(amount, D(100), D(375)) is verdict
 
-    def test_below_floor_is_refused(self) -> None:
-        verdict = check_owner_price(D(50), fixed_usd(), PRICING, est_hours_low=D(4))
-        assert verdict is OwnerPriceVerdict.REFUSE_BELOW_FLOOR
+    def test_no_stored_limit_allows_what_can_be_no_price(self) -> None:
+        any_price = (D(0), D("1e12"))
+        assert check_owner_price(MAX_AMOUNT, *any_price) is OwnerPriceVerdict.ACCEPT
+        above = check_owner_price(MAX_AMOUNT + D("0.01"), *any_price)
+        assert above is OwnerPriceVerdict.REFUSE_ABOVE_CEILING
+        assert check_owner_price(D(0), *any_price) is OwnerPriceVerdict.REFUSE_BELOW_FLOOR
 
-    def test_above_ceiling_is_refused(self) -> None:
-        verdict = check_owner_price(D(400), fixed_usd(), PRICING, est_hours_low=D(4))
-        assert verdict is OwnerPriceVerdict.REFUSE_ABOVE_CEILING
-
-    def test_exact_bounds_are_accepted(self) -> None:
-        for amount in (D("100.00"), D("375.00")):
-            verdict = check_owner_price(amount, fixed_usd(), PRICING, est_hours_low=D(4))
-            assert verdict is OwnerPriceVerdict.ACCEPT
-
-    @pytest.mark.parametrize("bad", [D("99.999"), D(0), D("NaN"), D("1e30")])
+    @pytest.mark.parametrize("bad", [D("199.999"), D("NaN"), D("Infinity")])
     def test_malformed_owner_price_is_rejected(self, bad: Decimal) -> None:
-        with pytest.raises(ValueError, match="owner price"):
-            check_owner_price(bad, fixed_usd(), PRICING, est_hours_low=D(4))
+        with pytest.raises(ValueError, match="a price must"):
+            check_owner_price(bad, D(100), D(375))
 
 
 # Live exchange rates from 2026-11-09 (USD per unit) and deliberately odd budgets.
