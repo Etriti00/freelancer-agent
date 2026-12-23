@@ -36,6 +36,12 @@ def mint_token_set(actions: tuple[Action, ...] = tuple(Action)) -> TokenSet:
     return TokenSet(raw=raw, hashes={action: token_hash(token) for action, token in raw.items()})
 
 
+def mint_token() -> tuple[str, str]:
+    """One token that belongs to no card: the raw one and its hash."""
+    raw = secrets.token_urlsafe(TOKEN_BYTES)
+    return raw, token_hash(raw)
+
+
 def token_hash(raw: str) -> str:
     """The stored form of a raw token; refuses anything a mint could not produce."""
     if not RAW_TOKEN.fullmatch(raw):

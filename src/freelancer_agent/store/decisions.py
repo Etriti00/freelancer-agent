@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Final
 
@@ -29,6 +29,8 @@ from freelancer_agent.telegram.render import Action
 
 # How long the owner may take to answer an edit prompt; never longer than the draft.
 PROMPT_TTL: Final = timedelta(hours=1)
+# How long the button that confirms /pause or /resume works.
+COMMAND_TTL: Final = timedelta(minutes=10)
 _MAX_BIGINT: Final = 2**63 - 1
 _TOKEN_HASH: Final = re.compile(r"[0-9a-f]{64}")
 
@@ -105,6 +107,19 @@ class Answered:
     current: BidRevision | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class Status:
+    """What ``/status`` tells the owner."""
+
+    paused: bool
+    waiting: int
+    approved: int
+    # Claimed or sent, without an answer from Freelancer so far.
+    unconfirmed: int
+    last_run: datetime | None
+    last_outcome: str | None
+
+
 type Edit = Callable[[Action, BidRevision], BidRevision | EditRefusal]
 
 
@@ -130,6 +145,52 @@ class DecisionRepository(Repository):
         """``edit`` turns the current revision into the next one, or refuses. It runs
         while the draft is locked, so it must be pure."""
         return self._run("apply an answer", lambda: self._answer(answer, edit))
+
+    def offer_switch(self, action: str, digest: str, github_run_id: int) -> None:
+        """Store the token of a button that confirms ``/pause`` or ``/resume``.
+
+        Those of earlier confirmations end, so that only the newest message works and
+        repeated commands cannot leave a pile of live buttons behind.
+        """
+        if action not in _PAUSE:
+            raise ValueError("only pause and resume are confirmed")
+        if not _TOKEN_HASH.fullmatch(digest):
+            raise ValueError("a token is stored as its SHA 256 in lowercase hex")
+        _check_ids(github_run_id)
+
+        def work() -> None:
+            self._db.execute(
+                "UPDATE approval_tokens SET used_at = clock_timestamp()"
+                " WHERE draft_id IS NULL AND used_at IS NULL"
+            )
+            self._db.execute(
+                "INSERT INTO approval_tokens (token_hash, action, expires_at)"
+                " VALUES (%s, %s, clock_timestamp() + %s)",
+                (digest, action, COMMAND_TTL),
+            )
+            details: dict[str, object] = {"action": action, "github_run_id": github_run_id}
+            self._insert_audit("switch_offered", None, None, None, details)
+
+        self._run("offer a switch", work)
+
+    def status(self) -> Status:
+        row = self._run(
+            "read the status",
+            lambda: self._db.execute(
+                "SELECT s.paused,"
+                " (SELECT count(*) FROM drafts WHERE kind = 'bid'"
+                "   AND status = 'awaiting_approval' AND expires_at > clock_timestamp()),"
+                " (SELECT count(*) FROM drafts WHERE kind = 'bid' AND status = 'approved'),"
+                " (SELECT count(*) FROM drafts WHERE kind = 'bid'"
+                "   AND status IN ('submitting', 'submit_unknown')),"
+                " r.started_at, r.outcome FROM runtime_state s"
+                " LEFT JOIN LATERAL (SELECT started_at, outcome FROM runs"
+                "   WHERE kind = 'hourly' ORDER BY started_at DESC LIMIT 1) r ON true"
+            ).fetchone(),
+        )
+        if row is None:
+            raise LookupError("runtime_state has no row")
+        return Status(*row)
 
     def prompt_sent(self, prompt_id: str, message_id: int) -> None:
         """Only from now on can the prompt be answered."""
