@@ -1,12 +1,18 @@
 name: hourly
 
 # Finds projects, writes drafts and shows them to the owner. It is off until the
-# variable AGENT_ENABLED is "true", and a dry run until DRY_RUN is "false".
+# variable AGENT_ENABLED is "true", and a dry run until DRY_RUN is "false". The first must
+# be a variable of the repository: the condition of a job cannot see those of an
+# environment, so there it would be ignored without a word.
+#
+# GitHub turns a schedule off after 60 days without activity in a public repository. Only
+# the monitor behind FA_HEARTBEAT_URL notices that.
 on:
   schedule:
-    # Covers 07:00 to 23:00 in Belgrade in summer and winter; the run itself checks the
-    # active hours. Not on the hour, when GitHub delays or drops the most runs.
-    - cron: "17 5-22 * * *"
+    # The active hours of config/config.yaml, which the run checks as well. Not on the
+    # hour, when GitHub delays or drops the most runs.
+    - cron: "17 7-22 * * *"
+      timezone: Europe/Belgrade
   workflow_dispatch:
 
 permissions: {}
@@ -23,23 +29,25 @@ jobs:
     if: github.ref == 'refs/heads/main' && vars.AGENT_ENABLED == 'true'
     runs-on: ubuntu-latest
     environment: runner
-    # Above the limit of the run step, so that the last step can still tell the owner.
-    timeout-minutes: 40
+    # Above the limits of all steps together, so that the last ones can still run.
+    timeout-minutes: 45
     permissions:
-      contents: read
-      actions: write # Starts the submit run of an approved draft.
+      contents: read # Starting submit runs needs more; that comes with their workflow.
     env:
       PYTHONPATH: src
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        timeout-minutes: 3
         with:
           version: "0.13.17" # With its checksum, since it runs next to the secrets.
           checksum: aed32e5d7f83da8d91dc5cd266791282eb2c4d0393ae825d26786d1cf72ac55c
           enable-cache: false # A cache could be filled by another workflow.
       - name: Install
+        id: install
         timeout-minutes: 5
         # Only prebuilt packages with the hashes of the lock file: a build would fetch
         # tools that no lock file pins and run them next to the secrets.
@@ -64,9 +72,21 @@ jobs:
           FA_GITHUB_TOKEN: ${{ github.token }}
         run: .venv/bin/python -m freelancer_agent.runner hourly
       - name: Tell the owner
-        if: (failure() || cancelled()) && steps.run.outputs.alerted != 'true'
+        if: (failure() || cancelled()) && steps.install.outcome == 'success' && steps.run.outputs.alerted != 'true'
         timeout-minutes: 2
         env:
           FA_OWNER_CHAT_ID: ${{ secrets.FA_OWNER_CHAT_ID }}
           FA_TELEGRAM_BOT_TOKEN: ${{ secrets.FA_TELEGRAM_BOT_TOKEN }}
         run: .venv/bin/python -m freelancer_agent.runner failed
+      - name: Tell the owner without the package
+        # Nothing of ours is there when the setup failed, so this needs only curl.
+        if: (failure() || cancelled()) && steps.install.outcome != 'success'
+        timeout-minutes: 2
+        env:
+          FA_OWNER_CHAT_ID: ${{ secrets.FA_OWNER_CHAT_ID }}
+          FA_TELEGRAM_BOT_TOKEN: ${{ secrets.FA_TELEGRAM_BOT_TOKEN }}
+        run: |
+          link="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          printf '{"chat_id":%s,"text":"Hourly run failed: setup\\nRun: %s"}' "$FA_OWNER_CHAT_ID" "$link" |
+            curl -fsS --max-time 20 --retry 2 -o /dev/null -H 'Content-Type: application/json' -d @- \
+              "https://api.telegram.org/bot$FA_TELEGRAM_BOT_TOKEN/sendMessage"
