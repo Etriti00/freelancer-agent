@@ -74,8 +74,9 @@ class Waiting:
     ) -> list[Project]:
         """The newest of ``found`` and some leftovers, in the order to rate them."""
         limit = self._config.fit.max_triage_per_run
-        # A second draft would be refused, after the models were paid for it.
-        taken = self._repo.with_live_draft([project.id for project in found])
+        # A second draft would be refused, after the models were paid for it, and one
+        # the owner rejected must not come back.
+        taken = self._repo.closed_to_drafts([project.id for project in found])
         free = [project for project in found if project.id not in taken]
         # Those that made the models fail before only get the places nobody else needs.
         free.sort(key=lambda p: (p.id in failed_before, -p.time_submitted, p.id))

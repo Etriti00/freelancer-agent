@@ -6,6 +6,8 @@ fails here, not in the hourly job.
 
 from __future__ import annotations
 
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -39,9 +41,13 @@ from freelancer_agent.store.repository import (
     UnstorableTextError,
 )
 from freelancer_agent.telegram.tokens import mint_token_set
+from tests.e2e.test_store_guards import add_revision
 from tests.fixtures.config_factory import make_config
 from tests.fixtures.freelancer_stub import project_json
+from tests.fixtures.hourly_world import World, server, world
 from tests.fixtures.postgres import as_role, insert_draft, reset_role
+
+__all__ = ["server", "world"]
 
 D = Decimal
 Conn = psycopg.Connection[Any]
@@ -106,6 +112,17 @@ def one(db: Conn, query: LiteralString, params: tuple[object, ...] = ()) -> tupl
     row = db.execute(query, params).fetchone()
     assert row is not None
     return row
+
+
+def wait_for_lock(admin: Conn) -> None:
+    """Until the runner waits for something this transaction holds."""
+    deadline = time.monotonic() + 15
+    waiting = "SELECT 1 FROM pg_stat_activity WHERE usename = 'runner' AND wait_event_type = 'Lock'"
+    while admin.execute(waiting).fetchone() is None:
+        assert time.monotonic() < deadline, "the runner should wait"
+        # The view is a snapshot, kept until the transaction ends or this.
+        admin.execute("SELECT pg_stat_clear_snapshot()")
+        time.sleep(0.02)
 
 
 def written_rows(db: Conn) -> tuple[Any, ...]:
@@ -372,6 +389,24 @@ class TestBidDraft:
             repo.create_bid_draft(bid_draft(stored))
         assert repo.dispositions([stored.id]) == {stored.id: Disposition.BID_EXISTS}
         assert written_rows(db) == (0, 0, 0, 0)
+
+    def test_a_project_rejected_while_its_draft_was_written_gets_none(self, world: World) -> None:
+        """The insert waits for the tap on a laptop draft, and must then see the outcome."""
+        stored = project()
+        with psycopg.connect(world.runner_url.get_secret_value(), autocommit=True) as db:
+            repo = Repository(db)
+            repo.upsert_project(stored)
+            with world.admin.transaction():
+                add_revision(world.admin, insert_draft(world.admin, stored.id, source="mcp"))
+            with ThreadPoolExecutor(1) as pool:
+                with world.admin.transaction():
+                    world.admin.execute("UPDATE drafts SET status = 'rejected'")
+                    created = pool.submit(repo.create_bid_draft, bid_draft(stored))
+                    wait_for_lock(world.admin)
+                with pytest.raises(ProjectNotDraftableError, match="rejected"):
+                    created.result()
+            assert world.admin.execute("SELECT status FROM drafts").fetchall() == [("rejected",)]
+            assert repo.dispositions([stored.id]) == {stored.id: Disposition.NEW}
 
     def test_a_draft_in_another_currency_than_the_project_is_refused(
         self, repo: Repository, db: Conn

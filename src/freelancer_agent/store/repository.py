@@ -68,6 +68,8 @@ BID_SPENDING_STATUSES = (
 # the index drafts_one_live_bid_per_project_idx.
 LIVE_BID_STATUSES = (*BID_SPENDING_STATUSES, DraftStatus.SUBMITTED)
 _LIVE_BID: Final = [status.value for status in LIVE_BID_STATUSES]
+# The runner drafts no project with one of these: a rejection of the owner is final.
+_NO_NEW_DRAFT: Final = [*_LIVE_BID, DraftStatus.REJECTED.value]
 # How far the clocks of Freelancer and of the database may differ.
 _CLOCK_SKEW: Final = timedelta(hours=1)
 # How long the check before a draft waits for a laptop draft that is being stored.
@@ -170,7 +172,8 @@ class DraftConflictError(Exception):
 
 
 class ProjectNotDraftableError(DraftConflictError):
-    """The project is no longer ``new``, or its currency or type differ from the draft."""
+    """The project is no longer ``new``, the owner rejected a draft of it, or its
+    currency or type differ from the draft."""
 
 
 class RunKind(StrEnum):
@@ -687,17 +690,18 @@ class Repository:
             ),
         )
 
-    def with_live_draft(self, project_ids: Collection[int]) -> set[int]:
-        """Those that can get no draft now, since one of them is live or was sent.
+    def closed_to_drafts(self, project_ids: Collection[int]) -> set[int]:
+        """Those that get no draft, since one is live, was sent or was rejected.
 
-        A project the laptop drafted is still ``new``: that role may not settle it.
+        Their projects can still be ``new``: neither the laptop, which may have made
+        the draft, nor the job that rejects one may settle a project.
         """
         rows = self._run(
-            "find live drafts",
+            "find projects closed to drafts",
             lambda: self._db.execute(
                 "SELECT project_id FROM drafts WHERE project_id = ANY(%s)"
                 " AND kind = 'bid' AND status = ANY(%s)",
-                (list(project_ids), _LIVE_BID),
+                (list(project_ids), _NO_NEW_DRAFT),
             ).fetchall(),
         )
         return {row[0] for row in rows}
@@ -706,7 +710,7 @@ class Repository:
         self, since: datetime, limit: int, *, seed: int = 0, last: Collection[int] = ()
     ) -> list[int]:
         """Projects submitted since then that no run has decided on yet, without
-        those that have a live bid draft (see ``with_live_draft``).
+        those that get no other draft (see ``closed_to_drafts``).
 
         The watermark moves past them, so this is how a later run finds them again.
         They come in an order that differs with ``seed``: when there are more than
@@ -725,7 +729,7 @@ class Repository:
                 " AND NOT EXISTS (SELECT 1 FROM drafts WHERE project_id = projects.id"
                 " AND kind = 'bid' AND status = ANY(%s))"
                 " ORDER BY id = ANY(%s::bigint[]), hashint8extended(id, %s), id LIMIT %s",
-                (since - _CLOCK_SKEW, since, _LIVE_BID, list(last), seed, limit),
+                (since - _CLOCK_SKEW, since, _NO_NEW_DRAFT, list(last), seed, limit),
             ).fetchall(),
         )
         return [row[0] for row in rows]
@@ -757,7 +761,7 @@ class Repository:
                 " AND purged_at IS NULL"
                 " AND NOT EXISTS (SELECT 1 FROM drafts WHERE project_id = projects.id"
                 " AND kind = 'bid' AND status = ANY(%s))",
-                (project_id, _LIVE_BID),
+                (project_id, _NO_NEW_DRAFT),
             ).fetchone()
             if row is None:
                 return False
@@ -874,6 +878,14 @@ class Repository:
                 " RETURNING id::text",
                 (new.project_id, new.injection_flag, new.ttl, analysis_id),
             )
+            # Only now: the insert may have waited for the owner to reject a draft of the
+            # laptop. This one holds the only place, so no other can be rejected any more.
+            if self._db.execute(
+                "SELECT 1 FROM drafts WHERE project_id = %s AND kind = 'bid'"
+                " AND status = 'rejected'",
+                (new.project_id,),
+            ).fetchone():
+                raise ProjectNotDraftableError(f"the owner rejected project {new.project_id}")
             content_hash = ApprovedContent(
                 kind="bid",
                 target_id=new.project_id,
@@ -1361,6 +1373,24 @@ class Repository:
                 " (SELECT 1 FROM drafts WHERE id = %s AND source = 'runner')",
                 (draft.project_id, draft.draft_id),
             )
+
+    def settle_rejected(self) -> None:
+        """Mark the projects whose draft the owner rejected.
+
+        The job that rejects a draft may not write projects, so reconcile does it. What
+        was decided since then stands, and so does a newer draft the owner asked for.
+        """
+        self._run(
+            "settle rejected projects",
+            lambda: self._db.execute(
+                "UPDATE projects SET disposition = 'rejected', skip_reason = NULL"
+                " WHERE disposition IN ('new', 'drafted') AND id IN"
+                " (SELECT project_id FROM drafts WHERE kind = 'bid' AND status = 'rejected')"
+                " AND NOT EXISTS (SELECT 1 FROM drafts WHERE project_id = projects.id"
+                " AND kind = 'bid' AND status = ANY(%s))",
+                (_LIVE_BID,),
+            ),
+        )
 
     # Audit -----------------------------------------------------------------
 
