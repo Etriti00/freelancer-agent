@@ -1,4 +1,4 @@
-"""The owner's alert after an hourly run."""
+"""The owner's alerts after a run."""
 
 from __future__ import annotations
 
@@ -7,7 +7,14 @@ from typing import Any
 import pytest
 
 from freelancer_agent.domain.text_scan import utf16_length
-from freelancer_agent.telegram.alerts import MAX_FAULTS, MAX_PROJECTS, RunReport, run_alert
+from freelancer_agent.telegram.alerts import (
+    MAX_FAULTS,
+    MAX_PROJECTS,
+    RunReport,
+    event_alert,
+    rejected_actor_alert,
+    run_alert,
+)
 from freelancer_agent.telegram.render import MAX_MESSAGE_UNITS
 
 URL = "https://github.com/owner/repo/actions/runs/1"
@@ -144,3 +151,50 @@ def test_a_report_does_not_change_after_its_check() -> None:
     card = run_alert(report)
     assert card is not None
     assert card.text == "Problems left for the next run: a:1"
+
+
+@pytest.mark.parametrize("url", [None, URL])
+def test_an_unfinished_event_says_what_to_do_next(url: str | None) -> None:
+    card = event_alert("prompt:api_403", url)
+    assert card.buttons == ()
+    assert card.text == (
+        "A tap or message was not finished: prompt:api_403\n"
+        "It may not be saved. Send /status to check."
+        " If the card still has buttons, you can tap again."
+    ) + ("" if url is None else f"\nRun: {url}")
+
+
+@pytest.mark.parametrize(
+    ("actor", "named"),
+    [
+        ("some-user", "some-user"),
+        ("relay[bot]", "relay[bot]"),
+        ("", "an unknown account"),
+        ("two words", "an unknown account"),
+        ("line\nbreak", "an unknown account"),
+        ("user\n", "an unknown account"),
+        ("[bot]", "an unknown account"),
+        ("a" * 200, "an unknown account"),
+    ],
+)
+def test_a_stranger_is_named_only_if_it_can_be_a_login(actor: str, named: str) -> None:
+    text = rejected_actor_alert(actor, URL).text
+    assert text.startswith(f"A job was started by {named}, not by the Telegram relay")
+    assert text.endswith(f"\nRun: {URL}")
+
+
+@pytest.mark.parametrize("code", ["", "free text", "a\nb", "a" * 129])
+def test_an_event_alert_takes_only_a_short_code(code: str) -> None:
+    with pytest.raises(ValueError, match="short code"):
+        event_alert(code, URL)
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["", "https://evil.example/1", f"{URL}?x=1", f"{URL}\nmore", URL.replace("https", "http")],
+)
+def test_only_the_link_of_a_run_is_shown(url: str) -> None:
+    with pytest.raises(ValueError, match="link of an Actions run"):
+        event_alert("a:1", url)
+    with pytest.raises(ValueError, match="link of an Actions run"):
+        rejected_actor_alert("some-user", url)

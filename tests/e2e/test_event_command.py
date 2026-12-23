@@ -52,6 +52,12 @@ def button(message: dict[str, Any], label: str) -> str:
     return data.removeprefix("t:")
 
 
+def written(config: Path) -> str:
+    """What the job left for later steps of the workflow."""
+    output = config.with_name("github_output")
+    return output.read_text(encoding="utf-8") if output.exists() else ""
+
+
 def dispatched(world: World) -> list[str]:
     return [r.path for r in world.http.requests if r.path.endswith("/dispatches")]
 
@@ -146,20 +152,26 @@ def test_a_missing_or_strange_actor_is_refused_and_never_repeated(
     assert world.rows(noted) == [({"github_run_id": 77, "checked": name},)]
 
 
-def test_a_refused_app_is_recorded_as_one(world: World, inside: Inside) -> None:
+def test_a_refused_app_is_recorded_even_if_the_owner_cannot_be_told(
+    world: World, inside: Inside, config: Path
+) -> None:
+    world.telegram.queue("sendMessage", api_error(403, "blocked"))
     given = settings(world, event(), GITHUB_ACTOR="other-app[bot]")
     assert inside("telegram_event", **given)[0] == 1
+    # So the workflow tries to tell the owner itself.
+    assert written(config) == ""
     noted = "SELECT details->>'login', details->'is_app' FROM audit_log"
     assert world.rows(noted) == [("other-app", True)]
 
 
 def test_the_owner_hears_of_a_forged_actor_without_the_database(
-    world: World, inside: Inside
+    world: World, inside: Inside, config: Path
 ) -> None:
     down = "postgresql://approver:throwaway@127.0.0.1:1/none"
     changes = settings(world, event(), GITHUB_ACTOR="laptop", FA_DATABASE_URL=down)
     assert inside("telegram_event", **changes)[0] == 1
     assert len(world.cards()) == 1
+    assert written(config) == "alerted=true\n"
 
 
 def test_resume_starts_the_submits_that_wait(world: World, inside: Inside) -> None:
@@ -186,11 +198,11 @@ def test_resume_starts_the_submits_that_wait(world: World, inside: Inside) -> No
     ],
 )
 def test_an_event_that_is_lost_is_reported(
-    world: World, inside: Inside, changes: dict[str, str | None], code: str
+    world: World, inside: Inside, config: Path, changes: dict[str, str | None], code: str
 ) -> None:
     given = settings(world, event(text="/status")) | changes
     result, printed = inside("telegram_event", **given)
-    assert result == 1
+    assert (result, written(config)) == (1, "alerted=true\n")
     assert "secret-" not in printed
     assert events(printed)[-1] == {"event": "event_fault", "code": code}
     assert world.cards()[-1]["text"] == (
@@ -232,6 +244,20 @@ def test_a_card_that_cannot_be_updated_is_logged_and_the_bid_goes_on(
     assert world.cards()[-1]["text"].startswith("Approved. The card may not show it")
 
 
+def test_an_approval_is_released_even_if_the_owner_could_not_be_told(
+    world: World, inside: Inside, config: Path
+) -> None:
+    world.post(1)
+    assert inside(DRY_RUN="false")[0] == 0
+    ((draft_id,),) = world.rows("SELECT id::text FROM drafts")
+    tap = event(kind="callback", token=button(world.cards()[0], "Approve"))
+    world.telegram.queue("editMessageText", api_error(400, "message can't be edited"))
+    world.telegram.queue("sendMessage", api_error(403, "blocked"))
+    code, _ = inside("telegram_event", **settings(world, tap, **LIVE))
+    assert (code, written(config)) == (1, f"draft_id={draft_id}\nalerted=true\n")
+    assert world.drafts() == [(1, "approved")]
+
+
 def test_a_question_that_was_not_sent_fails_the_job(world: World, inside: Inside) -> None:
     world.post(1)
     assert inside(DRY_RUN="false")[0] == 0
@@ -260,6 +286,7 @@ def test_a_question_that_was_not_sent_fails_the_job(world: World, inside: Inside
             "GITHUB_TRIGGERING_ACTOR": "github-actions[bot]",
         },
         {"GITHUB_RUN_ID": None},
+        {"GITHUB_OUTPUT": "."},
         {"SUBMIT_ENABLED": "yes"},
         {"FA_TELEGRAM_BOT_TOKEN": None},
     ],
