@@ -136,6 +136,39 @@ def test_a_repeated_answer_does_nothing(db: Conn, repo: DecisionRepository) -> N
     assert rows(db, seen) == [(2, "reply"), (501, "callback")]
 
 
+@pytest.mark.parametrize("action", [Action.APPROVE, Action.REJECT, Action.EDIT_TEXT])
+def test_a_forged_answer_cannot_use_up_the_number_of_a_tap(
+    db: Conn, repo: DecisionRepository, action: Action
+) -> None:
+    """The numbers count up and those of messages can be guessed, so anyone who can start
+    the job can answer an open question under the number of the next tap."""
+    prompt(db, repo)
+    assert repo.apply_answer(answer(777), edit("200 7")).result == AnswerResult.EDITED
+    draft_id, hashes = card(db, project_id=2)
+    done = repo.apply_tap(tap(hashes[action], 777))
+    assert (done.result.value, done.draft_id) == (
+        {Action.APPROVE: "approved", Action.REJECT: "rejected"}.get(action, action.value),
+        draft_id,
+    )
+    # A second delivery still decides nothing.
+    assert repo.apply_tap(tap(hashes[action], 777)).result == TapResult.OUTDATED
+
+
+def test_an_answer_to_an_open_question_counts_whatever_its_number(
+    db: Conn, repo: DecisionRepository
+) -> None:
+    prompt(db, repo)
+    assert repo.apply_answer(answer(777), edit("200")).result == AnswerResult.EDITED
+    _, hashes = card(db, project_id=2)
+    prompt_id = repo.apply_tap(tap(hashes[Action.EDIT_PRICE], 778)).prompt_id
+    assert prompt_id is not None
+    repo.prompt_sent(prompt_id, PROMPT + 1)
+    real = answer(777, prompt_message_id=PROMPT + 1)
+    assert repo.apply_answer(real, edit("210")).result == AnswerResult.EDITED
+    assert repo.apply_answer(real, edit("220")).result == AnswerResult.DUPLICATE
+    assert rows(db, STATE) == [("awaiting_approval", 2), ("awaiting_approval", 2)]
+
+
 def test_an_answer_that_changes_nothing_uses_up_no_number(
     db: Conn, repo: DecisionRepository
 ) -> None:

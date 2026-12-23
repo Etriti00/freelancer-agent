@@ -113,6 +113,10 @@ def _check_ids(*ids: int) -> None:
         raise ValueError("ids from Telegram and GitHub are positive bigints")
 
 
+def _kind(cause: Tap | Answer) -> str:
+    return "callback" if isinstance(cause, Tap) else "reply"
+
+
 _PAUSE: Final = {"pause": (True, TapResult.PAUSED), "resume": (False, TapResult.RESUMED)}
 
 
@@ -163,15 +167,16 @@ class DecisionRepository(Repository):
         prompt_id, draft_id, rev = prompt[:3]
         action = Action(prompt[3])
         current = self._waiting_revision(draft_id, rev)
-        # Looked at only now: another answer, or this one, may have been ahead in the queue.
-        if self._seen(answer):
-            return Answered(AnswerResult.DUPLICATE, draft_id, action)
         is_open = self._db.execute(
             "SELECT 1 FROM pending_prompts WHERE id = %s AND consumed_at IS NULL"
             " AND expires_at > clock_timestamp()",
             (prompt_id,),
         ).fetchone()
         if current is None or is_open is None:
+            # The same update may have been ahead in the queue and have closed the prompt.
+            # Only then its number matters: a forged event may have used it.
+            if self._seen(answer):
+                return Answered(AnswerResult.DUPLICATE, draft_id, action)
             self._note("answer_outdated", answer, draft_id)
             return Answered(AnswerResult.OUTDATED, draft_id, action)
         edited = edit(action, current)
@@ -295,16 +300,19 @@ class DecisionRepository(Repository):
         return Tapped(result)
 
     def _seen(self, cause: Tap | Answer) -> bool:
-        seen = "SELECT 1 FROM telegram_updates WHERE update_id = %s"
-        return self._db.execute(seen, (cause.update_id,)).fetchone() is not None
+        """Whether an event of the same kind counted under this number. An answer needs no
+        secret, so one that was forged may not make a tap look like a repetition."""
+        seen = "SELECT 1 FROM telegram_updates WHERE update_id = %s AND kind = %s"
+        return self._db.execute(seen, (cause.update_id, _kind(cause))).fetchone() is not None
 
     def _remember(self, cause: Tap | Answer) -> None:
         """Called only once the event counts: update ids count up, so a forged event or an
         old button could otherwise use up the id of the owner's next tap, which would
-        then be taken for a repetition."""
+        then be taken for a repetition. A number that the other kind has used stays as
+        it is; the spent token or the closed prompt stops a second delivery then."""
         self._db.execute(
-            "INSERT INTO telegram_updates (update_id, kind) VALUES (%s, %s)",
-            (cause.update_id, "callback" if isinstance(cause, Tap) else "reply"),
+            "INSERT INTO telegram_updates (update_id, kind) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+            (cause.update_id, _kind(cause)),
         )
 
     def _take_token(self, tap: Tap) -> tuple[int | None, str | None] | None:
