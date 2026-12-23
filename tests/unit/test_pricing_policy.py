@@ -99,23 +99,13 @@ class TestOwnerPrice:
         verdict = check_owner_price(D(150), fixed_usd(), PRICING, est_hours_low=D(4))
         assert verdict is OwnerPriceVerdict.ACCEPT
 
-    def test_below_floor_is_refused_by_default(self) -> None:
+    def test_below_floor_is_refused(self) -> None:
         verdict = check_owner_price(D(50), fixed_usd(), PRICING, est_hours_low=D(4))
         assert verdict is OwnerPriceVerdict.REFUSE_BELOW_FLOOR
 
-    def test_below_floor_asks_for_confirmation_when_configured(self) -> None:
-        pricing = make_config(pricing={"owner_below_floor": "confirm"}).pricing
-        verdict = check_owner_price(D(50), fixed_usd(), pricing, est_hours_low=D(4))
-        assert verdict is OwnerPriceVerdict.CONFIRM_BELOW_FLOOR
-
-    def test_above_ceiling_is_refused_by_default(self) -> None:
+    def test_above_ceiling_is_refused(self) -> None:
         verdict = check_owner_price(D(400), fixed_usd(), PRICING, est_hours_low=D(4))
         assert verdict is OwnerPriceVerdict.REFUSE_ABOVE_CEILING
-
-    def test_above_ceiling_asks_for_confirmation_when_configured(self) -> None:
-        pricing = make_config(pricing={"owner_above_ceiling": "confirm"}).pricing
-        verdict = check_owner_price(D(400), fixed_usd(), pricing, est_hours_low=D(4))
-        assert verdict is OwnerPriceVerdict.CONFIRM_ABOVE_CEILING
 
     def test_exact_bounds_are_accepted(self) -> None:
         for amount in (D("100.00"), D("375.00")):

@@ -39,7 +39,7 @@ BASE: dict[str, Any] = {
 
 
 def make_config(**sections: dict[str, Any]) -> AppConfig:
-    """``make_config(pricing={"owner_below_floor": "confirm"})`` merges into BASE."""
+    """``make_config(pricing={"min_fixed_price_usd": 50})`` merges into BASE."""
     raw = copy.deepcopy(BASE)
     for name, values in sections.items():
         raw[name] = {**raw[name], **values}
