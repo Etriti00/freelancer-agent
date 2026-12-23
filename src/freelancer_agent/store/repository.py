@@ -1147,8 +1147,9 @@ class Repository:
         return self._run("refuse card", work)
 
     def drafts_needing_cards(self, limit: int) -> list[str]:
-        """Waiting bid drafts whose card is missing or has no usable button: the runner's
-        drafts first, so that laptop drafts cannot hold them up, then oldest first.
+        """Waiting bid drafts whose card is missing or has no usable button: those without
+        a message first, since every dry run finds the others again; then the runner's,
+        so that laptop drafts cannot hold them up; then oldest first.
 
         A draft needs a card when no message was recorded (a failed or unknown
         send, or an MCP draft), or when no unused, unexpired token is left for
@@ -1172,7 +1173,8 @@ class Repository:
                 "   SELECT 1 FROM approval_tokens t WHERE t.draft_id = d.id"
                 "   AND t.rev = d.current_rev AND t.used_at IS NULL"
                 "   AND t.expires_at > clock_timestamp()))"
-                " ORDER BY d.source = 'mcp', d.created_at, d.id LIMIT %s",
+                " ORDER BY d.telegram_message_id IS NOT NULL, d.source = 'mcp',"
+                " d.created_at, d.id LIMIT %s",
                 (limit,),
             ).fetchall(),
         )

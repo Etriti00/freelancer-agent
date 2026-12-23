@@ -162,7 +162,13 @@ def hourly(env: Mapping[str, str]) -> int:
                 github_run_id=contact.run_id,
                 run_url=contact.run_url,
             )
-            return _report(env, telegram, heartbeat, report, repo)
+            return _report(
+                env,
+                telegram,
+                heartbeat,
+                report,
+                lambda told: note_told(repo, report, started=now, told=told),
+            )
     except ConfigError:
         raise
     except Exception as error:  # before or after the run itself
@@ -220,12 +226,12 @@ def _report(
     telegram: TelegramClient,
     heartbeat: Heartbeat | None,
     report: RunReport,
-    repo: Repository | None = None,
+    remember: Callable[[datetime], None] | None = None,
 ) -> int:
     told = _send_alert(env, telegram, report)
-    if told and repo is not None:
+    if told and remember is not None:
         try:
-            note_told(repo, report)
+            remember(datetime.now(UTC))
         except StoreError as error:  # The owner hears it once more; nothing is lost.
             log(_LOG, "not_remembered", code=error_code(error))
     log(_LOG, "run_finished", outcome=report.outcome, github_run_id=env.get("GITHUB_RUN_ID"))
