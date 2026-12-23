@@ -3,8 +3,8 @@
 * Every request path must fully match a hard coded allowlist before anything is
   sent, so money moving endpoints (milestones, payments, withdrawals) are
   unreachable.
-* This client only reads. Placing a bid or sending a message is a single attempt
-  write path that belongs to the submit service (a later PR); it is not here.
+* This client only reads. Placing a bid is a single attempt write path of its own,
+  ``freelancer.bids``.
 * Each call has a wall clock deadline covering connects, reads, retries and
   sleeps: every attempt runs in a worker thread the caller waits on for at most
   the time left, so no network or decoder behaviour can extend it. Bodies are
@@ -115,7 +115,7 @@ class FreelancerClient:
         rng: random.Random | None = None,
         session: requests.Session | None = None,
     ) -> None:
-        _require_https(base_url)
+        require_https(base_url)
         if max_get_attempts < 1 or deadline_s <= 0 or timeout_s <= 0 or max_body_bytes < 1:
             raise ValueError("attempts, deadline, timeout and body cap must be positive")
         self._base_url = base_url
@@ -351,7 +351,7 @@ class _Retry:
         self.retry_after_s = retry_after_s
 
 
-def _require_https(base_url: str) -> None:
+def require_https(base_url: str) -> None:
     parts = urlsplit(base_url)
     if not base_url.endswith("/") or parts.username or parts.password:
         raise ValueError("base_url must end with a slash and carry no credentials")

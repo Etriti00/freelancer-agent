@@ -41,6 +41,7 @@ class Recorded:
     path: str
     query: list[tuple[str, str]]
     headers: dict[str, str]
+    body: bytes = field(default=b"", repr=False)
 
 
 class StubFreelancer:
@@ -57,11 +58,13 @@ class StubFreelancer:
     def success(self, path: str, result: object) -> None:
         self.reply(path, Reply(body={"status": "success", "result": result}))
 
-    def next_reply(self, method: str, raw_path: str, headers: dict[str, str]) -> Reply:
+    def next_reply(
+        self, method: str, raw_path: str, headers: dict[str, str], body: bytes = b""
+    ) -> Reply:
         parts = urlsplit(raw_path)
         path = parts.path.removeprefix(API_PREFIX)
         with self._lock:
-            self.requests.append(Recorded(method, path, parse_qsl(parts.query), headers))
+            self.requests.append(Recorded(method, path, parse_qsl(parts.query), headers, body))
             queue = self._replies.get(path)
             if not queue:
                 return Reply(status=404, body="")
@@ -78,7 +81,8 @@ class _Handler(BaseHTTPRequestHandler):
         self._serve("POST")
 
     def _serve(self, method: str) -> None:
-        reply = self.stub.next_reply(method, self.path, dict(self.headers.items()))
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        reply = self.stub.next_reply(method, self.path, dict(self.headers.items()), body)
         if reply.delay_s:
             time.sleep(reply.delay_s)
         if isinstance(reply.body, bytes):
