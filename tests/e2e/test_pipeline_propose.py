@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import random
+import time
 from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -25,6 +26,7 @@ from freelancer_agent.llm.gemini_adapter import GeminiAdapter
 from freelancer_agent.llm.service import RoleModel
 from freelancer_agent.llm.types import Role
 from freelancer_agent.pipeline.propose import (
+    DRAFT_CUT_OFF,
     DRAFT_FAILED,
     LAST_CALL_S,
     REVIEWED,
@@ -505,6 +507,37 @@ class TestModelFailures:
         stage.claude.reply(TRIAGE, down, down, refusal(TRIAGE), down, good)
         assert stage.run(stage.store(*(item(n) for n in range(1, 6)))).triaged == 1
 
+    def test_a_request_refused_before_it_was_read_is_an_answer_too(self, stage: Stage) -> None:
+        """It is not billed, so it carries no usage."""
+        blocked = api_error(
+            400, "invalid_request_error", message="Output blocked by content filtering policy"
+        )
+        good = Reply(body=message(rating(), model=TRIAGE))
+        stage.claude.reply(TRIAGE, blocked, blocked, blocked, good)
+        done = stage.run(stage.store(*(item(n) for n in range(1, 5))), fallback=True)
+        assert (done.triaged, stage.asked(FALLBACK)) == (1, 0)
+
+    def test_an_unpaid_correction_gives_nothing_up_before_the_model_has_shown_it_can_answer(
+        self, stage: Stage
+    ) -> None:
+        found = stage.store(item(1))
+        for _ in range(2):
+            stage.repo.record_audit(TRIAGE_FAILED, project_id=1)
+        # This one answer costs more than triage may use, so no correction follows.
+        dear = Reply(body=message("[]", model=TRIAGE, usage=(10_000, 200)))
+        stage.claude.reply(TRIAGE, dear)
+        done = stage.run(found, now=datetime.now(UTC), config=spend("0.01"))
+        assert (stage.asked(TRIAGE), done.faults["triage:run_budget"]) == (1, 1)
+        assert stage.decisions() == {1: ("new", None)}
+
+    def test_a_better_project_that_was_cut_off_before_is_drafted_after_the_others(
+        self, stage: Stage
+    ) -> None:
+        found = stage.store(item(1, bid_stats={"bid_count": 0}), item(2, hours=5))
+        stage.repo.record_audit(DRAFT_CUT_OFF, project_id=1)
+        stage.run(found, slots=1)
+        assert stage.decisions() == {1: ("new", None), 2: ("drafted", None)}
+
     def test_a_refused_draft_shows_that_the_provider_is_up(self, stage: Stage) -> None:
         down = api_error(401, "authentication_error")
         good = Reply(body=message(value(), model=ANALYST))
@@ -983,6 +1016,17 @@ class TestDatabaseRefusals:
             )
         done = stage.run(found)
         assert (len(done.created), done.faults) == (2, {})
+
+    def test_the_check_before_a_draft_does_not_wait_as_long_as_the_connection_would(
+        self, other_session: Conn, stage: Stage
+    ) -> None:
+        other_session.execute("SET LOCAL ROLE fa_mcp")
+        new_draft(other_session, LOCKED, source="mcp")
+        stage.db.execute("SET LOCAL lock_timeout = '20s'")
+        started = time.monotonic()
+        with pytest.raises(StoreError, match="55P03"):
+            stage.repo.can_be_drafted(LOCKED)
+        assert time.monotonic() - started < 10
 
     def test_the_check_before_a_draft_leaves_nothing_behind(self, stage: Stage) -> None:
         stage.store(item(1))
