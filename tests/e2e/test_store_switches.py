@@ -35,16 +35,24 @@ def test_an_offer_changes_nothing_until_its_button_is_tapped(
     assert repo.status().paused
 
 
-def test_only_the_newest_confirmation_works_and_cards_keep_theirs(
-    db: Conn, repo: DecisionRepository
+@pytest.mark.parametrize(
+    ("action", "other", "done"),
+    [("pause", "resume", TapResult.PAUSED), ("resume", "pause", TapResult.RESUMED)],
+)
+def test_a_confirmation_ends_only_older_ones_of_its_kind(
+    db: Conn, repo: DecisionRepository, action: str, other: str, done: TapResult
 ) -> None:
+    """Commands can be forged, and none may take the owner's button for the opposite."""
     card(db)
-    (_, old), (_, new) = mint_token(), mint_token()
-    repo.offer_switch("pause", old, 77)
-    repo.offer_switch("resume", new, 78)
-    assert unused(db) == 5
+    old, new, opposite = (mint_token()[1] for _ in range(3))
+    repo.offer_switch(action, old, 77)
+    repo.offer_switch(action, new, 78)
+    repo.offer_switch(other, opposite, 79)
+    # The four of the card, and one for each action.
+    assert unused(db) == 6
     assert repo.apply_tap(tap(old, 1)).result == TapResult.OUTDATED
-    assert repo.apply_tap(tap(new, 2)).result == TapResult.RESUMED
+    assert repo.apply_tap(tap(new, 2)).result == done
+    assert unused(db) == 5
 
 
 @pytest.mark.parametrize(

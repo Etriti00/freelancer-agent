@@ -149,8 +149,9 @@ class DecisionRepository(Repository):
     def offer_switch(self, action: str, digest: str, github_run_id: int) -> None:
         """Store the token of a button that confirms ``/pause`` or ``/resume``.
 
-        Those of earlier confirmations end, so that only the newest message works and
-        repeated commands cannot leave a pile of live buttons behind.
+        Earlier confirmations of the same action end, so that repeated commands leave
+        no pile of live buttons behind. The other action keeps its button: a forged
+        ``/resume`` could otherwise end every ``/pause`` before the owner taps it.
         """
         if action not in _PAUSE:
             raise ValueError("only pause and resume are confirmed")
@@ -161,7 +162,8 @@ class DecisionRepository(Repository):
         def work() -> None:
             self._db.execute(
                 "UPDATE approval_tokens SET used_at = clock_timestamp()"
-                " WHERE draft_id IS NULL AND used_at IS NULL"
+                " WHERE draft_id IS NULL AND action = %s AND used_at IS NULL",
+                (action,),
             )
             self._db.execute(
                 "INSERT INTO approval_tokens (token_hash, action, expires_at)"
