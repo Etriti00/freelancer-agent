@@ -29,7 +29,7 @@ _QUESTIONS: Final = {
         "Pause the agent? The hourly run makes no new drafts, and no bid is submitted"
         " until you resume. Approved bids wait, and can expire meanwhile."
     ),
-    Switch.RESUME: "Resume the agent? Approved bids that are still valid can be submitted again.",
+    Switch.RESUME: "Resume the agent? Approved bids that are still valid can then be submitted.",
 }
 _LABELS: Final = {Switch.PAUSE: "Pause", Switch.RESUME: "Resume"}
 _PAUSED: Final = "The agent is paused. Send /resume to start it again."
