@@ -5,6 +5,9 @@ and unless ``DRY_RUN=false`` the cards carry buttons that do nothing and no subm
 started. A switch with any other value than ``true`` or ``false`` is an error. The log
 holds JSON lines of codes and numbers, since the log of a public repository is public.
 
+``telegram_event`` carries out what the owner tapped or typed. It works with every
+switch off, so that no decision is lost, but it starts no submit then.
+
 Each command is one short process; its end releases the HTTP clients that have no
 ``close`` of their own.
 """
@@ -18,7 +21,7 @@ import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Final, cast
 
@@ -32,6 +35,7 @@ from freelancer_agent.freelancer.client import FreelancerClient
 from freelancer_agent.llm.service import BASE_URLS, LLMService, build_role_models
 from freelancer_agent.llm.types import Role
 from freelancer_agent.pipeline.cards import CardsService
+from freelancer_agent.pipeline.decide import Decided, Decider
 from freelancer_agent.runner.dispatch import API_BASE_URL as GITHUB_URL
 from freelancer_agent.runner.dispatch import DispatchError, WorkflowDispatcher
 from freelancer_agent.runner.heartbeat import Heartbeat
@@ -46,10 +50,19 @@ from freelancer_agent.runner.hourly import (
 )
 from freelancer_agent.runner.logs import configure_logging, log
 from freelancer_agent.store.connection import connect
+from freelancer_agent.store.decisions import DecisionRepository
 from freelancer_agent.store.repository import Repository, StoreError
-from freelancer_agent.telegram.alerts import RunReport, run_alert
+from freelancer_agent.telegram.alerts import (
+    ACTOR,
+    RunReport,
+    event_alert,
+    rejected_actor_alert,
+    run_alert,
+)
 from freelancer_agent.telegram.client import API_BASE_URL as TELEGRAM_URL
 from freelancer_agent.telegram.client import TelegramClient, TelegramError
+from freelancer_agent.telegram.event import EventError, read_event
+from freelancer_agent.telegram.render import Card
 
 _LOG: Final = logging.getLogger("freelancer_agent.runner")
 SUCCESS: Final = 0
@@ -191,6 +204,78 @@ def failed(env: Mapping[str, str]) -> int:
     return SUCCESS if _send_alert(env, _telegram(contact), report) else FAILURE
 
 
+def telegram_event(env: Mapping[str, str]) -> int:
+    """Carry out the one Telegram event the Worker started this run for."""
+    contact = Contact.read(env)
+    if contact.run_id is None:
+        raise ConfigError("GITHUB_REPOSITORY and GITHUB_RUN_ID are needed")
+    relay = env.get("RELAY_ACTOR", "")
+    if not ACTOR.fullmatch(relay):
+        raise ConfigError("RELAY_ACTOR must be the GitHub login of the Worker's identity")
+    # A run started again keeps its first actor; only the second name tells who did that.
+    for name in ("GITHUB_ACTOR", "GITHUB_TRIGGERING_ACTOR"):
+        actor = env.get(name, "")
+        if actor != relay:
+            return _reject_actor(env, contact, actor)
+    _check_output(env)
+    submits_allowed = (
+        _switch(env, "AGENT_ENABLED", default=False)
+        and _switch(env, "SUBMIT_ENABLED", default=False)
+        and not _switch(env, "DRY_RUN", default=True)
+    )
+    telegram = _telegram(contact)
+    start_submit = _submitter(contact) if submits_allowed else None
+    try:
+        done = _decide(env, contact, telegram, contact.run_id, start_submit)
+    except ConfigError:
+        raise
+    except Exception as error:
+        code = f"event:{error.code}" if isinstance(error, EventError) else error_code(error)
+        done = Decided("not_decided", faults=(code,))
+    if done.approved_draft is not None and submits_allowed:
+        _output(env, f"draft_id={done.approved_draft}")
+    log(_LOG, "event_finished", outcome=done.outcome, github_run_id=contact.run_id)
+    for code in done.faults:
+        log(_LOG, "event_fault", code=code)
+        _send(env, telegram, event_alert(code, contact.run_url))
+    return FAILURE if done.faults else SUCCESS
+
+
+def _decide(
+    env: Mapping[str, str],
+    contact: Contact,
+    telegram: TelegramClient,
+    run_id: int,
+    start_submit: Callable[[str], str | None] | None,
+) -> Decided:
+    event = read_event(env.get("EVENT_JSON", ""), contact.owner_chat_id)
+    config = load_config(Path(env.get("FA_CONFIG") or "config/config.yaml"))
+    links = tuple(AllowedLink.parse(spec) for spec in config.profile.allowed_links)
+    with connect(require_secret("database_url")) as connection:
+        repo = DecisionRepository(connection)
+        return Decider(
+            repo,
+            CardsService(repo, telegram, links),
+            telegram,
+            links=links,
+            draft_ttl=timedelta(hours=config.caps.draft_ttl_hours),
+            github_run_id=run_id,
+            start_submit=start_submit,
+        ).handle(event)
+
+
+def _reject_actor(env: Mapping[str, str], contact: Contact, actor: str) -> int:
+    """Whoever holds some token of this repository can start the workflow, but only the
+    Worker may (spec section 8). Nothing of the event is read."""
+    log(_LOG, "rejected_actor", github_run_id=contact.run_id)
+    # The owner first: without the database there would be neither.
+    _send(env, _telegram(contact), rejected_actor_alert(actor, contact.run_url))
+    with connect(require_secret("database_url")) as connection:
+        details: dict[str, object] = {"github_run_id": contact.run_id}
+        Repository(connection).record_audit("rejected_actor", details=details)
+    return FAILURE
+
+
 def _switch(env: Mapping[str, str], name: str, *, default: bool) -> bool:
     """Taken literally: a misspelled "on" must not look like a quiet "off"."""
     value = env.get(name) or None  # GitHub passes a variable that is not set as empty.
@@ -272,21 +357,28 @@ def _report(
 def _send_alert(env: Mapping[str, str], telegram: TelegramClient, report: RunReport) -> bool:
     """Whether the owner knows what they have to know."""
     alert = run_alert(report)
-    if alert is None:
-        return True
+    return True if alert is None else _send(env, telegram, alert)
+
+
+def _send(env: Mapping[str, str], telegram: TelegramClient, alert: Card) -> bool:
     try:
         telegram.send_card(alert)
     except TelegramError as error:
         log(_LOG, "alert_not_sent", code=error.code)
         return False
+    # So that the workflow does not send a second one. Better told twice than not at all.
+    _output(env, "alerted=true")
+    return True
+
+
+def _output(env: Mapping[str, str], line: str) -> None:
+    """Something for a later step or job of the workflow."""
     if output := env.get("GITHUB_OUTPUT"):
-        # So that the workflow does not send a second one.
         try:
             with Path(output).open("a", encoding="utf-8") as file:
-                file.write("alerted=true\n")
-        except OSError:  # Better told twice than not at all.
+                file.write(f"{line}\n")
+        except OSError:
             log(_LOG, "output_not_written")
-    return True
 
 
 def _explain(text: str) -> None:
@@ -297,6 +389,7 @@ def _explain(text: str) -> None:
 COMMANDS: Final[Mapping[str, Callable[[Mapping[str, str]], int]]] = {
     "hourly": hourly,
     "failed": failed,
+    "telegram_event": telegram_event,
 }
 
 
