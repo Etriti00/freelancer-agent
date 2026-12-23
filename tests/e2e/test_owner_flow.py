@@ -93,6 +93,9 @@ def test_a_job_killed_while_asking_leaves_a_card_that_comes_back(
     world.admin.execute("UPDATE pending_prompts SET created_at = now() - interval '11 minutes'")
     assert hourly(world, config).code == 0
     new = world.telegram.calls[-1].body
+    rows = new["reply_markup"]["inline_keyboard"]
+    labels = [one["text"] for row in rows for one in row]
+    assert labels == ["Approve", "Change price", "Edit text", "Reject"]
     assert decide(world, config, tap(button(new, "Change price"), 504)).code == 0
     assert world.cards()[-1]["reply_markup"]["force_reply"] is True
     # The old buttons are dead, the new card works.
@@ -131,11 +134,17 @@ def test_a_price_outside_the_limits_is_refused_and_may_be_corrected(
 
 def test_a_text_is_refused_or_kept_to_the_letter(world: World, config: Path) -> None:
     ask(world, config, first_card(world, config), "Edit text")
-    for number, bad in enumerate(
-        ["See https://evil.example/x", "Write to me@evil.example", "Hidden\u200b word"]
+    for number, (bad, why) in enumerate(
+        [
+            ("See https://evil.example/x", "a link that is not on your list"),
+            ("Write to me@evil.example", "an email address or phone number"),
+            ("Hidden\u200b word", "invisible characters"),
+        ]
     ):
         assert decide(world, config, answer(f"{PROPOSAL} {bad}", 510 + number)).code == 0
-        assert "the text was refused because" in world.cards()[-1]["text"]
+        said = world.cards()[-1]["text"]
+        assert "the text was refused because" in said
+        assert why in said
     assert world.rows("SELECT count(*) FROM draft_revisions") == [(1,)]
     odd = (
         PROPOSAL + """ It's done "today" \U0001f642 $(id) `id` ${HOME} ; rm x && y | z %PATH% \\n"""
@@ -179,8 +188,9 @@ def test_a_pause_stops_the_hourly_run_until_it_is_resumed(world: World, config: 
     assert hourly(world, config).code == 0
     assert world.drafts() == []
     assert decide(world, config, event(text="/resume", update_id=503)).code == 0
-    resume = tap(button(world.cards()[-1], "Resume"), 504, 102)
+    resume = tap(button(world.cards()[-1], "Resume"), 504, 103)
     assert decide(world, config, resume, **LIVE).code == 0
     assert "No approved bids are waiting." in world.edits()[-1]["text"]
+    assert world.edits()[-1]["message_id"] == 103
     assert hourly(world, config).code == 0
     assert world.drafts() == [(1, "awaiting_approval")]
