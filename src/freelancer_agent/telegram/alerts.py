@@ -37,7 +37,11 @@ class RunReport:
     token_refused: bool = False
     capped: bool = False
     budget_reached: bool = False
+    no_drafts: bool = False
     allowance_unknown: bool = False
+    # Search entries nobody could read. One is no reason for a message, since it comes
+    # back every hour while the project is open; the log names them, and many end the run.
+    unreadable: int = 0
 
     def __post_init__(self) -> None:
         # A copy nobody else can change, so what is checked is what is shown.
@@ -66,6 +70,8 @@ def run_alert(report: RunReport) -> Card | None:
         lines.append("Freelancer token rejected, rotate it")
     if report.budget_reached:
         lines.append("Daily LLM budget reached: no new drafts until tomorrow")
+    if report.no_drafts:
+        lines.append("No new draft for 48 hours: check the skill ids and filters")
     if report.allowance_unknown:
         lines.append("Bid allowance could not be read: no new drafts this run")
     if report.capped:

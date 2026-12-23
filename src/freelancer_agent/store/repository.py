@@ -791,6 +791,28 @@ class Repository:
             (since,),
         )
 
+    def drafting_stalled(self, since: datetime) -> bool:
+        """Whether good runs go back to before ``since`` and none drafted after it.
+
+        One of them must be from the week before ``since`` and one from the day after it,
+        so no search is no stall. The runs between are not looked at: when a pause of a
+        few days ends, up to a day of it can count as time without a draft.
+        """
+        _require_aware(since, "since")
+        row = self._run(
+            "look for a stall",
+            lambda: self._db.execute(
+                "SELECT 1 FROM runs WHERE kind = 'hourly' AND outcome = 'ok'"
+                " AND started_at >= %(since)s - interval '7 days'"
+                " AND started_at < %(since)s + interval '1 day'"
+                " HAVING min(started_at) < %(since)s AND max(started_at) >= %(since)s"
+                " AND NOT EXISTS (SELECT 1 FROM drafts WHERE source = 'runner'"
+                " AND created_at >= %(since)s)",
+                {"since": since},
+            ).fetchone(),
+        )
+        return row is not None
+
     # Drafting --------------------------------------------------------------
 
     def create_bid_draft(self, new: NewBidDraft) -> CreatedDraft:

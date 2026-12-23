@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Final, Protocol
 
@@ -38,6 +38,10 @@ from freelancer_agent.telegram.alerts import RunReport
 OK: Final = "ok"
 FAILED: Final = "failed"
 _BUDGET_REACHED: Final = "budget_reached"
+_NO_DRAFTS: Final = "no_drafts"
+_NOT_ALLOWED: Final = "drafting_not_allowed"
+# Good runs that never find anything can mean that the search itself went stale.
+STALLED_AFTER: Final = timedelta(hours=48)
 _TOKEN_REFUSED: Final = frozenset({"401", "403"})
 _NOT_SHOWN: Final = frozenset(
     {CardResult.SEND_FAILED, CardResult.SEND_UNKNOWN, CardResult.STORE_FAILED}
@@ -69,7 +73,9 @@ class _Progress:
     proposed: Proposed = field(default_factory=Proposed)
     seen: int = 0
     capped: bool = False
+    unreadable: int = 0
     budget_reached: bool = False
+    no_drafts: bool = False
     allowance_unknown: bool = False
     token_refused: bool = False
     # What the other steps left for the next run.
@@ -132,7 +138,9 @@ def run_hourly(
         token_refused=progress.token_refused,
         capped=progress.capped,
         budget_reached=progress.budget_reached,
+        no_drafts=progress.no_drafts,
         allowance_unknown=progress.allowance_unknown,
+        unreadable=progress.unreadable,
     )
 
 
@@ -157,6 +165,15 @@ def _steps(
 
     progress.stage = "allowance"
     allowance = _allowance(parts, progress, now)
+    budget = BidBudget(
+        remaining_bids=allowance.remaining,
+        drafts_pending=repo.drafts_pending(),
+        drafted_today=repo.drafts_created_since(local_day_start(now, config)),
+    )
+    slots = drafting_slots(budget, config.caps)
+    if slots == 0:
+        # Noted before the search, which may end the run.
+        repo.record_audit(_NOT_ALLOWED)
 
     progress.stage = "discover"
     try:
@@ -167,6 +184,7 @@ def _steps(
         progress.faults.update(error.faults)
         raise
     progress.seen, progress.capped = found.seen, found.capped
+    progress.unreadable = found.rejected
     progress.faults.update(found.faults)
     if found.watermark is not None:
         # Safe before drafting: every candidate is stored, and what stays undecided
@@ -174,26 +192,30 @@ def _steps(
         repo.advance_watermark(found.watermark)
 
     progress.stage = "draft"
-    budget = BidBudget(
-        remaining_bids=allowance.remaining,
-        drafts_pending=repo.drafts_pending(),
-        drafted_today=repo.drafts_created_since(local_day_start(now, config)),
-    )
     Proposer(repo, parts.reader, parts.llm, config).run(
         found.candidates,
         allowance.already_bid,
-        slots=drafting_slots(budget, config.caps),
+        slots=slots,
         now=now,
         done=progress.proposed,
-    )
-    # Told once a day, not every hour until midnight.
-    progress.budget_reached = progress.proposed.budget_reached and not repo.recorded_since(
-        _BUDGET_REACHED, budget_day_start(now), _budget_day(now)
     )
 
     progress.stage = "cards"
     if progress.proposed.created:
         _note_cards(progress, parts.cards.show_pending())
+
+    # After the cards, which must not wait for what is only looked up for an alert.
+    progress.stage = "look_back"
+    # Told once a day, not every hour until midnight.
+    progress.budget_reached = progress.proposed.budget_reached and not _told_today(
+        repo, _BUDGET_REACHED, now
+    )
+    # Days without a free bid are normal, so all 48 hours must have allowed a draft.
+    progress.no_drafts = (
+        not repo.recorded_since(_NOT_ALLOWED, now - STALLED_AFTER, {})
+        and repo.drafting_stalled(now - STALLED_AFTER)
+        and not _told_today(repo, _NO_DRAFTS, now)
+    )
 
 
 def note_told(repo: Repository, report: RunReport, *, started: datetime) -> None:
@@ -202,11 +224,21 @@ def note_told(repo: Repository, report: RunReport, *, started: datetime) -> None
     Called after the alert was delivered: if that failed, the next run tells it again.
     It is noted for the day the run started in, however late it is written down.
     """
-    if report.budget_reached:
-        repo.record_audit(_BUDGET_REACHED, details=_budget_day(started))
+    for event in once_a_day(report):
+        repo.record_audit(event, details=_day(started))
 
 
-def _budget_day(moment: datetime) -> dict[str, object]:
+def once_a_day(report: RunReport) -> list[str]:
+    """What this report says that must not be repeated today."""
+    events = {_BUDGET_REACHED: report.budget_reached, _NO_DRAFTS: report.no_drafts}
+    return [event for event, told in events.items() if told]
+
+
+def _told_today(repo: Repository, event: str, now: datetime) -> bool:
+    return repo.recorded_since(event, budget_day_start(now), _day(now))
+
+
+def _day(moment: datetime) -> dict[str, object]:
     return {"day": budget_day_start(moment).date().isoformat()}
 
 

@@ -41,6 +41,7 @@ from freelancer_agent.runner.hourly import (
     error_code,
     gate_closed,
     note_told,
+    once_a_day,
     run_hourly,
 )
 from freelancer_agent.runner.logs import configure_logging, log
@@ -177,7 +178,7 @@ def hourly(env: Mapping[str, str]) -> int:
         with connect(database_url) as connection:
             note_told(Repository(connection), report, started=now)
 
-    return _report(env, telegram, heartbeat, report, remember if report.budget_reached else None)
+    return _report(env, telegram, heartbeat, report, remember if once_a_day(report) else None)
 
 
 def failed(env: Mapping[str, str]) -> int:
@@ -258,6 +259,8 @@ def _report(
     log(_LOG, "run_finished", outcome=report.outcome, github_run_id=env.get("GITHUB_RUN_ID"))
     for code, times in report.faults.items():
         log(_LOG, "left_for_next_run", code=code, times=times)
+    if report.unreadable:
+        log(_LOG, "entries_unreadable", times=report.unreadable)
     if report.outcome != OK or not told:
         return FAILURE
     missed = None if heartbeat is None else heartbeat.ping()
