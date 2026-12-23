@@ -711,6 +711,19 @@ class TestDryRun:
         assert one(db, "SELECT count(*) FROM approval_tokens WHERE used_at IS NULL") == (0,)
         assert repo.drafts_needing_cards(5) == [draft_id]
 
+    def test_a_dry_pass_starts_with_the_drafts_nobody_has_seen(
+        self, repo: Repository, telegram_stub: StubTelegram, sleeps: Sleeps
+    ) -> None:
+        """A dry card always counts as needing one, so the oldest would come every time."""
+        shown = new_draft(repo)
+        dry = service(repo, telegram_stub, sleeps, dry_run=True)
+        dry.show_pending(1)
+        newer = project(id=2)
+        repo.upsert_project(newer, ACME)
+        unseen = repo.create_bid_draft(bid_draft(newer, PROPOSAL)).draft_id
+        assert [outcome.draft_id for outcome in dry.show_pending(1)] == [unseen]
+        assert set(repo.drafts_needing_cards(5)) == {shown, unseen}
+
     def test_a_dry_run_leaves_a_draft_alone_that_moved_on(self, repo: Repository, db: Conn) -> None:
         draft_id = new_draft(repo)
         assert not repo.drop_card_tokens(draft_id, 2)

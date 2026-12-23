@@ -151,6 +151,14 @@ class TestOutages:
         runs = [world.run(budget=1, told=told) for told in (False, True, True)]
         assert [run.budget_reached for run in runs] == [True, True, False]
 
+    def test_an_alert_delivered_after_midnight_does_not_count_for_the_new_day(
+        self, world: World
+    ) -> None:
+        world.post(1)
+        now = datetime.now(UTC)
+        assert world.run(budget=1, now=now, told=now + timedelta(days=1)).budget_reached
+        assert world.run(budget=1, now=now).budget_reached
+
     def test_the_budget_alert_follows_the_day_of_the_budget(self, world: World) -> None:
         """Told late on the day before in UTC, which is still today in New York."""
         midnight = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -271,6 +279,16 @@ class TestReport:
         assert world.run().outcome.startswith("draft:ValueError:")
         assert world.last_run()[2:5] == (2, 2, 1)
         assert world.costs_match()
+
+    def test_a_search_that_failed_as_a_whole_says_what_was_wrong(self, world: World) -> None:
+        world.post(1, 2, 3, 4)
+        with world.admin.transaction():
+            world.admin.execute("ALTER TABLE projects ADD CONSTRAINT changed CHECK (id > 3)")
+        config = make_config(discovery={"max_projects_fetched": 4})
+        report = world.run(config=config)
+        assert report.outcome == "discover:most_projects_refused"
+        assert (dict(report.faults), report.capped) == ({"23514:changed": 3}, True)
+        assert world.last_run()[2] == 4
 
     def test_a_search_that_was_cut_is_reported(self, world: World) -> None:
         world.post(*range(1, 101))

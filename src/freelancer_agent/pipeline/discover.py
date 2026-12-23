@@ -70,7 +70,13 @@ class DiscoveryReader(Protocol):
 
 
 class SystemicFaultError(Exception):
-    """Most projects were refused for the same kind of reason; carries only codes."""
+    """Most projects were refused, so something changed; carries what was found out."""
+
+    def __init__(self, message: str, *, seen: int, capped: bool, faults: Mapping[str, int]) -> None:
+        super().__init__(message)
+        self.seen = seen
+        self.capped = capped
+        self.faults = faults
 
 
 class AllowanceUnknownError(Exception):
@@ -196,7 +202,10 @@ def _check_systemic(fetched: _Fetched, faults: Counter[str], *, unusable: int) -
         good = judged - unusable
         if refused >= _MIN_SYSTEMIC and refused > good:
             raise SystemicFaultError(
-                f"{refused} projects refused, {good} usable ({', '.join(codes)})"
+                f"{refused} projects refused, {good} usable ({', '.join(codes)})",
+                seen=len(fetched.projects),
+                capped=fetched.capped,
+                faults=faults + Counter(schema=fetched.rejected),
             )
 
 
