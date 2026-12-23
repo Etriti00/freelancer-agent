@@ -159,7 +159,13 @@ def _steps(
     allowance = _allowance(parts, progress, now)
 
     progress.stage = "discover"
-    found = discover(parts.reader, repo, config, allowance.already_bid, now)
+    try:
+        found = discover(parts.reader, repo, config, allowance.already_bid, now)
+    except SystemicFaultError as error:
+        # The codes are the only clue to what changed.
+        progress.seen, progress.capped = error.seen, error.capped
+        progress.faults.update(error.faults)
+        raise
     progress.seen, progress.capped = found.seen, found.capped
     progress.faults.update(found.faults)
     if found.watermark is not None:
@@ -190,12 +196,14 @@ def _steps(
         _note_cards(progress, parts.cards.show_pending())
 
 
-def note_told(repo: Repository, report: RunReport) -> None:
+def note_told(repo: Repository, report: RunReport, *, started: datetime, told: datetime) -> None:
     """Remember what the owner needs to hear only once a day.
 
     Called after the alert was delivered: if that failed, the next run tells it again.
+    One delivered after midnight was about the day before, so it is not noted: the new
+    day has a budget of its own.
     """
-    if report.budget_reached:
+    if report.budget_reached and budget_day_start(started) == budget_day_start(told):
         repo.record_audit(_BUDGET_REACHED)
 
 
