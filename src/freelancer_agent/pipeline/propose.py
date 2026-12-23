@@ -78,6 +78,8 @@ LAST_CALL_S: Final = 900.0
 # Drafting attempts without a single client country that point to a changed API.
 _MIN_NO_COUNTRY: Final = 2
 _MICROS: Final = 1_000_000
+# Reasons for skipping a project that cost whole drafts.
+_WASTED: Final = (SkipReason.PROPOSAL_REJECTED.value, SkipReason.MODEL_FAILED.value)
 # Audit events: how a project was rated, what the review said, each failure that the
 # project itself caused, and a draft the time limit ended, which may be either's fault.
 TRIAGED: Final = "project_triaged"
@@ -126,6 +128,9 @@ class _Run:
     failures: Counter[int]
     # Projects that failed or were cut off in earlier runs; they come last.
     behind: frozenset[int]
+    # Their clients, and those whose proposals were given up: they come last too, or a
+    # few accounts with one new post an hour could use up every run.
+    clients_behind: Collection[int]
     # Drafts that failed that way in the last day, whatever the project.
     failed_drafts: int
     # Clients read that did show a country, and the projects whose client did not.
@@ -167,6 +172,7 @@ class Proposer:
         events = self._repo.runner_events(
             [TRIAGE_FAILED, DRAFT_FAILED, DRAFT_CUT_OFF], now - RETRY_WINDOW
         )
+        behind = frozenset(project_id for _, project_id in events)
         run = _Run(
             done=done,
             settle=Settler(self._repo, done),
@@ -176,7 +182,8 @@ class Proposer:
             allowance=allowance,
             already_bid=already_bid,
             failures=Counter(p for event, p in events if event != DRAFT_CUT_OFF),
-            behind=frozenset(project_id for _, project_id in events),
+            behind=behind,
+            clients_behind=self._repo.clients_behind(behind, _WASTED, now - RETRY_WINDOW),
             failed_drafts=sum(event == DRAFT_FAILED for event, _ in events),
         )
         projects = Waiting(self._repo, self._reader, self._config, done).choose(
@@ -234,14 +241,16 @@ class Proposer:
 
     def _rank(self, run: _Run, rated: Sequence[_Rated]) -> list[_Rated]:
         """Those worth drafting, best first, but after them those that made the models
-        fail before; the others are settled as a low fit."""
+        fail before or whose client did; the others are settled as a low fit."""
         by_id = {one.project.id: one for one in rated}
         candidates = [_candidate(one, run.now) for one in rated]
         ranked = [c.project_id for c in select_for_drafting(candidates, None, self._config)]
         for project_id in sorted(by_id.keys() - set(ranked)):
             self._note_rating(by_id[project_id], None)
             run.settle.low_fit(project_id)
-        ranked.sort(key=lambda project_id: project_id in run.behind or project_id in run.failures)
+        ranked.sort(
+            key=lambda n: n in run.behind or by_id[n].project.owner_id in run.clients_behind
+        )
         for place, project_id in enumerate(ranked, start=1):
             self._note_rating(by_id[project_id], place)
         return [by_id[project_id] for project_id in ranked]

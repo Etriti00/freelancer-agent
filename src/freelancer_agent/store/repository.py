@@ -730,6 +730,23 @@ class Repository:
         )
         return [row[0] for row in rows]
 
+    def clients_behind(
+        self, project_ids: Collection[int], reasons: Collection[str], since: datetime
+    ) -> set[int]:
+        """The clients of these projects, and of those seen since then that were
+        skipped for one of ``reasons``."""
+        _require_aware(since, "since")
+        rows = self._run(
+            "list clients behind",
+            lambda: self._db.execute(
+                "SELECT client_id FROM projects WHERE id = ANY(%s) AND client_id IS NOT NULL"
+                " UNION SELECT client_id FROM projects WHERE first_seen_at >= %s"
+                " AND skip_reason = ANY(%s) AND client_id IS NOT NULL",
+                (list(project_ids), since, list(reasons)),
+            ).fetchall(),
+        )
+        return {row[0] for row in rows}
+
     def can_be_drafted(self, project_id: int) -> bool:
         """Whether a draft could be stored now; asked before the models are paid.
 
