@@ -153,6 +153,8 @@ class _Call[T: BaseModel]:
     context: CallContext
     attempts: int = 0
     cost_usd_micros: int = 0
+    # Whether any attempt got a reply, whatever became of the later ones.
+    answered: bool = False
 
 
 class LLMService:
@@ -207,23 +209,23 @@ class LLMService:
         json_schema = json_schema_for(schema)
         call = _Call(system, user, schema, json_schema, declared_fields(json_schema), context)
         last_code = "no_attempt"
-        answered = refused = False
+        refused = False
         for target in chain:
-            outcome = self._run(target, call)
+            try:
+                outcome = self._run(target, call)
+            except AllowanceUsedUpError as exc:
+                exc.answered = call.answered
+                raise
             if not isinstance(outcome, LLMError):
                 for allowance in self._allowances:
                     allowance.usable.add(role)
                 return outcome
             last_code = outcome.code
             refused = refused or isinstance(outcome, RefusalError)
-            # A refused request and one that got a second useless answer carry no usage.
-            answered = (
-                answered or refused or outcome.usage is not None or isinstance(outcome, SchemaError)
-            )
-            if answered and not fallback_when_answered:
+            if call.answered and not fallback_when_answered:
                 break
         raise LLMUnavailableError(
-            f"unavailable:{last_code}"[:64], role, answered=answered, refused=refused
+            f"unavailable:{last_code}"[:64], role, answered=call.answered, refused=refused
         )
 
     def _run[T: BaseModel](self, role: Role, call: _Call[T]) -> LLMResult[T] | LLMError:
@@ -244,6 +246,9 @@ class LLMService:
                     system=call.system, user=request, json_schema=wire_schema
                 )
             except LLMError as exc:
+                # A request refused before it was read carries no usage.
+                if exc.usage is not None or isinstance(exc, RefusalError):
+                    call.answered = True
                 estimate = None
                 if exc.usage is None and exc.maybe_billed:
                     billed_losses += 1
@@ -274,6 +279,7 @@ class LLMService:
             try:
                 value = call.schema.model_validate_json(completion.text)
             except ValidationError as exc:
+                call.answered = True
                 code = f"schema_errors:{exc.error_count()}"
                 self._record(
                     role, model, call, started, _Outcome(completion.usage, "schema_invalid", code)

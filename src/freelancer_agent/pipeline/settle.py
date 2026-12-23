@@ -59,6 +59,7 @@ class Settler:
     def __init__(self, repo: Repository, done: Proposed) -> None:
         self._repo = repo
         self._done = done
+        self.settled: set[int] = set()
 
     def skip(self, project_id: int, reason: SkipReason) -> None:
         if reason is SkipReason.ALREADY_BID:
@@ -80,5 +81,6 @@ class Settler:
         except StoreError as error:
             row_refused(self._done, error)  # Still open, so the next run decides it.
             return
+        self.settled.add(project_id)
         code = disposition.value if reason is None else reason.value
         self._done.skipped[code if decided else "conflict"] += 1

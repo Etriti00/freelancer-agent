@@ -212,8 +212,9 @@ class OpenAIAdapter:
                 exc.__cause__, timed_out=isinstance(exc, openai.APITimeoutError)
             )
         except openai.APIStatusError as exc:
-            if exc.status_code == HTTPStatus.BAD_REQUEST and exc.code in _FLAGGED:
-                return RefusalError(f"refusal:{exc.code}")
+            code: object = exc.code  # As sent, so not always the text it should be.
+            if exc.status_code == HTTPStatus.BAD_REQUEST and str(code) in _FLAGGED:
+                return RefusalError(f"refusal:{code}")
             return status_failure(exc.status_code, exc.response.headers)
         try:
             return raw.parse()

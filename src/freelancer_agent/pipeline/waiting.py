@@ -77,11 +77,12 @@ class Waiting:
         # A second draft would be refused, after the models were paid for it.
         taken = self._repo.with_live_draft([project.id for project in found])
         free = [project for project in found if project.id not in taken]
-        free.sort(key=lambda p: (-p.time_submitted, p.id))
+        # Those that made the models fail before only get the places nobody else needs.
+        free.sort(key=lambda p: (p.id in failed_before, -p.time_submitted, p.id))
         known = {project.id for project in found}
         # Everything found is undecided too, hence the larger question.
         undecided = self._repo.undecided_projects(
-            now - RETRY_WINDOW, limit + len(known), seed=int(now.timestamp())
+            now - RETRY_WINDOW, limit + len(known), seed=int(now.timestamp()), last=failed_before
         )
         left = [n for n in undecided if n not in known][:limit]
         reserved = min(len(left), int(limit * LEFTOVER_SHARE))
@@ -92,12 +93,11 @@ class Waiting:
                 break
             if per_client.take(project):
                 chosen.append(project)
-        for project in self._read(left, already_bid, late):
+        leftovers = self._read(left, already_bid, late)
+        while len(chosen) < limit and (project := next(leftovers, None)) is not None:
             if per_client.take(project):
                 chosen.append(project)
-            if len(chosen) == limit:
-                break
-        waiting = {project.id for project in free} | set(left)
+        waiting = ({project.id for project in free} | set(left)) - self._settle.settled
         self._done.backlog = len(waiting - {project.id for project in chosen})
         return sorted(chosen, key=lambda project: project.id in failed_before)
 

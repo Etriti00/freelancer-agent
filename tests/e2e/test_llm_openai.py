@@ -251,6 +251,10 @@ class TestNoRetry:
                 ("refusal", "refusal:invalid_prompt", None, None, 0),
             ),
             NoRetryCase(
+                Reply(status=400, body={"error": {"message": "odd", "code": ["invalid_prompt"]}}),
+                ("permanent", "http_400", None, None, 0),
+            ),
+            NoRetryCase(
                 openai_error(401, "authentication_error"), ("permanent", "http_401", None, None, 0)
             ),
             # Never followed: the prompt would go to the other host, and its reply
@@ -274,6 +278,7 @@ class TestNoRetry:
             "text_not_a_string",
             "bad_request",
             "flagged_prompt",
+            "code_not_a_string",
             "bad_key",
             "redirect",
         ],

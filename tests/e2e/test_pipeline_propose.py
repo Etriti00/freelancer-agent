@@ -352,6 +352,28 @@ class TestLeftovers:
         assert stage.run([]) == Proposed()
         assert stage.api.requests == []
 
+    def test_a_run_never_rates_more_than_the_limit(self, stage: Stage) -> None:
+        stage.store(item(1), item(2))
+        found = stage.store(item(3))
+        done = stage.run(found, config=make_config(fit={"max_triage_per_run": 1}))
+        assert (done.triaged, stage.asked(TRIAGE)) == (1, 1)
+
+    @pytest.mark.parametrize("new", [True, False])
+    def test_one_that_failed_before_takes_no_place_from_the_others(
+        self, stage: Stage, new: bool
+    ) -> None:
+        found = stage.store(item(1), item(2, hours=2), item(3, hours=3))
+        stage.repo.record_audit(TRIAGE_FAILED, project_id=1)
+        stage.run(found if new else [], config=make_config(fit={"max_triage_per_run": 2}))
+        assert {n for n, d in stage.decisions().items() if d[0] == "drafted"} == {2, 3}
+
+    def test_settled_leftovers_are_not_waiting_any_more(self, stage: Stage) -> None:
+        stage.store(item(1), item(2))
+        for n in (1, 2):
+            stage.api.success(path(n), item(n, status="closed"))
+        done = stage.run([])
+        assert (done.backlog, done.skipped) == (0, {"closed": 2})
+
     def test_a_clock_that_is_a_little_off_hides_no_project(self, stage: Stage) -> None:
         """Seen by our clock before the window, but posted within it by theirs."""
         stage.store(item(1))
@@ -476,6 +498,41 @@ class TestModelFailures:
         good = Reply(body=message(rating(10), model=TRIAGE))
         stage.claude.reply(TRIAGE, down, down, good, down, down, good)
         assert stage.run(stage.store(*(item(n) for n in range(1, 7)))).triaged == 2
+
+    def test_a_refusal_shows_that_the_provider_is_up(self, stage: Stage) -> None:
+        down = api_error(401, "authentication_error")
+        good = Reply(body=message(rating(), model=TRIAGE))
+        stage.claude.reply(TRIAGE, down, down, refusal(TRIAGE), down, good)
+        assert stage.run(stage.store(*(item(n) for n in range(1, 6)))).triaged == 1
+
+    def test_a_refused_draft_shows_that_the_provider_is_up(self, stage: Stage) -> None:
+        down = api_error(401, "authentication_error")
+        good = Reply(body=message(value(), model=ANALYST))
+        stage.claude.reply(ANALYST, down, refusal(ANALYST), down, good)
+        done = stage.run(stage.store(*(item(n) for n in range(1, 5))), slots=3)
+        assert len(done.created) == 1
+
+    def test_an_answer_stays_an_answer_when_its_correction_fails(self, stage: Stage) -> None:
+        bad = Reply(body=message("[]", model=TRIAGE))
+        stage.claude.reply(TRIAGE, bad, api_error(401, "authentication_error"))
+        stage.run(stage.store(item(1)), fallback=True)
+        assert stage.asked(FALLBACK) == 0
+        since = datetime.now(UTC) - timedelta(hours=1)
+        assert stage.repo.runner_events([TRIAGE_FAILED], since) == [(TRIAGE_FAILED, 1)]
+
+    @pytest.mark.parametrize(("before", "noted"), [(1, [1]), (2, [])])
+    def test_a_useless_answer_counts_when_the_money_ends_before_its_correction(
+        self, stage: Stage, before: int, noted: list[int]
+    ) -> None:
+        # Each call costs 2000 micros and triage may use 4000, so with one project
+        # before it a correction is not paid for, and with two it is not asked at all.
+        good = Reply(body=message(rating(5), model=TRIAGE))
+        stage.claude.reply(TRIAGE, *[good] * before, Reply(body=message("[]", model=TRIAGE)))
+        found = stage.store(item(1, hours=5), *(item(n) for n in range(2, 2 + before)))
+        done = stage.run(found, config=spend("0.01"))
+        assert done.faults["triage:run_budget"] == 1
+        since = datetime.now(UTC) - timedelta(hours=1)
+        assert [n for _, n in stage.repo.runner_events([TRIAGE_FAILED], since)] == noted
 
     def test_a_model_that_never_answers_usably_settles_nothing(self, stage: Stage) -> None:
         """An output limit that is too low looks like this for every project."""

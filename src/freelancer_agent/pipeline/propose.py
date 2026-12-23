@@ -212,12 +212,15 @@ class Proposer:
                 break
             except AllowanceUsedUpError as error:
                 run.done.faults[f"triage:{error.code}"] += 1
+                if error.answered:
+                    sure = Role.TRIAGE in share.usable
+                    self._project_failed(run, TRIAGE_FAILED, project.id, error, trace_id, sure=sure)
                 break
             except LLMUnavailableError as error:
                 if error.answered:
-                    self._project_failed(
-                        run, TRIAGE_FAILED, project.id, error, trace_id, share.usable
-                    )
+                    failures = 0
+                    sure = error.refused or error.role in share.usable
+                    self._project_failed(run, TRIAGE_FAILED, project.id, error, trace_id, sure=sure)
                     continue
                 run.done.faults[f"llm:{error.code}"] += 1
                 failures += 1
@@ -300,14 +303,18 @@ class Proposer:
                 )
                 done.faults[f"llm:{error.code}"] += 1
             else:
-                self._project_failed(run, DRAFT_FAILED, project_id, error, rated.trace_id)
+                # It used half of the run's money or more, or it had not been started.
+                self._project_failed(
+                    run, DRAFT_FAILED, project_id, error, rated.trace_id, sure=True
+                )
         except LLMUnavailableError as error:
             if not error.answered:
                 done.faults[f"llm:{error.code}"] += 1
                 tries.failures += 1
                 return
-            usable = run.allowance.usable
-            self._project_failed(run, DRAFT_FAILED, project_id, error, rated.trace_id, usable)
+            tries.failures = 0
+            sure = error.refused or error.role in run.allowance.usable
+            self._project_failed(run, DRAFT_FAILED, project_id, error, rated.trace_id, sure=sure)
             tries.refused += 1
             run.failed_drafts += 1
             free = tries.refused <= FREE_REFUSALS and run.failed_drafts <= FREE_REFUSALS_PER_DAY
@@ -404,29 +411,27 @@ class Proposer:
             return None
         return client_record(self._reader.get_client(project.owner_id))
 
-    def _project_failed(  # noqa: PLR0913, PLR0917
+    def _project_failed(  # noqa: PLR0913
         self,
         run: _Run,
         event: str,
         project_id: int,
         error: LLMError,
         trace_id: str,
-        usable: Collection[Role] = (),
+        *,
+        sure: bool,
     ) -> None:
         """Note a failure that came with an answer; after a few the project is given up.
 
         Only a refusal is surely about the project. Any other useless answer can also
-        be our own fault, so it settles nothing until the same model has shown in this
-        run that it can answer.
+        be our own fault, so it is ``sure`` only when the same model has shown in this
+        run that it can answer, and settles nothing otherwise.
         """
         self._repo.record_audit(
             event, project_id=project_id, trace_id=trace_id, details={"code": error.code}
         )
         run.failures[project_id] += 1
-        ours = isinstance(error, LLMUnavailableError) and not (
-            error.refused or error.role in usable
-        )
-        if run.failures[project_id] >= MAX_FAILURES_PER_PROJECT and not ours:
+        if run.failures[project_id] >= MAX_FAILURES_PER_PROJECT and sure:
             run.settle.skip(project_id, SkipReason.MODEL_FAILED)
         else:
             run.done.faults[f"llm:{error.code}"] += 1

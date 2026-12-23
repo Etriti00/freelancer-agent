@@ -702,13 +702,16 @@ class Repository:
         )
         return {row[0] for row in rows}
 
-    def undecided_projects(self, since: datetime, limit: int, *, seed: int = 0) -> list[int]:
+    def undecided_projects(
+        self, since: datetime, limit: int, *, seed: int = 0, last: Collection[int] = ()
+    ) -> list[int]:
         """Projects submitted since then that no run has decided on yet, without
         those that have a live bid draft (see ``with_live_draft``).
 
         The watermark moves past them, so this is how a later run finds them again.
         They come in an order that differs with ``seed``: when there are more than
         ``limit``, one client's flood of posts must not hide the others every time.
+        Those in ``last`` follow after all others.
         """
         _require_aware(since, "since")
         if limit <= 0:
@@ -721,8 +724,8 @@ class Repository:
                 " AND first_seen_at >= %s AND submitted_at >= %s"
                 " AND NOT EXISTS (SELECT 1 FROM drafts WHERE project_id = projects.id"
                 " AND kind = 'bid' AND status = ANY(%s))"
-                " ORDER BY hashint8extended(id, %s), id LIMIT %s",
-                (since - _CLOCK_SKEW, since, _LIVE_BID, seed, limit),
+                " ORDER BY id = ANY(%s::bigint[]), hashint8extended(id, %s), id LIMIT %s",
+                (since - _CLOCK_SKEW, since, _LIVE_BID, list(last), seed, limit),
             ).fetchall(),
         )
         return [row[0] for row in rows]

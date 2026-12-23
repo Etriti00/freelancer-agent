@@ -90,6 +90,9 @@ class BudgetExceededError(LLMError):
 class AllowanceUsedUpError(LLMError):
     """A part of the run used up the money or the time set aside for it."""
 
+    # A model had already replied to this request, but gave nothing usable.
+    answered: bool = False
+
 
 class LLMUnavailableError(LLMError):
     """Every attempt on the role and its fallback failed."""
