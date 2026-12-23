@@ -739,7 +739,7 @@ class TestCards:
         as_role(db, "fa_drafter")
         with pytest.raises(DraftNotAwaitingError):
             repo.replace_card_tokens(created.draft_id, 1, created.content_hash, hashes().items())
-        assert repo.record_card_message(created.draft_id, 1, 424242, 9001) is False
+        assert repo.record_card_message(created.draft_id, 1, 424242, 9001, ()) is False
 
     def test_a_minted_set_is_what_the_store_takes(self, repo: Repository, db: Conn) -> None:
         stored = project()
@@ -762,7 +762,7 @@ class TestCards:
         repo.replace_card_tokens(created.draft_id, 1, created.content_hash, hashes().items())
         assert len(tokens_of(db, created.draft_id)) == len(hashes())
         with pytest.raises(StoreError) as caught:
-            repo.record_card_message(created.draft_id, 1, 424242, 9001)
+            repo.record_card_message(created.draft_id, 1, 424242, 9001, hashes().values())
         assert caught.value.sqlstate == "42501"  # the runner alone records new messages
 
     @pytest.mark.parametrize(
@@ -802,24 +802,18 @@ class TestCards:
         with pytest.raises(ValueError, match="not free text"):
             repo.refuse_card(created.draft_id, 1, "not a code")
 
-    def test_minting_can_forget_the_shown_message_under_the_same_guard(
+    def test_minting_forgets_the_shown_message_under_the_same_guard(
         self, repo: Repository, db: Conn
     ) -> None:
         stored = project()
         repo.upsert_project(stored)
         created = repo.create_bid_draft(bid_draft(stored))
-        assert repo.record_card_message(created.draft_id, 1, 424242, 9001)
-        repo.replace_card_tokens(created.draft_id, 1, created.content_hash, hashes().items())
-        assert one(db, SENT, (created.draft_id,)) == (424242, 9001)
-        repo.replace_card_tokens(
-            created.draft_id, 1, created.content_hash, hashes("b").items(), forget_message=True
-        )
+        assert repo.record_card_message(created.draft_id, 1, 424242, 9001, ())
+        repo.replace_card_tokens(created.draft_id, 1, created.content_hash, hashes("b").items())
         assert one(db, SENT, (created.draft_id,)) == (424242, None)
         set_status(db, created.draft_id, "rejected")
         with pytest.raises(DraftNotAwaitingError):
-            repo.replace_card_tokens(
-                created.draft_id, 1, created.content_hash, hashes("c").items(), forget_message=True
-            )
+            repo.replace_card_tokens(created.draft_id, 1, created.content_hash, hashes("c").items())
 
     def test_the_sent_message_is_recorded_only_for_the_waiting_revision(
         self, repo: Repository, db: Conn
@@ -827,19 +821,19 @@ class TestCards:
         stored = project()
         repo.upsert_project(stored)
         created = repo.create_bid_draft(bid_draft(stored))
-        assert repo.record_card_message(created.draft_id, 2, 424242, 9001) is False
-        assert repo.record_card_message(created.draft_id, 1, 424242, 9001) is True
+        assert repo.record_card_message(created.draft_id, 2, 424242, 9001, ()) is False
+        assert repo.record_card_message(created.draft_id, 1, 424242, 9001, ()) is True
         assert one(
             db,
             "SELECT telegram_chat_id, telegram_message_id FROM drafts WHERE id = %s",
             (created.draft_id,),
         ) == (424242, 9001)
         unknown = "01900000-0000-7000-8000-000000000000"
-        assert repo.record_card_message(unknown, 1, 424242, 9003) is False
+        assert repo.record_card_message(unknown, 1, 424242, 9003, ()) is False
         set_status(db, created.draft_id, "rejected")
-        assert repo.record_card_message(created.draft_id, 1, 424242, 9002) is False
+        assert repo.record_card_message(created.draft_id, 1, 424242, 9002, ()) is False
         with pytest.raises(ValueError, match="positive"):
-            repo.record_card_message(created.draft_id, 1, 424242, 0)
+            repo.record_card_message(created.draft_id, 1, 424242, 0, ())
 
 
 class TestAuditAndRuns:

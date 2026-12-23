@@ -14,10 +14,15 @@ send_cards`` and reconcile all use this one path. For each draft it:
    (the card shown before is replaced by it), built from the project id and the
    reason code only;
 2. mints a fresh token set, which invalidates every unused token of the draft
-   and, when a card was shown before, clears its recorded message in the same
-   transaction, so a failure from here on leaves the draft for reconcile;
+   and clears its recorded message in the same transaction, so a failure from
+   here on leaves the draft for reconcile;
 3. edits that card in place, or sends a new one when there was none or
-   Telegram can no longer edit it, and records the message for the revision.
+   Telegram can no longer edit it, and records the message for the revision,
+   unless another job drew the card meanwhile: then every button ends, and the
+   next reconcile draws it again.
+
+``redraw`` is the same for decide, after the owner's edit: it only edits the card
+the draft has, and it leaves a draft that cannot be shown to the next pass.
 
 Telegram offers no idempotency key, so a send that may have reached it (a
 timeout after sending, or a gateway error page) is never repeated, and no new
@@ -101,7 +106,8 @@ class CardResult(StrEnum):
     SEND_FAILED = "send_failed"
     # The send or edit may have been applied; reconcile sends a fresh card.
     SEND_UNKNOWN = "send_unknown"
-    # Delivered, but the draft moved on meanwhile, so nothing was recorded.
+    # Delivered, but the draft moved on or another job drew its card meanwhile, so
+    # nothing was recorded.
     STALE = "stale"
     # The card shows how the draft ended and has no buttons.
     CLOSED = "closed"
@@ -110,7 +116,8 @@ class CardResult(StrEnum):
     # buttons of a card that was delivered but not recorded. An ended draft is not
     # tried again: its old card stays, with buttons whose tokens are invalid.
     STORE_FAILED = "store_failed"
-    # Not tried: Telegram was down or the pass was out of time.
+    # Not tried: Telegram was down, the pass was out of time, or decide found a card that
+    # cannot be shown, which the next pass refuses.
     SKIPPED = "skipped"
 
 
@@ -264,6 +271,14 @@ class _Failure:
     uncertain: bool
 
 
+@dataclass(frozen=True, slots=True)
+class _Drawn:
+    """A card to send, and the hashes behind its buttons (none in a dry run)."""
+
+    card: Card
+    tokens: tuple[str, ...]
+
+
 class CardsService:
     def __init__(  # noqa: PLR0913 (keyword only options)
         self,
@@ -332,10 +347,45 @@ class CardsService:
         source = self._repo.card_source(draft_id)
         if source is None:
             return CardOutcome(draft_id, CardResult.NO_CARD)
-        prepared = self._prepare(source)
-        if isinstance(prepared, CardOutcome):
-            return prepared
-        return self._deliver(source, prepared)
+        if source.status is not DraftStatus.AWAITING_APPROVAL:
+            return CardOutcome(draft_id, CardResult.NOT_WAITING)
+        try:
+            drawn = self._draw(source)
+        except UnshowableCardError as refused:
+            return self._refuse(source, refused.code)
+        if drawn is None:
+            return CardOutcome(draft_id, CardResult.NOT_WAITING)
+        return self._deliver(source, drawn)
+
+    def redraw(self, draft_id: str) -> CardOutcome:
+        """Show the current revision on the card the draft has, with fresh tokens.
+
+        For decide, which may not record a new message as the card, and whose acts count
+        as the owner's. So what it cannot do is left to the next pass, and that finds the
+        draft without a working card: sending a new one, and cancelling a draft that
+        cannot be shown.
+        """
+        if self.dry_run:
+            raise ValueError("decide has no dry run")
+        source = self._repo.card_source(draft_id)
+        if source is None or source.telegram_message_id is None:
+            return CardOutcome(draft_id, CardResult.NO_CARD)
+        if source.status is not DraftStatus.AWAITING_APPROVAL:
+            return CardOutcome(draft_id, CardResult.NOT_WAITING)
+        try:
+            drawn = self._draw(source)
+        except UnshowableCardError as refused:
+            return CardOutcome(draft_id, CardResult.SKIPPED, refused.code)
+        if drawn is None:
+            return CardOutcome(draft_id, CardResult.NOT_WAITING)
+        shown = source.telegram_message_id
+        failed = self._edit(draft_id, shown, drawn.card)
+        if failed is not None:
+            if failed.result is CardResult.SEND_UNKNOWN:
+                self._repo.release_card(draft_id, drawn.tokens)
+            return failed
+        kept = self._repo.keep_card_message(draft_id, source.rev, shown, drawn.tokens)
+        return CardOutcome(draft_id, CardResult.RERENDERED if kept else CardResult.STALE)
 
     def close(self, draft_id: str, note: StatusNote) -> CardOutcome:
         """Show on a draft's existing card how it ended, and remove the buttons.
@@ -353,29 +403,30 @@ class CardsService:
             card = render(replace(card_view(source, self._links), note=note), None)
         except (UnshowableCardError, ValueError):
             card = Card(text=f"Draft for project #{source.project_id}: {note.value}", buttons=())
-        edited = self._attempt(lambda: self._sender.edit_card(shown, card), repeatable=True)
-        if isinstance(edited, _Failure):
-            result = CardResult.SEND_UNKNOWN if edited.uncertain else CardResult.SEND_FAILED
-            return CardOutcome(draft_id, result, edited.error.code)
-        return CardOutcome(draft_id, CardResult.CLOSED)
+        return self._edit(draft_id, shown, card) or CardOutcome(draft_id, CardResult.CLOSED)
 
-    def _prepare(self, source: CardSource) -> Card | CardOutcome:
-        """The card to send, or why none may be shown."""
-        draft_id = source.draft_id
-        if source.status is not DraftStatus.AWAITING_APPROVAL:
-            return CardOutcome(draft_id, CardResult.NOT_WAITING)
+    def _edit(self, draft_id: str, shown: int, card: Card) -> CardOutcome | None:
+        """Edit that message and no other; the outcome if it failed."""
+        edited = self._attempt(lambda: self._sender.edit_card(shown, card), repeatable=True)
+        if not isinstance(edited, _Failure):
+            return None
+        result = CardResult.SEND_UNKNOWN if edited.uncertain else CardResult.SEND_FAILED
+        return CardOutcome(draft_id, result, edited.error.code)
+
+    def _draw(self, source: CardSource) -> _Drawn | None:
+        """The card to send; None if the draft stopped waiting.
+
+        Raises ``UnshowableCardError`` before any token exists.
+        """
         try:
             view = replace(card_view(source, self._links), test=self.dry_run)
-            render(view, None)  # refuses a text it cannot frame, before any token exists
-        except UnshowableCardError as refused:
-            return self._refuse(source, refused.code)
-        except ValueError:
-            return self._refuse(source, "render")
-        card = self._inert(source, view) if self.dry_run else self._live(source, view)
-        return card or CardOutcome(draft_id, CardResult.NOT_WAITING)
+            render(view, None)  # refuses a text it cannot frame
+        except ValueError as invalid:
+            raise UnshowableCardError("render") from invalid
+        return self._inert(source, view) if self.dry_run else self._live(source, view)
 
-    def _live(self, source: CardSource, view: CardView) -> Card | None:
-        """The card with a fresh token set; None if the draft stopped waiting."""
+    def _live(self, source: CardSource, view: CardView) -> _Drawn | None:
+        """The card with a fresh token set."""
         tokens = mint_token_set()
         try:
             self._repo.replace_card_tokens(
@@ -383,18 +434,17 @@ class CardsService:
                 source.rev,
                 source.content_hash,
                 tokens.hashes.items(),
-                forget_message=source.telegram_message_id is not None,
             )
         except DraftNotAwaitingError:
             return None
-        return render(view, tokens.raw)
+        return _Drawn(render(view, tokens.raw), tuple(tokens.hashes.values()))
 
-    def _inert(self, source: CardSource, view: CardView) -> Card | None:
+    def _inert(self, source: CardSource, view: CardView) -> _Drawn | None:
         """The card of a dry run; older tokens go too, or the draft would seem to have
         a working card and never get one."""
         if not self._repo.drop_card_tokens(source.draft_id, source.rev):
             return None
-        return replace(render(view, None), buttons=inert_buttons())
+        return _Drawn(replace(render(view, None), buttons=inert_buttons()), ())
 
     def _refuse(self, source: CardSource, code: str) -> CardOutcome:
         """Cancel the draft, then tell the owner with a notice built from codes only."""
@@ -415,15 +465,22 @@ class CardsService:
         lost = put.error.code if isinstance(put, _Failure) else None
         return CardOutcome(source.draft_id, CardResult.REFUSED, code, notice_error=lost)
 
-    def _deliver(self, source: CardSource, card: Card) -> CardOutcome:
+    def _deliver(self, source: CardSource, drawn: _Drawn) -> CardOutcome:
         """Edit the card shown before, or send a new one, and record the message."""
         draft_id = source.draft_id
         shown = source.telegram_message_id
-        put = self._put(shown, card)
+        put = self._put(shown, drawn.card)
         if isinstance(put, _Failure):
-            result = CardResult.SEND_UNKNOWN if put.uncertain else CardResult.SEND_FAILED
-            return CardOutcome(draft_id, result, put.error.code)
-        return self._record(source, put, CardResult.RERENDERED if put == shown else CardResult.SENT)
+            if not put.uncertain:
+                return CardOutcome(draft_id, CardResult.SEND_FAILED, put.error.code)
+            self._repo.release_card(draft_id, drawn.tokens)
+            return CardOutcome(draft_id, CardResult.SEND_UNKNOWN, put.error.code)
+        recorded = self._repo.record_card_message(
+            draft_id, source.rev, self._sender.owner_chat_id, put, drawn.tokens
+        )
+        if not recorded:
+            return CardOutcome(draft_id, CardResult.STALE)
+        return CardOutcome(draft_id, CardResult.RERENDERED if put == shown else CardResult.SENT)
 
     def _put(self, shown: int | None, card: Card) -> int | _Failure:
         """Show ``card`` in place of message ``shown``, or as a new message; its message id.
@@ -438,12 +495,6 @@ class CardsService:
             if edited.uncertain or edited.error.code != _EDIT_IMPOSSIBLE:
                 return edited
         return self._attempt(lambda: self._sender.send_card(card), repeatable=False)
-
-    def _record(self, source: CardSource, message_id: int, result: CardResult) -> CardOutcome:
-        recorded = self._repo.record_card_message(
-            source.draft_id, source.rev, self._sender.owner_chat_id, message_id
-        )
-        return CardOutcome(source.draft_id, result if recorded else CardResult.STALE)
 
     def _attempt[T](self, call: Callable[[], T], *, repeatable: bool) -> T | _Failure:
         """``call`` with bounded retries.
