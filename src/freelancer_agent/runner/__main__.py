@@ -2,8 +2,11 @@
 
 Everything is off unless it is switched on: without ``AGENT_ENABLED=true`` nothing runs,
 and unless ``DRY_RUN=false`` the cards carry buttons that do nothing and no submit is
-started. The log holds JSON lines of codes and numbers, since the log of a public
-repository is public.
+started. A switch with any other value than ``true`` or ``false`` is an error. The log
+holds JSON lines of codes and numbers, since the log of a public repository is public.
+
+Each command is one short process; its end releases the HTTP clients that have no
+``close`` of their own.
 """
 
 from __future__ import annotations
@@ -115,14 +118,15 @@ class Contact:
 
 
 def hourly(env: Mapping[str, str]) -> int:
-    if env.get("AGENT_ENABLED") != "true":
+    if not _switch(env, "AGENT_ENABLED", default=False):
         log(_LOG, "nothing_to_do", reason="agent_disabled")
         return SUCCESS
     contact = Contact.read(env)
     urls = contact.endpoints
     config = load_config(Path(env.get("FA_CONFIG") or "config/config.yaml"))
-    dry_run = env.get("DRY_RUN") != "false"
-    submits_allowed = not dry_run and env.get("SUBMIT_ENABLED") == "true"
+    dry_run = _switch(env, "DRY_RUN", default=True)
+    submits_allowed = _switch(env, "SUBMIT_ENABLED", default=False) and not dry_run
+    _check_output(env)
     telegram = _telegram(contact)
     heartbeat = _heartbeat(needed=not dry_run)
     start_submit = _submitter(contact) if submits_allowed else _submits_off
@@ -155,6 +159,8 @@ def hourly(env: Mapping[str, str]) -> int:
                 start_submit=start_submit,
                 config=config,
             )
+            # Only made here and sent below: nothing after the sending may come back to
+            # the handler and tell the owner a second time.
             report = run_hourly(
                 parts,
                 now=now,
@@ -162,18 +168,16 @@ def hourly(env: Mapping[str, str]) -> int:
                 github_run_id=contact.run_id,
                 run_url=contact.run_url,
             )
-            return _report(
-                env,
-                telegram,
-                heartbeat,
-                report,
-                lambda: note_told(repo, report, started=now),
-            )
     except ConfigError:
         raise
     except Exception as error:  # before or after the run itself
         report = RunReport(outcome=f"start:{error_code(error)}", run_url=contact.run_url)
-    return _report(env, telegram, heartbeat, report)
+
+    def remember() -> None:
+        with connect(database_url) as connection:
+            note_told(Repository(connection), report, started=now)
+
+    return _report(env, telegram, heartbeat, report, remember if report.budget_reached else None)
 
 
 def failed(env: Mapping[str, str]) -> int:
@@ -184,6 +188,23 @@ def failed(env: Mapping[str, str]) -> int:
     contact = Contact.read(env)
     report = RunReport(outcome="run_died", run_url=contact.run_url)
     return SUCCESS if _send_alert(env, _telegram(contact), report) else FAILURE
+
+
+def _switch(env: Mapping[str, str], name: str, *, default: bool) -> bool:
+    """Taken literally: a misspelled "on" must not look like a quiet "off"."""
+    value = env.get(name) or None  # GitHub passes a variable that is not set as empty.
+    if value not in (None, "true", "false"):
+        raise ConfigError(f"{name} must be true or false")
+    return default if value is None else value == "true"
+
+
+def _check_output(env: Mapping[str, str]) -> None:
+    """Before anything is sent: without this file the owner would hear a failure twice."""
+    if output := env.get("GITHUB_OUTPUT"):
+        try:
+            Path(output).open("a", encoding="utf-8").close()
+        except OSError:
+            raise ConfigError("GITHUB_OUTPUT must name a file that can be written") from None
 
 
 def _telegram(contact: Contact) -> TelegramClient:
@@ -226,7 +247,7 @@ def _report(
     telegram: TelegramClient,
     heartbeat: Heartbeat | None,
     report: RunReport,
-    remember: Callable[[], None] | None = None,
+    remember: Callable[[], None] | None,
 ) -> int:
     told = _send_alert(env, telegram, report)
     if told and remember is not None:
@@ -257,8 +278,11 @@ def _send_alert(env: Mapping[str, str], telegram: TelegramClient, report: RunRep
         return False
     if output := env.get("GITHUB_OUTPUT"):
         # So that the workflow does not send a second one.
-        with Path(output).open("a", encoding="utf-8") as file:
-            file.write("alerted=true\n")
+        try:
+            with Path(output).open("a", encoding="utf-8") as file:
+                file.write("alerted=true\n")
+        except OSError:  # Better told twice than not at all.
+            log(_LOG, "output_not_written")
     return True
 
 

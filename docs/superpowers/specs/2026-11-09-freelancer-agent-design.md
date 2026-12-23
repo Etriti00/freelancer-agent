@@ -500,7 +500,7 @@ There is no tool that accepts text or a price together with a submit instruction
 * `python -m freelancer_agent.runner reconcile`
 * `python -m freelancer_agent.runner check` (config, token scopes via a harmless self call, DB connectivity, webhook info)
 
-CI lints all workflows with `actionlint` and `zizmor` (static analysis for Actions, including template injection); both are pinned and their license and maintenance are checked when added in PR 1 follow up work. Exit codes: 0 success or quiet gate exit, 1 handled failure (alert sent), 2 configuration error, 4 write call watchdog fired.
+CI lints all workflows with `actionlint` and `zizmor` (static analysis for Actions, including template injection); both are pinned and their license and maintenance are checked when added in PR 1 follow up work. Exit codes: 0 success or quiet gate exit, 1 failure (of the run, or of telling the owner about it), 2 configuration error, 4 write call watchdog fired.
 
 ## 7. Failure modes
 
