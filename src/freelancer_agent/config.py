@@ -306,6 +306,10 @@ SecretName = Literal[
     "openai_api_key",
     "gemini_api_key",
     "database_url",
+    # Starts submit runs (Actions: the job's own GITHUB_TOKEN).
+    "github_token",
+    # The dead man switch: whoever knows it can fake a healthy agent.
+    "heartbeat_url",
     # Migrations only; the running application never reads it.
     "database_owner_url",
 ]

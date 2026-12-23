@@ -500,7 +500,7 @@ There is no tool that accepts text or a price together with a submit instruction
 * `python -m freelancer_agent.runner reconcile`
 * `python -m freelancer_agent.runner check` (config, token scopes via a harmless self call, DB connectivity, webhook info)
 
-CI lints all workflows with `actionlint` and `zizmor` (static analysis for Actions, including template injection); both are pinned and their license and maintenance are checked when added in PR 1 follow up work. Exit codes: 0 success or quiet gate exit, 1 handled failure (alert sent), 2 configuration error, 4 write call watchdog fired.
+CI lints all workflows with `actionlint` and `zizmor` (static analysis for Actions, including template injection); both are pinned and their license and maintenance are checked when added in PR 1 follow up work. Exit codes: 0 success or quiet gate exit, 1 failure (of the run, or of telling the owner about it), 2 configuration error, 4 write call watchdog fired.
 
 ## 7. Failure modes
 
@@ -594,7 +594,7 @@ Assets: Freelancer account (bids sent in the owner's name, reputation), tokens, 
 * **Metrics** (derived from `runs`, `llm_calls`, `drafts`; reported in the daily digest and queryable by SQL): projects seen, triaged, drafted; approval rate; reject reasons; approve to submit latency; LLM cost per run and per day; Freelancer API error rate; policy adjustments count; token rejections; rejected dispatcher identities; remaining bids; Actions minutes used this month across all workflows (read from the Actions API with `actions: read`, not only from `runs`).
 * **Traces:** a `trace_id` per project pipeline, written to logs, `llm_calls`, and `audit_log`. OpenTelemetry is deferred; the volume does not justify a collector.
 * **Alerts to Telegram:** run failure (workflow `if: failure()`), submit failure or `submit_unknown`, write call watchdog fired (exit code 4), Freelancer 401/403, LLM budget reached, caps reached, approval anomalies (an `approvals.github_run_id` with no matching run on `main`, or an update id missing from `telegram_updates`), a rejected dispatcher identity on `telegram-event.yml`, capped fetches, Actions minutes over 70 percent, and zero drafts for 48 hours during active days (silent breakage, for example expired skill ids).
-* **Dead man switch:** every successful hourly run pings a healthchecks.io style URL (to be confirmed free tier, see open questions) set to alert after 3 hours; this catches skipped cron and disabled workflows.
+* **Dead man switch:** every successful hourly run pings a healthchecks.io style URL (to be confirmed free tier, see open questions) set to alert after 3 hours; this catches skipped cron and disabled workflows. A run that ends at a closed gate does not ping, so the monitor must use a cron schedule of the active hours in their own timezone with a grace time of 3 hours; a plain 3 hour limit would raise a false alarm every night. While the agent is paused the monitor does alert, unless it is paused too.
 * **Digest:** one message per day: drafts, approvals, submissions, skips by reason, spend, remaining bids, minutes used.
 
 ## 10. Testing strategy
