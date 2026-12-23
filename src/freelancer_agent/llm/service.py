@@ -30,6 +30,7 @@ from freelancer_agent.config import (
     SecretSource,
     require_secret,
 )
+from freelancer_agent.domain.schedule import budget_day_start
 from freelancer_agent.llm import anthropic_adapter, gemini_adapter, openai_adapter
 from freelancer_agent.llm.policy import (
     MAX_ATTEMPTS,
@@ -300,7 +301,7 @@ class LLMService:
             )
 
     def _check_budget(self) -> None:
-        day_start = self._timing.clock().replace(hour=0, minute=0, second=0, microsecond=0)
+        day_start = budget_day_start(self._timing.clock())
         if self._recorder.llm_cost_since(day_start) >= self._budget:
             raise BudgetExceededError("daily_llm_budget")
         for allowance in self._allowances:

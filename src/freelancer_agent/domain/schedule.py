@@ -2,7 +2,7 @@
 
 Both follow the owner's wall clock in the configured timezone, not UTC: active
 hours keep cards from arriving at night, and the daily caps reset at the owner's
-midnight, also on the days the clock changes.
+midnight, also on the days the clock changes. Only the LLM budget resets at midnight UTC.
 """
 
 from __future__ import annotations
@@ -25,6 +25,13 @@ def local_day_start(now: datetime, config: AppConfig) -> datetime:
     # the current one on a day the clock changes.
     midnight = _local(now, config).replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
     return midnight.astimezone(UTC)
+
+
+def budget_day_start(now: datetime) -> datetime:
+    """The last midnight in UTC, when the daily LLM budget starts anew (spec 11.1)."""
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone aware")
+    return now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
 
 
 def _local(now: datetime, config: AppConfig) -> datetime:

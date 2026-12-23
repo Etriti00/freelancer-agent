@@ -152,7 +152,7 @@ def project_json(**changes: Any) -> dict[str, Any]:
 def self_json() -> dict[str, Any]:
     return {
         "id": 76352507,
-        "username": "etritneziri",
+        "username": "owner",
         "hourly_rate": 35.0,
         "membership_package": {
             "id": 1,

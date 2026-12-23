@@ -1,0 +1,273 @@
+"""One hourly run, from the gates to the report for the owner (spec 4.5).
+
+It settles what earlier runs left open, looks for new projects, turns the best into
+drafts and shows them to the owner. It never places a bid: an approved draft gets a
+submit run of its own (ADR 0007). Each step commits its work before the next begins,
+so a run that dies anywhere leaves nothing half done for the next one.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Final, Protocol
+
+from freelancer_agent.config import AppConfig
+from freelancer_agent.domain.schedule import budget_day_start, local_day_start, within_active_hours
+from freelancer_agent.domain.selection import BidBudget, drafting_slots
+from freelancer_agent.freelancer.client import FreelancerApiError
+from freelancer_agent.llm.service import LLMService
+from freelancer_agent.pipeline.cards import CardOutcome, CardResult, CardsService
+from freelancer_agent.pipeline.discover import (
+    AllowanceUnknownError,
+    BidAllowance,
+    DiscoveryReader,
+    SystemicFaultError,
+    bid_allowance,
+    discover,
+)
+from freelancer_agent.pipeline.propose import Proposer, ProposeReader
+from freelancer_agent.pipeline.reconcile import Reconciled, Reconciler, ReconcileReader
+from freelancer_agent.pipeline.settle import Proposed
+from freelancer_agent.store.repository import Repository, RunKind, RunSummary, StoreError
+from freelancer_agent.telegram.alerts import RunReport
+
+OK: Final = "ok"
+FAILED: Final = "failed"
+_BUDGET_REACHED: Final = "budget_reached"
+_TOKEN_REFUSED: Final = frozenset({"401", "403"})
+_NOT_SHOWN: Final = frozenset(
+    {CardResult.SEND_FAILED, CardResult.SEND_UNKNOWN, CardResult.STORE_FAILED}
+)
+_PACKAGE: Final = Path(__file__).parents[1]
+
+
+class HourlyReader(DiscoveryReader, ReconcileReader, ProposeReader, Protocol):
+    """What the run reads from Freelancer. There is no way to write."""
+
+
+@dataclass(frozen=True, slots=True)
+class HourlyParts:
+    repo: Repository
+    reader: HourlyReader
+    llm: LLMService
+    cards: CardsService
+    # Starts one submit run; None when it was started, else a short code.
+    start_submit: Callable[[str], str | None]
+    config: AppConfig
+
+
+@dataclass(slots=True)
+class _Progress:
+    """What the run has done so far, kept outside the steps so a failure can tell it."""
+
+    stage: str = "start"
+    settled: Reconciled = field(default_factory=Reconciled)
+    proposed: Proposed = field(default_factory=Proposed)
+    seen: int = 0
+    capped: bool = False
+    budget_reached: bool = False
+    allowance_unknown: bool = False
+    token_refused: bool = False
+    # What the other steps left for the next run.
+    faults: Counter[str] = field(default_factory=Counter[str])
+
+    def all_faults(self) -> Counter[str]:
+        return self.faults + Counter(self.settled.faults) + self.proposed.faults
+
+
+def gate_closed(repo: Repository, config: AppConfig, now: datetime) -> str | None:
+    """Why the run must not start now, or None."""
+    if repo.runtime_state().paused:
+        return "paused"
+    if not within_active_hours(now, config):
+        return "outside_active_hours"
+    return None
+
+
+def run_hourly(
+    parts: HourlyParts,
+    *,
+    now: datetime,
+    submits_allowed: bool,
+    github_run_id: int | None = None,
+    run_url: str | None = None,
+) -> RunReport:
+    """Do one run and record it. A failure is reported, never raised.
+
+    Only an error that left the database unable to record the run can leave its row
+    unfinished; the report still says what happened.
+    """
+    repo = parts.repo
+    progress = _Progress()
+    error: str | None = None
+    run_id: str | None = None
+    try:
+        run_id = repo.start_run(RunKind.HOURLY, github_run_id)
+        _steps(parts, progress, now, submits_allowed=submits_allowed)
+    except Exception as failure:  # the run's outer boundary
+        error = f"{progress.stage}:{_code(failure, progress)}"
+    if run_id is not None:
+        summary = RunSummary(
+            outcome=OK if error is None else FAILED,
+            capped=progress.capped,
+            projects_seen=progress.seen,
+            projects_triaged=progress.proposed.triaged,
+            drafts_created=len(progress.proposed.created),
+            llm_cost_usd_micros=progress.proposed.llm_cost_usd_micros,
+            error=error,
+        )
+        try:
+            repo.finish_run(run_id, summary)
+        except StoreError as failure:
+            error = error or f"finish:{_code(failure, progress)}"
+    return RunReport(
+        outcome=error or OK,
+        run_url=run_url,
+        unconfirmed_projects=tuple(progress.settled.unconfirmed),
+        faults=progress.all_faults(),
+        token_refused=progress.token_refused,
+        capped=progress.capped,
+        budget_reached=progress.budget_reached,
+        allowance_unknown=progress.allowance_unknown,
+    )
+
+
+def _steps(
+    parts: HourlyParts,
+    progress: _Progress,
+    now: datetime,
+    *,
+    submits_allowed: bool,
+) -> None:
+    repo, config = parts.repo, parts.config
+    progress.stage = "token"
+    _check_token(parts.reader)
+
+    progress.stage = "reconcile"
+    Reconciler(repo, parts.reader, parts.cards, parts.start_submit, config).run(
+        # Whatever the caller says, a dry run starts nothing.
+        submits_allowed=submits_allowed and not parts.cards.dry_run,
+        done=progress.settled,
+    )
+    _note_cards(progress, progress.settled.cards)
+
+    progress.stage = "allowance"
+    allowance = _allowance(parts, progress, now)
+
+    progress.stage = "discover"
+    try:
+        found = discover(parts.reader, repo, config, allowance.already_bid, now)
+    except SystemicFaultError as error:
+        # The codes are the only clue to what changed.
+        progress.seen, progress.capped = error.seen, error.capped
+        progress.faults.update(error.faults)
+        raise
+    progress.seen, progress.capped = found.seen, found.capped
+    progress.faults.update(found.faults)
+    if found.watermark is not None:
+        # Safe before drafting: every candidate is stored, and what stays undecided
+        # is found there again.
+        repo.advance_watermark(found.watermark)
+
+    progress.stage = "draft"
+    budget = BidBudget(
+        remaining_bids=allowance.remaining,
+        drafts_pending=repo.drafts_pending(),
+        drafted_today=repo.drafts_created_since(local_day_start(now, config)),
+    )
+    Proposer(repo, parts.reader, parts.llm, config).run(
+        found.candidates,
+        allowance.already_bid,
+        slots=drafting_slots(budget, config.caps),
+        now=now,
+        done=progress.proposed,
+    )
+    # Told once a day, not every hour until midnight.
+    progress.budget_reached = progress.proposed.budget_reached and not repo.recorded_since(
+        _BUDGET_REACHED, budget_day_start(now), _budget_day(now)
+    )
+
+    progress.stage = "cards"
+    if progress.proposed.created:
+        _note_cards(progress, parts.cards.show_pending())
+
+
+def note_told(repo: Repository, report: RunReport, *, started: datetime) -> None:
+    """Remember what the owner needs to hear only once a day.
+
+    Called after the alert was delivered: if that failed, the next run tells it again.
+    It is noted for the day the run started in, however late it is written down.
+    """
+    if report.budget_reached:
+        repo.record_audit(_BUDGET_REACHED, details=_budget_day(started))
+
+
+def _budget_day(moment: datetime) -> dict[str, object]:
+    return {"day": budget_day_start(moment).date().isoformat()}
+
+
+def _check_token(reader: HourlyReader) -> None:
+    """Stop before anything is decided or started if Freelancer refuses the token.
+
+    Any other failure is left to the steps, which know what they can do without.
+    """
+    try:
+        reader.get_self()
+    except FreelancerApiError as error:
+        if error.code in _TOKEN_REFUSED:
+            raise
+
+
+def _allowance(parts: HourlyParts, progress: _Progress, now: datetime) -> BidAllowance:
+    """The bids left, or none when they cannot be read: then nothing is drafted."""
+    try:
+        return bid_allowance(parts.reader, parts.config, now)
+    except AllowanceUnknownError:
+        pass
+    except FreelancerApiError as error:
+        if error.code in _TOKEN_REFUSED:
+            raise
+        progress.faults[f"allowance:{error.code}"] += 1
+    progress.allowance_unknown = True
+    return BidAllowance(0, frozenset())
+
+
+def _note_cards(progress: _Progress, outcomes: Iterable[CardOutcome]) -> None:
+    for outcome in outcomes:
+        if outcome.result in _NOT_SHOWN:
+            progress.faults[f"card:{outcome.result}:{outcome.detail or 'unknown'}"] += 1
+        if outcome.notice_error is not None:
+            progress.faults[f"notice:{outcome.notice_error}"] += 1
+
+
+def _code(error: Exception, progress: _Progress) -> str:
+    if isinstance(error, FreelancerApiError) and error.code in _TOKEN_REFUSED:
+        progress.token_refused = True
+    return error_code(error)
+
+
+def error_code(error: Exception) -> str:
+    """What failed, as a code. An unexpected error shows where, never what it says."""
+    if isinstance(error, FreelancerApiError):
+        return f"freelancer:{error.code}"
+    if isinstance(error, StoreError):
+        return f"store:{error.sqlstate or 'connection'}"
+    if isinstance(error, SystemicFaultError):
+        return "most_projects_refused"
+    return f"{type(error).__name__}:{_place(error)}"[:90]
+
+
+def _place(error: Exception) -> str:
+    """The innermost line of this package the error passed through."""
+    place = "unknown"
+    trace = error.__traceback__
+    while trace is not None:
+        path = Path(trace.tb_frame.f_code.co_filename)
+        if path.is_relative_to(_PACKAGE):
+            place = f"{path.stem}:{trace.tb_lineno}"
+        trace = trace.tb_next
+    return place

@@ -1070,6 +1070,27 @@ class Repository:
 
         return self._run("replace card tokens", work)
 
+    def drop_card_tokens(self, draft_id: str, rev: int) -> bool:
+        """Invalidate the draft's unused tokens without new ones, for a dry run's card;
+        False if it stopped waiting on ``rev``. Same lock order as above."""
+
+        def work() -> bool:
+            row = self._db.execute(
+                "SELECT 1 FROM drafts WHERE id = %s AND status = 'awaiting_approval'"
+                " AND current_rev = %s AND expires_at > clock_timestamp() FOR NO KEY UPDATE",
+                (draft_id, rev),
+            ).fetchone()
+            if row is None:
+                return False
+            self._db.execute(
+                "UPDATE approval_tokens SET used_at = now()"
+                " WHERE draft_id = %s AND used_at IS NULL",
+                (draft_id,),
+            )
+            return True
+
+        return self._run("drop card tokens", work)
+
     def record_card_message(self, draft_id: str, rev: int, chat_id: int, message_id: int) -> bool:
         """Store the message a fresh card for ``rev`` was sent as. Runner only.
 
@@ -1126,8 +1147,9 @@ class Repository:
         return self._run("refuse card", work)
 
     def drafts_needing_cards(self, limit: int) -> list[str]:
-        """Waiting bid drafts whose card is missing or has no usable button: the runner's
-        drafts first, so that laptop drafts cannot hold them up, then oldest first.
+        """Waiting bid drafts whose card is missing or has no usable button: those without
+        a message first, since every dry run finds the others again; then the runner's,
+        so that laptop drafts cannot hold them up; then oldest first.
 
         A draft needs a card when no message was recorded (a failed or unknown
         send, or an MCP draft), or when no unused, unexpired token is left for
@@ -1151,7 +1173,8 @@ class Repository:
                 "   SELECT 1 FROM approval_tokens t WHERE t.draft_id = d.id"
                 "   AND t.rev = d.current_rev AND t.used_at IS NULL"
                 "   AND t.expires_at > clock_timestamp()))"
-                " ORDER BY d.source = 'mcp', d.created_at, d.id LIMIT %s",
+                " ORDER BY d.telegram_message_id IS NOT NULL, d.source = 'mcp',"
+                " d.created_at, d.id LIMIT %s",
                 (limit,),
             ).fetchall(),
         )
@@ -1410,6 +1433,20 @@ class Repository:
             ).fetchall(),
         )
         return [(row[0], row[1]) for row in rows]
+
+    def recorded_since(self, event: str, since: datetime, details: dict[str, object]) -> bool:
+        """Whether the runner recorded this event with these details, about no draft,
+        since then."""
+        _require_aware(since, "since")
+        row = self._run(
+            "look for an audit event",
+            lambda: self._db.execute(
+                "SELECT 1 FROM audit_log WHERE draft_id IS NULL AND at >= %s"
+                " AND event = %s AND actor = 'runner' AND details @> %s::jsonb LIMIT 1",
+                (since, event, json.dumps(details)),
+            ).fetchone(),
+        )
+        return row is not None
 
     # Runtime state and runs ------------------------------------------------
 
