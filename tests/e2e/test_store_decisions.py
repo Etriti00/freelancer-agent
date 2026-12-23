@@ -158,6 +158,8 @@ def test_an_outdated_card_decides_nothing(
     assert (done.result, done.draft_id) == (TapResult.OUTDATED, draft_id)
     assert rows(db, "SELECT status, current_rev FROM drafts") == before
     assert rows(db, "SELECT 1 FROM approvals UNION ALL SELECT 1 FROM pending_prompts") == []
+    noted = "SELECT event, draft_id::text FROM audit_log WHERE event LIKE 'tap%'"
+    assert rows(db, noted) == [("tap_outdated", draft_id)]
 
 
 def command(db: Conn, action: str, digest: str) -> str:
@@ -180,6 +182,12 @@ def test_pause_and_resume_work_once_each(db: Conn, repo: DecisionRepository) -> 
     assert rows(db, state) == [(False, None)]
     assert repo.apply_tap(tap(pause, 3)).result == TapResult.OUTDATED
     assert rows(db, state) == [(False, None)]
+    noted = "SELECT actor, event FROM audit_log WHERE event LIKE 'tap%' ORDER BY id"
+    assert rows(db, noted) == [
+        ("owner", "tap_paused"),
+        ("owner", "tap_resumed"),
+        ("owner", "tap_outdated"),
+    ]
 
 
 def test_a_failure_takes_everything_back(db: Conn, repo: DecisionRepository) -> None:
