@@ -730,19 +730,14 @@ class Repository:
         )
         return [row[0] for row in rows]
 
-    def clients_behind(
-        self, project_ids: Collection[int], reasons: Collection[str], since: datetime
-    ) -> set[int]:
-        """The clients of these projects, and of those seen since then that were
-        skipped for one of ``reasons``."""
-        _require_aware(since, "since")
+    def clients_of(self, project_ids: Collection[int]) -> set[int]:
+        """The clients of these projects, as far as they are known."""
         rows = self._run(
-            "list clients behind",
+            "list clients",
             lambda: self._db.execute(
-                "SELECT client_id FROM projects WHERE id = ANY(%s) AND client_id IS NOT NULL"
-                " UNION SELECT client_id FROM projects WHERE first_seen_at >= %s"
-                " AND skip_reason = ANY(%s) AND client_id IS NOT NULL",
-                (list(project_ids), since, list(reasons)),
+                "SELECT DISTINCT client_id FROM projects WHERE id = ANY(%s)"
+                " AND client_id IS NOT NULL",
+                (list(project_ids),),
             ).fetchall(),
         )
         return {row[0] for row in rows}

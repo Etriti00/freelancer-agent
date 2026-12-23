@@ -816,22 +816,38 @@ class TestBait:
             stage.run(stage.store(*(item(start + n, **fresh) for n in range(8))), slots=1, now=now)
             assert stage.asked(ANALYST) - before == {1: 8, 11: 5, 21: 3}[start]
 
-    @pytest.mark.parametrize("failure", ["refused", "rejected"])
+    @pytest.mark.parametrize("failure", ["refused", "rejected", "edited"])
     def test_a_client_whose_post_wasted_a_draft_comes_last(
         self, stage: Stage, failure: str
     ) -> None:
         now = datetime.now(UTC)
         fresh = {"time_submitted": int(now.timestamp())}
+        found = stage.store(item(1, owner_id=1001, **fresh))
         if failure == "refused":
             good = Reply(body=message(value(), model=ANALYST))
             stage.claude.reply(ANALYST, refusal(ANALYST), good)
-        else:
+        elif failure == "rejected":
             stage.gemini.reply(CRITIC, review("revise"), review("revise"), review())
-        stage.run(stage.store(item(1, owner_id=1001, **fresh)), now=now)
+        else:
+            edited = item(1, owner_id=1001, description="Something else.", **fresh)
+            stage.api.success(path(1), edited)
+            stage.claude.text(TRIAGE, rating(), rating(5), rating())
+        assert stage.run(found, now=now).created == []
         new = item(2, owner_id=1001, bid_stats={"bid_count": 0}, **fresh)
         stage.api.success(client_path(2), client_json(id=1001, username="c1001"))
         stage.run(stage.store(new, item(3, **fresh)), slots=1, now=now)
         assert (stage.decisions()[2][0], stage.decisions()[3][0]) == ("new", "drafted")
+
+    def test_a_client_whose_post_cost_nothing_keeps_its_place(self, stage: Stage) -> None:
+        now = datetime.now(UTC)
+        fresh = {"time_submitted": int(now.timestamp())}
+        found = stage.store(item(1, owner_id=1001, **fresh))
+        stage.api.success(path(1), item(1, owner_id=1001, bid_stats={"bid_count": 41}, **fresh))
+        stage.run(found, now=now)
+        new = item(2, owner_id=1001, bid_stats={"bid_count": 0}, **fresh)
+        stage.api.success(client_path(2), client_json(id=1001, username="c1001"))
+        stage.run(stage.store(new, item(3, **fresh)), slots=1, now=now)
+        assert stage.decisions()[2][0] == "drafted"
 
     def test_one_client_cannot_fill_a_run(self, stage: Stage) -> None:
         flood = [item(n, hours=0.1, owner_id=1001) for n in range(1, 11)]

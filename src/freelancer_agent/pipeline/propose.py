@@ -78,15 +78,17 @@ LAST_CALL_S: Final = 900.0
 # Drafting attempts without a single client country that point to a changed API.
 _MIN_NO_COUNTRY: Final = 2
 _MICROS: Final = 1_000_000
-# Reasons for skipping a project that cost whole drafts.
-_WASTED: Final = (SkipReason.PROPOSAL_REJECTED.value, SkipReason.MODEL_FAILED.value)
 # Audit events: how a project was rated, what the review said, each failure that the
-# project itself caused, and a draft the time limit ended, which may be either's fault.
+# project itself caused, a draft the time limit ended, which may be either's fault, and
+# a paid attempt that ended in a decision against the project.
 TRIAGED: Final = "project_triaged"
 REVIEWED: Final = "proposal_reviewed"
 TRIAGE_FAILED: Final = "triage_failed"
 DRAFT_FAILED: Final = "draft_failed"
 DRAFT_CUT_OFF: Final = "draft_cut_off"
+DRAFT_WASTED: Final = "draft_wasted"
+# Those that count toward giving a project up.
+_FAILURES: Final = (TRIAGE_FAILED, DRAFT_FAILED)
 
 
 class ProposeReader(ProjectReader, Protocol):
@@ -126,10 +128,10 @@ class _Run:
     already_bid: Collection[int]
     # How often each project made the models fail lately, this run included.
     failures: Counter[int]
-    # Projects that failed or were cut off in earlier runs; they come last.
+    # Projects that cost a draft in earlier runs and got none; they come last.
     behind: frozenset[int]
-    # Their clients, and those whose proposals were given up: they come last too, or a
-    # few accounts with one new post an hour could use up every run.
+    # Their clients come last too, or a few accounts with one new post an hour could use
+    # up every run.
     clients_behind: Collection[int]
     # Drafts that failed that way in the last day, whatever the project.
     failed_drafts: int
@@ -170,7 +172,7 @@ class Proposer:
         started = self._clock()
         allowance = Allowance(self._run_budget, lambda: self._late(started, LAST_CALL_S))
         events = self._repo.runner_events(
-            [TRIAGE_FAILED, DRAFT_FAILED, DRAFT_CUT_OFF], now - RETRY_WINDOW
+            [*_FAILURES, DRAFT_CUT_OFF, DRAFT_WASTED], now - RETRY_WINDOW
         )
         behind = frozenset(project_id for _, project_id in events)
         run = _Run(
@@ -181,9 +183,9 @@ class Proposer:
             llm=self._llm.within(allowance),
             allowance=allowance,
             already_bid=already_bid,
-            failures=Counter(p for event, p in events if event != DRAFT_CUT_OFF),
+            failures=Counter(p for event, p in events if event in _FAILURES),
             behind=behind,
-            clients_behind=self._repo.clients_behind(behind, _WASTED, now - RETRY_WINDOW),
+            clients_behind=self._repo.clients_of(behind),
             failed_drafts=sum(event == DRAFT_FAILED for event, _ in events),
         )
         projects = Waiting(self._repo, self._reader, self._config, done).choose(
@@ -294,8 +296,13 @@ class Proposer:
         # What this project alone uses, to tell whether it is what costs so much.
         own = Allowance(self._run_budget)
         tries.attempts += 1
+        before = len(done.created)
         try:
             self._draft(run, run.llm.within(own), rated)
+            if own.calls and len(done.created) == before:
+                self._repo.record_audit(
+                    DRAFT_WASTED, project_id=project_id, trace_id=rated.trace_id
+                )
             tries.failures = 0
         except BudgetExceededError:
             done.budget_reached = True
