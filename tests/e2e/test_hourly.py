@@ -176,7 +176,8 @@ class TestCrash:
             world.cut_connection()
 
         world.before_read = cut
-        assert world.run().outcome == "draft:store:connection"
+        # Linux still reads the server's last words (57P01), Windows sees the connection drop.
+        assert world.run().outcome in {"draft:store:connection", "draft:store:57P01"}
         world.before_read = lambda _: None
         assert world.run().outcome == "ok"
         assert world.projects() == {1: "drafted"}
