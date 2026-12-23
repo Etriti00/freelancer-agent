@@ -3,7 +3,9 @@ what goes wrong in between: repeated events, a killed job, Telegram down, odd te
 
 from __future__ import annotations
 
+import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -17,6 +19,8 @@ from tests.fixtures.telegram_stub import TelegramReply
 __all__ = ["config", "server", "world"]
 
 UNCLEAR = TelegramReply(status=502, raw=b"<html>Bad Gateway")
+# How a killed process ends; no job ends like that by itself, except on Windows.
+KILLED = 1 if sys.platform == "win32" else -signal.SIGKILL
 HANGS = TelegramReply(status=502, raw=b"", delay_s=3)
 
 
@@ -57,7 +61,7 @@ def kill_while_telegram_works(world: World, config: Path, sent: str, method: str
     finally:
         process.kill()
         process.communicate()
-    assert process.returncode != 0
+    assert process.returncode == KILLED
     world.telegram.queue(method)
 
 
@@ -144,10 +148,19 @@ def test_a_text_is_refused_or_kept_to_the_letter(world: World, config: Path) -> 
 def test_an_answer_delivered_twice_at_once_counts_once(world: World, config: Path) -> None:
     ask(world, config, first_card(world, config), "Edit text")
     sent = answer(PROPOSAL + " I can start today.", 510)
-    jobs: list[subprocess.Popen[str]] = [
-        world.start("telegram_event", config, **settings(world, sent)) for _ in range(2)
-    ]
+    jobs: list[subprocess.Popen[str]] = []
     try:
+        with world.admin.transaction():
+            world.admin.execute("SELECT 1 FROM drafts FOR UPDATE")
+            for _ in range(2):
+                jobs.append(world.start("telegram_event", config, **settings(world, sent)))
+            deadline = time.monotonic() + 60
+            # Both have read the open question and wait for the draft.
+            while world.rows("SELECT count(DISTINCT pid) FROM pg_locks WHERE NOT granted") != [
+                (2,)
+            ]:
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
         printed = [job.communicate(timeout=100)[0] for job in jobs]
     finally:
         for job in jobs:
