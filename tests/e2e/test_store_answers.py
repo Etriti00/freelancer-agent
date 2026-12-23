@@ -250,16 +250,22 @@ def test_a_prompt_that_was_never_sent_brings_the_card_back(
 
 
 LEFT_BEHIND = [
-    "UPDATE pending_prompts SET expires_at = now() - interval '1 second'",
+    (
+        "UPDATE pending_prompts SET expires_at = now() - interval '1 second'",
+        AnswerResult.OUTDATED,
+    ),
     # The job that asked died before it stored the message.
-    "UPDATE pending_prompts SET prompt_message_id = NULL,"
-    " created_at = now() - interval '11 minutes'",
+    (
+        "UPDATE pending_prompts SET prompt_message_id = NULL,"
+        " created_at = now() - interval '11 minutes'",
+        AnswerResult.NO_PROMPT,
+    ),
 ]
 
 
-@pytest.mark.parametrize("change", LEFT_BEHIND)
+@pytest.mark.parametrize(("change", "late"), LEFT_BEHIND)
 def test_a_question_left_behind_brings_its_button_back(
-    db: Conn, repo: DecisionRepository, change: LiteralString
+    db: Conn, repo: DecisionRepository, change: LiteralString, late: AnswerResult
 ) -> None:
     draft_id, _ = prompt(db, repo)
     as_owner(
@@ -276,20 +282,29 @@ def test_a_question_left_behind_brings_its_button_back(
     as_owner(db, "UPDATE drafts SET telegram_message_id = 7")
     assert (unused(db), rows(db, OPEN)) == (4, [(0,)])
     assert repo.drafts_needing_cards(5) == []
-    assert repo.apply_answer(answer(), edit("200")).result in {
-        AnswerResult.OUTDATED,
-        AnswerResult.NO_PROMPT,
-    }
+    assert repo.apply_answer(answer(), edit("200")).result == late
+    assert rows(db, STATE) == [("awaiting_approval", 1)]
 
 
 @pytest.mark.parametrize(
-    "change", ["SELECT 1", "UPDATE pending_prompts SET prompt_message_id = NULL"]
+    "change",
+    [
+        "UPDATE pending_prompts SET created_at = now() - interval '59 minutes'",
+        # The job that asks is still at it.
+        "UPDATE pending_prompts SET prompt_message_id = NULL",
+    ],
 )
 def test_a_new_card_keeps_a_question_that_can_still_be_answered(
     db: Conn, repo: DecisionRepository, change: LiteralString
 ) -> None:
     draft_id, _ = prompt(db, repo)
+    as_owner(
+        db,
+        "UPDATE drafts SET telegram_chat_id = 42, telegram_message_id = 7;"
+        " UPDATE projects SET title = 'Scraper'",
+    )
     as_owner(db, change)
+    assert repo.drafts_needing_cards(5) == []
     fresh = [(action.value, digest) for action, digest in mint_token_set().hashes.items()]
     repo.replace_card_tokens(draft_id, 1, HASH, fresh)
     assert rows(db, OPEN) == [(1,)]
