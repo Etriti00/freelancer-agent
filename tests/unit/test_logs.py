@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import warnings
 from collections.abc import Iterator
 from io import StringIO
 from typing import Any
@@ -11,6 +12,7 @@ from typing import Any
 import pytest
 
 from freelancer_agent.runner.logs import configure_logging, log
+from tests.fixtures.logs import logging_restored
 
 LOGGER = logging.getLogger("tests.logs")
 PRIVATE_URL = "https://api.telegram.org/bot123:PRIVATE/sendMessage"
@@ -18,13 +20,10 @@ PRIVATE_URL = "https://api.telegram.org/bot123:PRIVATE/sendMessage"
 
 @pytest.fixture
 def out() -> Iterator[StringIO]:
-    root = logging.getLogger()
-    handlers, level = list(root.handlers), root.level
     stream = StringIO()
-    configure_logging(stream)
-    yield stream
-    root.handlers = handlers
-    root.setLevel(level)
+    with logging_restored():
+        configure_logging(stream)
+        yield stream
 
 
 def lines(out: StringIO) -> list[dict[str, Any]]:
@@ -106,6 +105,40 @@ def test_the_free_text_of_a_library_is_not_written(out: StringIO) -> None:
     (line,) = lines(out)
     assert (line["component"], line["event"]) == ("some.library", "unstructured")
     assert "PRIVATE" not in out.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("text", "arguments"),
+    [("%s", ("private",)), ("sent %d", (PRIVATE_URL,)), ("sent", (PRIVATE_URL,))],
+)
+def test_the_arguments_of_a_library_are_not_written(
+    out: StringIO, capsys: pytest.CaptureFixture[str], text: str, arguments: tuple[str, ...]
+) -> None:
+    logging.getLogger("some.library").warning(text, *arguments)
+    assert [line["event"] for line in lines(out)] == ["unstructured"]
+    assert capsys.readouterr() == ("", "")
+
+
+def test_a_log_that_cannot_be_written_prints_nothing_instead(
+    out: StringIO, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out.close()
+    logging.getLogger("some.library").warning("POST %s failed", PRIVATE_URL)
+    assert capsys.readouterr() == ("", "")
+
+
+def test_a_warning_is_a_log_line_without_its_text(
+    out: StringIO, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        logging.captureWarnings(False)
+        configure_logging(out)  # Again, since pytest replaces what shows warnings.
+        warnings.warn(PRIVATE_URL, stacklevel=1)
+    (line,) = lines(out)
+    assert (line["component"], line["event"]) == ("py.warnings", "unstructured")
+    assert "PRIVATE" not in out.getvalue()
+    assert capsys.readouterr() == ("", "")
 
 
 @pytest.mark.parametrize("name", ["httpx2", "httpcore2", "urllib3"])

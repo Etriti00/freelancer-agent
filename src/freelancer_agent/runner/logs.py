@@ -2,8 +2,8 @@
 
 A log line holds codes, ids and counts. Free text from clients or models and the
 messages of exceptions can carry personal data or secrets, so they are left out:
-an exception shows as its class name only, and a message that is no short code, as
-libraries write them, shows as ``unstructured`` with its logger and level.
+an exception shows as its class name only, and a message that has arguments or is no
+short code, as libraries write them, shows as ``unstructured`` with its logger and level.
 """
 
 from __future__ import annotations
@@ -27,7 +27,9 @@ _QUIET_LOGGERS = ("httpx2", "httpcore2", "urllib3")
 class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         moment = datetime.fromtimestamp(record.created, UTC).isoformat(timespec="milliseconds")
-        event = record.getMessage()
+        # Never filled in: an argument could be a secret that looks like a code, and one
+        # that does not fit would make Python print them all.
+        event = "" if record.args else str(record.msg)
         line: dict[str, object] = {
             "timestamp": moment.replace("+00:00", "Z"),
             "level": record.levelname.lower(),
@@ -54,6 +56,8 @@ def configure_logging(stream: TextIO | None = None, *, level: int = logging.INFO
     root = logging.getLogger()
     root.handlers = [handler]
     root.setLevel(level)
+    logging.raiseExceptions = False  # Else a failed write prints the message as it is.
+    logging.captureWarnings(True)  # Else they go to stderr as free text.
     for name in _QUIET_LOGGERS:
         logging.getLogger(name).setLevel(logging.WARNING)
 

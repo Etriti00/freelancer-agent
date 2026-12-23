@@ -4,12 +4,12 @@ the environment, the shipped config, and only stub servers and PostgreSQL around
 from __future__ import annotations
 
 import json
-import logging
 import os
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import keyring
 import pytest
@@ -21,7 +21,8 @@ from tests.e2e.test_pipeline_propose import ANALYST, CRITIC, GENERATOR, TRIAGE, 
 from tests.fixtures.drafts import insert_open_draft
 from tests.fixtures.freelancer_stub import project_json, self_json
 from tests.fixtures.hourly_world import DOWN, SEARCH, SELF, World, events, server, world
-from tests.fixtures.llm_stub import Reply, message
+from tests.fixtures.llm_stub import Reply, api_error, message
+from tests.fixtures.logs import logging_restored
 from tests.fixtures.telegram_stub import TelegramReply
 
 __all__ = ["server", "world"]
@@ -84,17 +85,15 @@ def inside(
             for name, value in settings.items():
                 patch.setenv(name, value)
             patch.setattr(keyring, "get_password", no_secret)
-            root = logging.getLogger()
-            patch.setattr(root, "handlers", root.handlers)
-            patch.setattr(root, "level", root.level)
-            code = main([command], settings)
+            with logging_restored():
+                code = main([command], settings)
         captured = capsys.readouterr()
         return code, captured.out + captured.err
 
     return run
 
 
-@pytest.mark.parametrize("value", [None, "", "1", "True", "false"])
+@pytest.mark.parametrize("value", [None, "", "false"])
 def test_nothing_happens_unless_the_agent_is_enabled(
     world: World, inside: Inside, value: str | None
 ) -> None:
@@ -114,7 +113,13 @@ def test_a_pause_is_a_quiet_success_without_a_ping(world: World, inside: Inside)
 
 @pytest.mark.parametrize(
     ("dry_run", "submit", "started"),
-    [("false", "true", 1), (None, "true", 0), ("no", "true", 0), ("false", None, 0)],
+    [
+        ("false", "true", 1),
+        (None, "true", 0),
+        ("", "true", 0),
+        ("true", "true", 0),
+        ("false", None, 0),
+    ],
 )
 def test_a_submit_is_started_only_with_every_switch_on(
     world: World, inside: Inside, dry_run: str | None, submit: str | None, started: int
@@ -165,7 +170,7 @@ def test_an_alert_that_was_not_delivered_fails_the_run(
     refused = TelegramReply(status=403, body={"ok": False, "error_code": 403})
     world.telegram.queue("sendMessage", refused)
     code, _ = inside()
-    assert (code, config.with_name("github_output").exists()) == (1, False)
+    assert (code, config.with_name("github_output").read_text(encoding="utf-8")) == (1, "")
 
 
 def test_a_good_run_fails_when_the_owner_could_not_be_told_something(
@@ -201,7 +206,77 @@ def test_the_budget_alert_counts_as_told_only_when_it_arrived(
     assert sum("Daily LLM budget reached" in card["text"] for card in world.cards()) == 2
 
 
+def test_the_budget_alert_is_sent_once_even_if_that_cannot_be_noted(
+    world: World, inside: Inside, config: Path
+) -> None:
+    world.post(1, 2)
+    raw = yaml.safe_load(config.read_text(encoding="utf-8"))
+    raw["caps"] |= {"daily_llm_budget_usd": 0.01, "run_llm_budget_usd": 0.01}
+    config.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    dear = Reply(body=message(rating(), model=TRIAGE, usage=(200_000, 200)))
+    world.claude.reply(TRIAGE, dear)
+    world.admin.execute(
+        "CREATE FUNCTION refuse_note() RETURNS trigger LANGUAGE plpgsql AS"
+        " $$ BEGIN RAISE EXCEPTION 'no'; END $$"
+    )
+    world.admin.execute(
+        "CREATE TRIGGER refuse_note BEFORE INSERT ON audit_log FOR EACH ROW"
+        " WHEN (NEW.event = 'budget_reached') EXECUTE FUNCTION refuse_note()"
+    )
+    try:
+        code, printed = inside()
+    finally:
+        world.admin.execute("DROP FUNCTION refuse_note CASCADE")
+    names = [event["event"] for event in events(printed)]
+    assert (code, "not_remembered" in names) == (0, True)
+    assert len(world.cards()) == 1
+
+
+def test_a_missed_ping_is_no_failed_run(world: World, inside: Inside) -> None:
+    world.post()
+    code, printed = inside(FA_HEARTBEAT_URL="http://127.0.0.1:9/ping")
+    assert (code, world.cards()) == (0, [])
+    assert "heartbeat_missed" in [event["event"] for event in events(printed)]
+
+
+def test_what_is_left_for_the_next_run_is_logged(world: World, inside: Inside) -> None:
+    world.post(1, 2)
+    world.claude.reply(TRIAGE, api_error(401, "authentication_error"))
+    code, printed = inside()
+    left = {"event": "left_for_next_run", "code": "llm:unavailable:http_404", "times": 2}
+    assert (code, left in events(printed)) == (0, True)
+
+
+def test_the_second_command_fails_when_the_owner_could_not_be_told(
+    world: World, inside: Inside
+) -> None:
+    refused = TelegramReply(status=403, body={"ok": False, "error_code": 403})
+    world.telegram.queue("sendMessage", refused)
+    code, printed = inside("failed")
+    assert (code, events(printed)) == (1, [{"event": "alert_not_sent", "code": "api_403"}])
+
+
+def test_an_alert_counts_as_sent_even_if_the_workflow_cannot_be_told(
+    world: World, inside: Inside
+) -> None:
+    code, printed = inside("failed", GITHUB_OUTPUT=".")
+    assert (code, events(printed)) == (0, [{"event": "output_not_written"}])
+    assert len(world.cards()) == 1
+
+
 def test_a_killed_run_is_reported_by_the_second_command(world: World, config: Path) -> None:
+    world.post(1)
+    world.claude.reply(TRIAGE, Reply(body=message(rating(), model=TRIAGE), delay_s=6.0))
+    process = world.start("hourly", config)
+    deadline = time.monotonic() + 60
+    while not world.claude.requests_for(TRIAGE):
+        assert process.poll() is None
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    process.kill()
+    process.communicate()
+    assert config.with_name("github_output").read_text(encoding="utf-8") == ""
+    assert world.cards() == []
     # Whatever else is missing or broken may be why the run died.
     done = world.command("failed", config, FA_DATABASE_URL=None, FA_CONFIG="missing.yaml")
     assert done.code == 0
@@ -220,6 +295,11 @@ def test_a_killed_run_is_reported_by_the_second_command(world: World, config: Pa
         ("FA_LOCAL_ENDPOINTS", '{"other": "http://127.0.0.1:1"}'),
         ("FA_LOCAL_ENDPOINTS", "[]"),
         ("FA_LOCAL_ENDPOINTS", "{"),
+        ("AGENT_ENABLED", "True"),
+        ("AGENT_ENABLED", "1"),
+        ("DRY_RUN", "no"),
+        ("SUBMIT_ENABLED", "TRUE"),
+        ("GITHUB_OUTPUT", "."),
     ],
 )
 def test_a_bad_setting_stops_the_run_before_it_starts(
@@ -237,6 +317,29 @@ def test_a_live_run_needs_what_a_dry_run_can_do_without(
     world.post()
     assert inside(**{name: None})[0] == 0
     assert inside(DRY_RUN="false", SUBMIT_ENABLED="true", **{name: None})[0] == 2
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [(KeyboardInterrupt("secret"), "cancelled"), (RuntimeError("secret"), "command_failed")],
+)
+def test_what_ends_the_command_shows_as_a_code_and_no_traceback(
+    capsys: pytest.CaptureFixture[str], error: BaseException, expected: str
+) -> None:
+    class Broken(dict[str, str]):
+        def get(self, *_: object) -> NoReturn:
+            raise error
+
+    with logging_restored():
+        try:
+            code = main(["hourly"], Broken())
+        except KeyboardInterrupt:  # It would end the whole test run.
+            pytest.fail("the interrupt left the command")
+    assert code == 1
+    captured = capsys.readouterr()
+    printed = captured.out + captured.err
+    assert [event["event"] for event in events(printed)] == [expected]
+    assert "secret" not in printed
 
 
 def test_an_unknown_command_is_refused(world: World, inside: Inside) -> None:
