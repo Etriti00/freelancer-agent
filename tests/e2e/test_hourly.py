@@ -263,10 +263,7 @@ class TestOutages:
             " GRANT SELECT (id, finished_at) ON runs TO fa_drafter"
         )
         world.post(1)
-        try:
-            assert world.run().outcome == "look_back:store:42501"
-        finally:  # The tests of this file share the server.
-            world.admin.execute("GRANT SELECT ON runs TO fa_drafter")
+        assert world.run().outcome == "look_back:store:42501"
         assert len(world.cards()) == 1
 
     def test_a_stall_and_a_used_up_budget_are_each_told_once(self, world: World) -> None:
