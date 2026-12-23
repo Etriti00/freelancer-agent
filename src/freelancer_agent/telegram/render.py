@@ -33,6 +33,9 @@ MAX_MESSAGE_UNITS = 4096
 ELLIPSIS = "\u2026"
 END_MARKER = "--- End of proposal ---"
 NOT_ANALYSED = "not analysed"
+TEST_NOTICE = "TEST RUN: these buttons do nothing"
+# Starts with no CALLBACK_PREFIX, so nothing can take it for an approval token.
+_TEST_CALLBACK = "test"
 
 
 class StatusNote(StrEnum):
@@ -122,6 +125,8 @@ class CardView:
     rev: int
     text: str
     note: StatusNote | None = None
+    # A dry run: the card says so, and its buttons carry no token.
+    test: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,6 +226,8 @@ def _lines(view: CardView) -> list[_Line]:
         _Line(_codes("Check warnings", view.warnings)),
         _Line("Why this price: ", view.price_rationale, _RATIONALE),
     ]
+    if view.test:
+        lines.insert(0, _Line(TEST_NOTICE))
     if view.note is not None:
         lines.append(_Line(f"Status: {view.note.value}"))
     return lines
@@ -281,6 +288,13 @@ def _buttons(tokens: dict[Action, str] | None) -> tuple[tuple[tuple[str, str], .
             buttons.append((BUTTON_LABELS[action], data))
         rows.append(tuple(buttons))
     return tuple(rows)
+
+
+def inert_buttons() -> tuple[tuple[tuple[str, str], ...], ...]:
+    """The usual buttons, none of which decides anything."""
+    return tuple(
+        tuple((BUTTON_LABELS[action], _TEST_CALLBACK) for action in row) for row in BUTTON_ROWS
+    )
 
 
 def _money(amount: Decimal) -> str:

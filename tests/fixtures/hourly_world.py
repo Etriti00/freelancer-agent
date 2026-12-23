@@ -23,11 +23,7 @@ from freelancer_agent.llm.gemini_adapter import GeminiAdapter
 from freelancer_agent.llm.service import RoleModel
 from freelancer_agent.llm.types import Role
 from freelancer_agent.pipeline.cards import CardsService
-from freelancer_agent.runner.hourly import (
-    HourlyParts,
-    InertSender,
-    run_hourly,
-)
+from freelancer_agent.runner.hourly import HourlyParts, note_told, run_hourly
 from freelancer_agent.store.connection import connect
 from freelancer_agent.store.migrate import upgrade
 from freelancer_agent.store.repository import Repository
@@ -119,7 +115,9 @@ class World:
         budget: int = 10_000_000,
         dry_run: bool = True,
         config: AppConfig | None = None,
+        told: bool = True,
     ) -> RunReport:
+        """``told`` is whether the owner got the alert, as the start command finds out."""
         config = config or make_config()
         world, sleeps = self, Sleeps()
 
@@ -149,16 +147,18 @@ class World:
                 Role.GENERATOR: claude(GENERATOR),
                 Role.CRITIC: RoleModel(gemini, Decimal("1.50"), Decimal("7.50")),
             }
-            sender = InertSender(telegram) if dry_run else telegram
             parts = HourlyParts(
                 repo=repo,
                 reader=reader,
                 llm=llm_service(roles, repo, sleeps, budget=budget),
-                cards=CardsService(repo, sender, (), sleep=sleeps),
+                cards=CardsService(repo, telegram, (), dry_run=dry_run, sleep=sleeps),
                 start_submit=self._start_submit,
                 config=config,
             )
-            return run_hourly(parts, now=datetime.now(UTC), submits_allowed=not dry_run)
+            report = run_hourly(parts, now=datetime.now(UTC), submits_allowed=True)
+            if told:
+                note_told(repo, report)
+            return report
 
     def rows(self, query: Any) -> list[tuple[Any, ...]]:
         return self.admin.execute(query).fetchall()
@@ -177,6 +177,9 @@ class World:
 
     def cards(self) -> list[dict[str, Any]]:
         return [call.body for call in self.telegram.calls if call.method == "sendMessage"]
+
+    def edits(self) -> list[dict[str, Any]]:
+        return [call.body for call in self.telegram.calls if call.method == "editMessageText"]
 
     def _start_submit(self, draft_id: str) -> str | None:
         self.submits.append(draft_id)

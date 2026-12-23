@@ -165,9 +165,12 @@ class Proposer:
         *,
         slots: int,
         now: datetime,
+        done: Proposed | None = None,
     ) -> Proposed:
-        """Create at most ``slots`` drafts from ``found`` and what earlier runs left over."""
-        done = Proposed()
+        """Create at most ``slots`` drafts from ``found`` and what earlier runs left over.
+
+        ``done`` is filled as the stage goes, so it survives a stage that breaks off."""
+        done = Proposed() if done is None else done
         if slots <= 0:
             return done  # Nothing could come of it, so no model is paid.
         started = self._clock()

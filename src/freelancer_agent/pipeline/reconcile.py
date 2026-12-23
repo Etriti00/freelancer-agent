@@ -105,8 +105,9 @@ class Reconciler:
         self._start_submit = start_submit
         self._ttl = timedelta(hours=config.caps.draft_ttl_hours)
 
-    def run(self, *, submits_allowed: bool) -> Reconciled:
-        done = Reconciled()
+    def run(self, *, submits_allowed: bool, done: Reconciled | None = None) -> Reconciled:
+        """``done`` is filled as the pass goes, so it survives a pass that breaks off."""
+        done = Reconciled() if done is None else done
         self._mark_stalled(done)
         # Read again after each step: a step acts on what the one before left.
         self._resolve_unknown(done)

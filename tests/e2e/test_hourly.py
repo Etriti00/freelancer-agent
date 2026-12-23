@@ -10,9 +10,10 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from freelancer_agent.runner.hourly import TEST_NOTICE, gate_closed
+from freelancer_agent.runner.hourly import gate_closed
 from freelancer_agent.store.connection import connect
 from freelancer_agent.store.repository import Repository
+from freelancer_agent.telegram.render import TEST_NOTICE
 from tests.e2e.test_pipeline_propose import TRIAGE, path, rating
 from tests.fixtures.config_factory import make_config
 from tests.fixtures.drafts import insert_open_draft
@@ -41,6 +42,19 @@ class TestDryRun:
             assert buttons
             assert {b["callback_data"] for b in buttons} == {"test"}
         assert world.nothing_was_submitted()
+        assert world.rows("SELECT count(*) FROM approval_tokens") == [(0,)]
+
+    def test_the_first_real_run_makes_the_same_messages_work(self, world: World) -> None:
+        world.post(1)
+        world.run()
+        world.post()
+        world.run(dry_run=False)
+        assert len(world.cards()) == 1
+        edited = world.edits()[-1]
+        assert not edited["text"].startswith(TEST_NOTICE)
+        buttons = [b for row in edited["reply_markup"]["inline_keyboard"] for b in row]
+        assert all(b["callback_data"].startswith("t:") for b in buttons)
+        assert world.rows("SELECT count(*) FROM approval_tokens WHERE used_at IS NULL") == [(4,)]
 
     def test_a_run_that_finds_nothing_is_a_quiet_success(self, world: World) -> None:
         world.post()
@@ -70,11 +84,15 @@ class TestOutages:
         assert world.projects() == {1: "drafted", 2: "drafted"}
 
     def test_a_refused_token_stops_the_run_and_is_named(self, world: World) -> None:
+        """Before anything is decided or started without an answer from Freelancer."""
         world.post(1)
+        with world.admin.transaction():
+            insert_open_draft(world.admin, 7, "submit_unknown", claimed_ago=timedelta(days=9))
         world.api.reply(SELF, Reply(status=401, body=""))
         report = world.run()
-        assert (report.outcome, report.token_refused) == ("allowance:freelancer:401", True)
-        assert world.api.requests[-1].path == SELF
+        assert (report.outcome, report.token_refused) == ("token:freelancer:401", True)
+        assert [request.path for request in world.api.requests] == [SELF]
+        assert (world.submits, world.drafts()) == ([], [(7, "submit_unknown")])
 
     @pytest.mark.parametrize("reply", [DOWN, None])
     def test_an_unknown_allowance_drafts_nothing_and_keeps_the_projects(
@@ -121,6 +139,11 @@ class TestOutages:
         asked = len(world.claude.requests)
         assert [world.run(budget=spent).budget_reached for _ in range(2)] == [True, False]
         assert len(world.claude.requests) == asked
+
+    def test_a_budget_alert_that_was_not_delivered_is_told_again(self, world: World) -> None:
+        world.post(1)
+        runs = [world.run(budget=1, told=told) for told in (False, True, True)]
+        assert [run.budget_reached for run in runs] == [True, True, False]
 
     def test_a_card_telegram_did_not_take_is_shown_by_the_next_run(self, world: World) -> None:
         world.post(1)
@@ -215,6 +238,32 @@ class TestReport:
         with world.admin.transaction():
             world.admin.execute("ALTER TABLE projects ADD CHECK (id <> 1)")
         assert dict(world.run().faults) == {"23514:projects_id_check1": 1}
+
+    def test_what_was_done_before_a_step_broke_off_is_reported(self, world: World) -> None:
+        world.post(1, 2)
+
+        def fail(_: int) -> None:
+            if world.drafts():
+                raise ValueError("after the first draft")
+
+        world.before_read = fail
+        assert world.run().outcome.startswith("draft:ValueError:")
+        assert world.last_run()[2:5] == (2, 2, 1)
+
+    def test_a_bid_to_check_is_named_even_if_reconcile_broke_off(self, world: World) -> None:
+        world.post()
+        with world.admin.transaction():
+            insert_open_draft(world.admin, 7, "submitting", claimed_ago=timedelta(hours=3))
+            insert_open_draft(world.admin, 8, "awaiting_approval")
+        world.api.success(BIDS, {"bids": [bid_json(7)]})
+
+        def fail(_: int) -> None:
+            raise ValueError("after the first decision")
+
+        world.before_read = fail
+        report = world.run()
+        assert report.outcome.startswith("reconcile:ValueError:")
+        assert report.unconfirmed_projects == (7,)
 
     def test_the_first_failure_is_the_one_reported(self, world: World) -> None:
         world.post(1)
