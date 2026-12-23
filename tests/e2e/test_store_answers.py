@@ -151,6 +151,8 @@ def test_a_reply_to_another_message_is_no_answer(
         "UPDATE pending_prompts SET consumed_at = now()",
         "UPDATE drafts SET expires_at = now() - interval '1 second'",
         "UPDATE drafts SET status = 'cancelled'",
+        # A chat reply has no price; its edits are not these.
+        "UPDATE drafts SET kind = 'reply', thread_id = 5",
         "INSERT INTO draft_revisions (draft_id, rev, amount_minor, currency, period_days, text,"
         " content_hash, author, floor_minor, ceiling_minor, exchange_rate)"
         " SELECT draft_id, 2, 13000, currency, 3, text, repeat('b', 64), 'owner', floor_minor,"
