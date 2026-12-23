@@ -99,6 +99,24 @@ def event_alert(code: str, run_url: str | None) -> Card:
     )
 
 
+def submit_alert(project_id: int, text: str, run_url: str | None) -> Card:
+    """What became of an approved bid. ``text`` is ours, with codes only."""
+    if type(project_id) is not int or not 0 < project_id <= _MAX_ID:
+        raise ValueError("a project id must be a positive bigint")
+    return _with_link(f"Bid for #{project_id}: {text}", run_url)
+
+
+def submit_failed_alert(code: str, run_url: str | None) -> Card:
+    """The submit broke off, and nobody knows how far it came."""
+    if not _CODE.fullmatch(code):
+        raise ValueError("a failure must be a short code")
+    return _with_link(
+        f"An approved bid may not have been sent: {code}\n"
+        "The hourly run checks and tries again. Do not bid by hand before that.",
+        run_url,
+    )
+
+
 def rejected_actor_alert(actor: str, run_url: str | None) -> Card:
     """Somebody else than the Worker started the decide job. Nothing was done."""
     known = actor if ACTOR.fullmatch(actor) else "an unknown account"

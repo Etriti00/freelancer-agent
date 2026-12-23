@@ -8,12 +8,12 @@ settles it by looking for the bid.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
-from typing import assert_never
+from typing import Final, assert_never
 
 from freelancer_agent.config import AppConfig
 from freelancer_agent.domain.money import from_minor
@@ -48,6 +48,8 @@ from freelancer_agent.store.repository import StoreError
 from freelancer_agent.store.submits import Claim, ClaimRefusal, SubmitRepository
 from freelancer_agent.telegram.render import StatusNote
 
+_SETTLE: Final = "settle:store:"
+
 
 class Lost(StrEnum):
     """The claim ended while this job held it; whoever judged it stands."""
@@ -64,8 +66,47 @@ class Submitted:
     # Freelancer's answer to a bid it refused.
     answer: str | None = None
     faults: tuple[str, ...] = ()
-    # Why the card does not show how it ended.
+    # Why the card does not show how it ended, and what it should say.
     card_problem: str | None = None
+    unshown: StatusNote | None = None
+
+    @property
+    def not_saved(self) -> bool:
+        """The database does not hold how this job ended."""
+        return self.outcome is Lost.CLAIM_LOST or any(
+            code.startswith(_SETTLE) for code in self.faults
+        )
+
+
+_TEXTS: Final[Mapping[Reason, str]] = {
+    Reason.API_REJECTED: "Freelancer refused it ({answer}). It is not tried again.",
+    Reason.APPROVAL_MISMATCH: (
+        "cancelled, because the stored text or price is not what you approved."
+        " Check who can write to the database."
+    ),
+    Reason.PRICE_POLICY: "cancelled, because the project changed and its price is not allowed.",
+    Reason.OUTCOME_UNKNOWN: (
+        "Freelancer did not confirm it, so it may or may not have arrived."
+        " The hourly run checks it. Do not bid by hand before that."
+    ),
+}
+
+
+def submit_text(done: Submitted) -> str | None:
+    """What the owner must be told in a message of its own; None if the card says it all."""
+    if done.not_saved:
+        return (
+            "its result could not be saved. The hourly run checks it."
+            " Do not bid by hand before that."
+        )
+    if "preflight:401" in done.faults:
+        return "not sent, because Freelancer rejected the token. Rotate it."
+    text = _TEXTS.get(done.outcome) if isinstance(done.outcome, Reason) else None
+    if text is not None:
+        return text.format(answer=done.answer)
+    if done.unshown is not None:
+        return f"{done.unshown.value}. The card could not be changed."
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,13 +236,13 @@ class Submitter:
             kept = self._repo.settle(claim, end.target, end.reason, remote_id=end.remote_id)
         except StoreError as error:
             # The claim stays open, and the hourly run finds out what became of it.
-            faults.append(f"settle:store:{error.sqlstate}")
+            faults.append(f"{_SETTLE}{error.sqlstate}")
             return Submitted(end.reason, claim.project_id, end.answer, tuple(faults))
         if not kept:
             return Submitted(Lost.CLAIM_LOST, claim.project_id, end.answer, tuple(faults))
-        return Submitted(
-            end.reason, claim.project_id, end.answer, tuple(faults), self._show(claim, end.note)
-        )
+        problem = self._show(claim, end.note)
+        note = end.note if problem is not None else None
+        return Submitted(end.reason, claim.project_id, end.answer, tuple(faults), problem, note)
 
     def _show(self, claim: Claim, note: StatusNote) -> str | None:
         try:

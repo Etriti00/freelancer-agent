@@ -8,6 +8,8 @@ holds JSON lines of codes and numbers, since the log of a public repository is p
 ``telegram_event`` carries out what the owner tapped or typed. It works with every
 switch off, so that no decision is lost, but it starts no submit then.
 
+``submit`` places the bid of one approved draft, and only with every switch on.
+
 Each command is one short process; its end releases the HTTP clients that have no
 ``close`` of their own.
 """
@@ -31,13 +33,15 @@ from freelancer_agent.config import (
     require_secret,
 )
 from freelancer_agent.domain.proposal_checks import AllowedLink
+from freelancer_agent.freelancer.bids import BidSender
 from freelancer_agent.freelancer.client import FreelancerClient
 from freelancer_agent.llm.service import BASE_URLS, LLMService, build_role_models
 from freelancer_agent.llm.types import Role
 from freelancer_agent.pipeline.cards import CardsService
 from freelancer_agent.pipeline.decide import Decided, Decider
+from freelancer_agent.pipeline.submit import Submitted, Submitter, submit_text
 from freelancer_agent.runner.dispatch import API_BASE_URL as GITHUB_URL
-from freelancer_agent.runner.dispatch import DispatchError, WorkflowDispatcher
+from freelancer_agent.runner.dispatch import DRAFT_ID, DispatchError, WorkflowDispatcher
 from freelancer_agent.runner.heartbeat import Heartbeat
 from freelancer_agent.runner.hourly import (
     OK,
@@ -52,12 +56,15 @@ from freelancer_agent.runner.logs import configure_logging, log
 from freelancer_agent.store.connection import connect
 from freelancer_agent.store.decisions import DecisionRepository
 from freelancer_agent.store.repository import Repository, StoreError
+from freelancer_agent.store.submits import SubmitRepository
 from freelancer_agent.telegram.alerts import (
     ACTOR,
     RunReport,
     event_alert,
     rejected_actor_alert,
     run_alert,
+    submit_alert,
+    submit_failed_alert,
 )
 from freelancer_agent.telegram.client import API_BASE_URL as TELEGRAM_URL
 from freelancer_agent.telegram.client import TelegramClient, TelegramError
@@ -270,6 +277,66 @@ def _decide(
         ).handle(event)
 
 
+def submit(env: Mapping[str, str]) -> int:
+    """Place the bid of one approved draft, at most once.
+
+    Anybody who can start the workflow may ask for it: only the owner's tap makes a draft
+    approved, and one approval is good for one bid.
+    """
+    draft_id = env.get("DRAFT_ID", "")
+    if not DRAFT_ID.fullmatch(draft_id):
+        raise ConfigError("DRAFT_ID must be a lowercase UUID with dashes")
+    if not _switch(env, "AGENT_ENABLED", default=False):
+        log(_LOG, "nothing_to_do", reason="agent_disabled")
+        return SUCCESS
+    if not _switch(env, "SUBMIT_ENABLED", default=False) or _switch(env, "DRY_RUN", default=True):
+        log(_LOG, "nothing_to_do", reason="submits_off")
+        return SUCCESS
+    contact = Contact.read(env)
+    _check_output(env)
+    telegram = _telegram(contact)
+    try:
+        done = _submit(env, contact, telegram, draft_id)
+    except ConfigError:
+        raise
+    except Exception as error:
+        code = error_code(error)
+        log(_LOG, "submit_finished", outcome="broken_off", github_run_id=contact.run_id)
+        log(_LOG, "submit_fault", code=code)
+        _send(env, telegram, submit_failed_alert(code, contact.run_url))
+        return FAILURE
+    log(_LOG, "submit_finished", outcome=done.outcome.value, github_run_id=contact.run_id)
+    for code in done.faults:
+        log(_LOG, "submit_fault", code=code)
+    if done.card_problem is not None:
+        log(_LOG, "card_not_updated", code=done.card_problem)
+    text = submit_text(done)
+    if done.project_id is None or text is None:
+        return SUCCESS
+    told = _send(env, telegram, submit_alert(done.project_id, text, contact.run_url))
+    return SUCCESS if told and not done.not_saved else FAILURE
+
+
+def _submit(
+    env: Mapping[str, str], contact: Contact, telegram: TelegramClient, draft_id: str
+) -> Submitted:
+    config = load_config(Path(env.get("FA_CONFIG") or "config/config.yaml"))
+    links = tuple(AllowedLink.parse(spec) for spec in config.profile.allowed_links)
+    database_url = require_secret("database_url")
+    token = require_secret("freelancer_token")
+    url = contact.endpoints.freelancer or config.api_base_url
+    with connect(database_url) as connection, FreelancerClient(url, token) as reader:
+        repo = SubmitRepository(connection)
+        return Submitter(
+            repo,
+            reader,
+            BidSender(url, token),
+            CardsService(repo, telegram, links),
+            config,
+            clock=lambda: datetime.now(UTC),
+        ).submit(draft_id)
+
+
 def _reject_actor(env: Mapping[str, str], contact: Contact, name: str, actor: str) -> int:
     """Whoever holds some token of this repository can start the workflow, but only the
     Worker may (spec section 8). Nothing of the event is read."""
@@ -400,6 +467,7 @@ COMMANDS: Final[Mapping[str, Callable[[Mapping[str, str]], int]]] = {
     "hourly": hourly,
     "failed": failed,
     "telegram_event": telegram_event,
+    "submit": submit,
 }
 
 

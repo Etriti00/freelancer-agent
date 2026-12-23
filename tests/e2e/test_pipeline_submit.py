@@ -15,7 +15,7 @@ from freelancer_agent.freelancer.bids import BidSender
 from freelancer_agent.freelancer.client import FreelancerClient
 from freelancer_agent.freelancer.schemas import Project
 from freelancer_agent.pipeline.cards import CardsService
-from freelancer_agent.pipeline.submit import Lost, Submitted, Submitter
+from freelancer_agent.pipeline.submit import Lost, Submitted, Submitter, submit_text
 from freelancer_agent.store import submits
 from freelancer_agent.store.submits import ClaimRefusal, SubmitRepository
 from freelancer_agent.telegram.client import TelegramClient
@@ -214,7 +214,8 @@ def test_a_bid_that_is_not_what_was_approved_is_cancelled(
     forged = insert_open_draft(db, 1, "approved", honest=False)
     as_role(db, "fa_drafter")
     done = submitter.submit(forged)
-    assert done == Submitted(R.APPROVAL_MISMATCH, 1, card_problem="no_card")
+    says = StatusNote.APPROVAL_MISMATCH
+    assert done == Submitted(R.APPROVAL_MISMATCH, 1, card_problem="no_card", unshown=says)
     assert status(db, forged) == "cancelled"
     assert freelancer_stub.requests == []
 
@@ -480,7 +481,10 @@ def test_a_job_that_lost_its_claim_does_nothing_more(  # noqa: PLR0913, PLR0917
         db.execute("UPDATE drafts SET status = 'submit_unknown'")
 
     reader.meanwhile = judged_by_the_hourly_run
-    assert submitter.submit(draft) == Submitted(Lost.CLAIM_LOST, 1, faults=("not_sent",))
+    done = submitter.submit(draft)
+    assert done == Submitted(Lost.CLAIM_LOST, 1, faults=("not_sent",))
+    assert done.not_saved
+    assert "could not be saved" in (submit_text(done) or "")
     assert (status(db, draft), posts(freelancer_stub)) == ("submit_unknown", 0)
     assert telegram_stub.calls == []
 
@@ -491,7 +495,7 @@ def test_a_placed_bid_stands_when_its_card_cannot_be_changed(
     telegram_stub.queue("editMessageText", api_error(400, "message to edit not found"))
     done = submitter.submit(draft)
     assert (done.outcome, status(db, draft)) == (R.BID_PLACED, "submitted")
-    assert done.card_problem is not None
+    assert (done.card_problem, done.unshown) == ("api_400", StatusNote.SUBMITTED)
 
 
 def test_a_bid_that_cannot_be_recorded_stays_open_for_the_hourly_run(  # noqa: PLR0913, PLR0917
