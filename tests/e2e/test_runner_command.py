@@ -232,6 +232,15 @@ def test_the_budget_alert_is_sent_once_even_if_that_cannot_be_noted(
     assert len(world.cards()) == 1
 
 
+def test_two_days_without_a_draft_are_told_once(world: World, inside: Inside) -> None:
+    world.post()
+    assert (inside()[0], world.cards()) == (0, [])
+    world.admin.execute("UPDATE runs SET started_at = now() - interval '49 hours'")
+    assert [inside()[0] for _ in range(2)] == [0, 0]
+    (alert,) = world.cards()
+    assert alert["text"].startswith("No new draft for 48 hours")
+
+
 def test_a_missed_ping_is_no_failed_run(world: World, inside: Inside) -> None:
     world.post()
     code, printed = inside(FA_HEARTBEAT_URL="http://127.0.0.1:9/ping")

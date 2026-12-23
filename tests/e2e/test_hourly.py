@@ -181,7 +181,8 @@ class TestOutages:
 
     def test_two_days_without_a_draft_are_told_once_a_day(self, world: World) -> None:
         world.post()
-        assert not world.run().no_drafts  # The first run ever proves nothing.
+        # The first runs ever prove nothing.
+        assert [world.run().no_drafts for _ in range(2)] == [False, False]
         world.admin.execute("UPDATE runs SET started_at = now() - interval '49 hours'")
         assert [world.run(told=told).no_drafts for told in (False, True, True)] == [
             True,
