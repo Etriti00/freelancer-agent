@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from enum import StrEnum
 from typing import Final
@@ -134,13 +134,18 @@ class DecisionRepository(Repository):
     def prompt_sent(self, prompt_id: str, message_id: int) -> None:
         """Only from now on can the prompt be answered."""
         _check_ids(message_id)
-        self._run(
+        stored = self._run(
             "record a prompt message",
-            lambda: self._db.execute(
-                "UPDATE pending_prompts SET prompt_message_id = %s WHERE id = %s",
-                (message_id, prompt_id),
+            lambda: (
+                self._db.execute(
+                    "UPDATE pending_prompts SET prompt_message_id = %s"
+                    " WHERE id = %s AND prompt_message_id IS NULL",
+                    (message_id, prompt_id),
+                ).rowcount
             ),
         )
+        if stored != 1:
+            raise ValueError("the prompt is unknown or was sent before")
 
     def prompt_not_sent(self, prompt_id: str) -> None:
         """Nobody can answer it, and every button of the card goes, so that the next
@@ -183,6 +188,14 @@ class DecisionRepository(Repository):
         if isinstance(edited, EditRefusal):
             self._note("answer_refused", answer, draft_id, rev=rev, problem=edited.problem.value)
             return Answered(AnswerResult.REFUSED, draft_id, action, edited, current)
+        same = replace(
+            edited,
+            amount_minor=current.amount_minor,
+            period_days=current.period_days,
+            text=current.text,
+        )
+        if same != replace(current, rev=rev + 1):
+            raise ValueError("an edit changes only the price, the period or the text")
         self._remember(answer)
         self._add_revision(edited)
         self._close_card(draft_id)

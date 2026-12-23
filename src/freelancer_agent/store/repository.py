@@ -28,7 +28,7 @@ from enum import StrEnum
 from typing import Any, Final, LiteralString, cast
 
 import psycopg
-from psycopg import errors
+from psycopg import errors, sql
 from psycopg.rows import dict_row
 
 from freelancer_agent.domain.content_hash import ApprovedContent, normalize_text
@@ -442,6 +442,14 @@ _SKIPPED = frozenset({Disposition.SKIPPED_FILTER, Disposition.SKIPPED_LOW_FIT})
 
 # At most this many cards are sent in one pass, so a backlog cannot hold a run.
 MAX_CARDS_PER_PASS = 20
+
+# A question of the owner's edit that nobody can or will answer: its time is over, or the
+# job that asked died before it knew the message. Sending one takes less than 10 minutes.
+_LEFT_BEHIND: Final = sql.SQL(
+    "consumed_at IS NULL AND (pending_prompts.expires_at <= clock_timestamp()"
+    " OR (prompt_message_id IS NULL"
+    " AND pending_prompts.created_at <= clock_timestamp() - interval '10 minutes'))"
+)
 
 # The token actions of a draft card (the approval_tokens CHECK also allows the
 # pause and resume of control cards, which are not minted through a draft).
@@ -1079,6 +1087,14 @@ class Repository:
             if row is None:
                 raise DraftNotAwaitingError(f"draft {draft_id} is not awaiting approval on {rev}")
             expires_at: datetime = row[0]
+            # The new card has every button again. A question still open stays open.
+            self._db.execute(
+                sql.SQL(
+                    "UPDATE pending_prompts SET consumed_at = clock_timestamp()"
+                    " WHERE draft_id = %s AND {}"
+                ).format(_LEFT_BEHIND),
+                (draft_id,),
+            )
             self._db.execute(
                 "UPDATE drafts SET telegram_message_id = NULL WHERE id = %s", (draft_id,)
             )
@@ -1239,13 +1255,14 @@ class Repository:
         return self._run("refuse card", work)
 
     def drafts_needing_cards(self, limit: int) -> list[str]:
-        """Waiting bid drafts whose card is missing or has no usable button: those without
+        """Waiting bid drafts whose card is missing or lacks a usable button: those without
         a message first, since every dry run finds the others again; then the runner's,
         so that laptop drafts cannot hold them up; then oldest first.
 
         A draft needs a card when no message was recorded (a failed or unknown
-        send, or an MCP draft), or when no unused, unexpired token is left for
-        its current revision (a card whose tapped edit prompt failed). Reconcile
+        send, or an MCP draft), when no unused, unexpired token is left for its
+        current revision (a card whose tapped edit prompt failed), or when nobody
+        answered the question of a spent edit button. Reconcile
         sends or re renders each with a fresh token set (spec 4.5 step 2). A draft
         that has nothing to show, because its project was purged, is left out, so it
         cannot hold the front of the queue.
@@ -1255,18 +1272,23 @@ class Repository:
         rows = self._run(
             "list drafts needing cards",
             lambda: self._db.execute(
-                "SELECT d.id::text FROM drafts d"
-                " JOIN draft_revisions r ON r.draft_id = d.id AND r.rev = d.current_rev"
-                " JOIN projects p ON p.id = d.project_id"
-                " WHERE d.kind = 'bid' AND d.status = 'awaiting_approval'"
-                " AND p.purged_at IS NULL AND p.title IS NOT NULL"
-                " AND d.expires_at > clock_timestamp()"
-                " AND (d.telegram_message_id IS NULL OR NOT EXISTS ("
-                "   SELECT 1 FROM approval_tokens t WHERE t.draft_id = d.id"
-                "   AND t.rev = d.current_rev AND t.used_at IS NULL"
-                "   AND t.expires_at > clock_timestamp()))"
-                " ORDER BY d.telegram_message_id IS NOT NULL, d.source = 'mcp',"
-                " d.created_at, d.id LIMIT %s",
+                sql.SQL(
+                    "SELECT d.id::text FROM drafts d"
+                    " JOIN draft_revisions r ON r.draft_id = d.id AND r.rev = d.current_rev"
+                    " JOIN projects p ON p.id = d.project_id"
+                    " WHERE d.kind = 'bid' AND d.status = 'awaiting_approval'"
+                    " AND p.purged_at IS NULL AND p.title IS NOT NULL"
+                    " AND d.expires_at > clock_timestamp()"
+                    " AND (d.telegram_message_id IS NULL OR NOT EXISTS ("
+                    "   SELECT 1 FROM approval_tokens t WHERE t.draft_id = d.id"
+                    "   AND t.rev = d.current_rev AND t.used_at IS NULL"
+                    "   AND t.expires_at > clock_timestamp())"
+                    "  OR EXISTS (SELECT 1 FROM pending_prompts"
+                    "   WHERE pending_prompts.draft_id = d.id"
+                    "   AND {}))"
+                    " ORDER BY d.telegram_message_id IS NOT NULL, d.source = 'mcp',"
+                    " d.created_at, d.id LIMIT %s"
+                ).format(_LEFT_BEHIND),
                 (limit,),
             ).fetchall(),
         )

@@ -5,8 +5,9 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from functools import partial
-from typing import LiteralString
+from typing import Any, LiteralString
 
 import psycopg
 import pytest
@@ -21,8 +22,10 @@ from freelancer_agent.domain.owner_edits import (
 from freelancer_agent.store.decisions import Answer, AnswerResult, DecisionRepository, TapResult
 from freelancer_agent.store.repository import StoreError
 from freelancer_agent.telegram.render import Action
+from freelancer_agent.telegram.tokens import mint_token_set
 from tests.e2e.test_store_decisions import (
     CHAT,
+    HASH,
     Conn,
     approver_login,
     as_owner,
@@ -244,6 +247,91 @@ def test_a_prompt_that_was_never_sent_brings_the_card_back(
     repo.prompt_not_sent(prompt_id)
     assert (unused(db), rows(db, OPEN)) == (0, [(0,)])
     assert repo.drafts_needing_cards(5) == [draft_id]
+
+
+LEFT_BEHIND = [
+    "UPDATE pending_prompts SET expires_at = now() - interval '1 second'",
+    # The job that asked died before it stored the message.
+    "UPDATE pending_prompts SET prompt_message_id = NULL,"
+    " created_at = now() - interval '11 minutes'",
+]
+
+
+@pytest.mark.parametrize("change", LEFT_BEHIND)
+def test_a_question_left_behind_brings_its_button_back(
+    db: Conn, repo: DecisionRepository, change: LiteralString
+) -> None:
+    draft_id, _ = prompt(db, repo)
+    as_owner(
+        db,
+        "UPDATE drafts SET telegram_chat_id = 42, telegram_message_id = 7;"
+        " UPDATE projects SET title = 'Scraper'",
+    )
+    assert repo.drafts_needing_cards(5) == []
+    as_owner(db, change)
+    assert repo.drafts_needing_cards(5) == [draft_id]
+    # The new card closes that question, so the next run has nothing left to do.
+    fresh = [(action.value, digest) for action, digest in mint_token_set().hashes.items()]
+    repo.replace_card_tokens(draft_id, 1, HASH, fresh)
+    as_owner(db, "UPDATE drafts SET telegram_message_id = 7")
+    assert (unused(db), rows(db, OPEN)) == (4, [(0,)])
+    assert repo.drafts_needing_cards(5) == []
+    assert repo.apply_answer(answer(), edit("200")).result in {
+        AnswerResult.OUTDATED,
+        AnswerResult.NO_PROMPT,
+    }
+
+
+@pytest.mark.parametrize(
+    "change", ["SELECT 1", "UPDATE pending_prompts SET prompt_message_id = NULL"]
+)
+def test_a_new_card_keeps_a_question_that_can_still_be_answered(
+    db: Conn, repo: DecisionRepository, change: LiteralString
+) -> None:
+    draft_id, _ = prompt(db, repo)
+    as_owner(db, change)
+    fresh = [(action.value, digest) for action, digest in mint_token_set().hashes.items()]
+    repo.replace_card_tokens(draft_id, 1, HASH, fresh)
+    assert rows(db, OPEN) == [(1,)]
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        {"draft_id": "other"},
+        {"project_id": 99},
+        {"rev": 3},
+        {"currency": "EUR"},
+        {"floor_minor": 1},
+        {"ceiling_minor": 10_000_000},
+    ],
+)
+def test_an_edit_can_change_nothing_but_the_offer(
+    db: Conn, repo: DecisionRepository, wrong: dict[str, Any]
+) -> None:
+    prompt(db, repo)
+    other, _ = card(db, project_id=2)
+    changes = {"draft_id": other} if "draft_id" in wrong else wrong
+
+    def broken(_: Action, current: BidRevision) -> BidRevision:
+        edited = edit_price(current, "200")
+        assert isinstance(edited, BidRevision)
+        return replace(edited, **changes)
+
+    with pytest.raises(ValueError, match="only the price"):
+        repo.apply_answer(answer(), broken)
+    assert rows(db, STATE) == [("awaiting_approval", 1)] * 2
+    assert rows(db, "SELECT count(*) FROM draft_revisions") == [(2,)]
+    assert (rows(db, OPEN), unused(db)) == ([(1,)], 7)
+
+
+def test_a_question_is_sent_once(db: Conn, repo: DecisionRepository) -> None:
+    prompt(db, repo)
+    ((prompt_id,),) = rows(db, "SELECT id::text FROM pending_prompts")
+    for unknown in (prompt_id, "00000000-0000-0000-0000-000000000000"):
+        with pytest.raises(ValueError, match="unknown or was sent"):
+            repo.prompt_sent(unknown, PROMPT + 1)
+    assert repo.apply_answer(answer(), edit("200")).result == AnswerResult.EDITED
 
 
 def test_a_failure_takes_everything_back(db: Conn, repo: DecisionRepository) -> None:
