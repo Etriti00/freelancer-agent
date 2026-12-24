@@ -30,7 +30,7 @@ from freelancer_agent.freelancer.bids import (
 )
 from freelancer_agent.freelancer.client import TOKEN_REFUSED, FreelancerApiError
 from freelancer_agent.freelancer.mapping import UnusableProjectError, pricing_context
-from freelancer_agent.freelancer.schemas import Bid, BidPage, Project
+from freelancer_agent.freelancer.schemas import Bid, BidPage, Project, SelfUser
 from freelancer_agent.pipeline.cards import CardResult, CardsService
 from freelancer_agent.pipeline.discover import (
     ALLOWANCE_WINDOW,
@@ -85,7 +85,8 @@ _NEWS: Final[Mapping[Reason, SubmitNews]] = {
     Reason.PRICE_POLICY: SubmitNews.PRICE,
     Reason.OUTCOME_UNKNOWN: SubmitNews.UNCLEAR,
 }
-_TOKEN_FAULTS: Final = frozenset(f"preflight:{code}" for code in TOKEN_REFUSED)
+# When the project is read, a 403 can be about that project alone.
+_TOKEN_FAULTS: Final = frozenset({*(f"account:{code}" for code in TOKEN_REFUSED), "preflight:401"})
 
 
 def submit_news(done: Submitted) -> SubmitNews | StatusNote | None:
@@ -149,26 +150,29 @@ class Submitter:
         if claim.bid.content_hash() != claim.approved_hash:
             return _never(Reason.APPROVAL_MISMATCH, StatusNote.APPROVAL_MISMATCH)
         try:
-            bidder_id, objection = self._preflight(claim)
+            user = self._reader.get_self()
+            # All bids, not only those on this project: a filter the API did not apply
+            # as expected would look like proof that there is none.
+            bids = self._reader.own_bids(user.id)
+        except FreelancerApiError as error:
+            return _not_now(_code("account", error))
+        try:
+            objection = self._preflight(claim, user, bids)
         except (FreelancerApiError, AllowanceUnknownError, StoreError) as error:
             return _not_now(_code("preflight", error))
         if objection is not None:
             return objection
         try:
-            sent = self._sender.send(claim.bid, bidder_id, lambda: self._repo.may_send(claim))
+            sent = self._sender.send(claim.bid, user.id, lambda: self._repo.may_send(claim))
         except StoreError as error:
             # Only the check of the claim asks the database, and it comes before the request.
             return _not_now(_code("fence", error))
         return _judge(sent)
 
-    def _preflight(self, claim: Claim) -> tuple[int, _End | None]:
-        """The owner's Freelancer id, and what speaks against sending now."""
-        user = self._reader.get_self()
-        # All bids, not only those on this project: a filter the API did not apply as
-        # expected would look like proof that there is none.
-        bids = self._reader.own_bids(user.id)
+    def _preflight(self, claim: Claim, user: SelfUser, bids: BidPage) -> _End | None:
+        """What speaks against sending now."""
         project = self._reader.get_project(claim.project_id)
-        return user.id, (
+        return (
             _already_there(claim, bids.bids)
             or self._not_allowed(claim, project)
             or self._too_many(claim, bid_limit(user, self._config), bids)

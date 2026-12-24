@@ -375,18 +375,24 @@ def test_the_daily_limit_makes_a_bid_wait(  # noqa: PLR0913, PLR0917
 
 
 @pytest.mark.parametrize(
-    ("path", "reply", "fault"),
+    ("path", "reply", "fault", "news"),
     [
-        (SELF, Reply(401), "preflight:401"),
-        (SELF, Reply(503), "preflight:503"),
+        (SELF, Reply(401), "account:401", SubmitNews.NO_ACCESS),
+        (SELF, Reply(403), "account:403", SubmitNews.NO_ACCESS),
+        (BIDS, Reply(403), "account:403", SubmitNews.NO_ACCESS),
+        (project_path(1), Reply(401), "preflight:401", SubmitNews.NO_ACCESS),
+        # This one can be about the project alone: no reason to replace the token.
+        (project_path(1), Reply(403), "preflight:403", None),
+        (SELF, Reply(503), "account:503", None),
         (
             SELF,
             Reply(body={"status": "success", "result": {"id": OWNER, "username": "o"}}),
             "preflight:allowance_unknown",
+            None,
         ),
-        (BIDS, Reply(500), "preflight:500"),
-        (project_path(1), Reply(404), "preflight:404"),
-        (project_path(1), Reply(body="<html>"), "preflight:bad_answer"),
+        (BIDS, Reply(500), "account:500", None),
+        (project_path(1), Reply(404), "preflight:404", None),
+        (project_path(1), Reply(body="<html>"), "preflight:bad_answer", None),
     ],
 )
 def test_what_cannot_be_checked_is_not_sent(  # noqa: PLR0913, PLR0917
@@ -398,9 +404,12 @@ def test_what_cannot_be_checked_is_not_sent(  # noqa: PLR0913, PLR0917
     path: str,
     reply: Reply,
     fault: str,
+    news: SubmitNews | None,
 ) -> None:
     freelancer_stub.reply(path, reply)
-    assert submitter.submit(draft) == Submitted(R.PREFLIGHT_TRANSIENT, 1, faults=(fault,))
+    done = submitter.submit(draft)
+    assert done == Submitted(R.PREFLIGHT_TRANSIENT, 1, faults=(fault,))
+    assert submit_news(done) is news
     assert note(telegram_stub) == StatusNote.NOT_SENT_YET.value
     assert released(db, draft, freelancer_stub)
 
