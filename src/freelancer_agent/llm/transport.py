@@ -112,8 +112,9 @@ class _BoundedTransport(httpx2.HTTPTransport):
     def handle_request(self, request: httpx2.Request) -> httpx2.Response:
         # A small packed answer can unpack to one that fills the memory.
         request.headers["Accept-Encoding"] = "identity"
-        # The client's timeout is for each read, so an answer that trickles in could last
-        # for ever; here it is for all of them together.
+        # The client's timeout is for each read, so a body that trickles in could last for
+        # ever; here it is for the whole body. Headers that trickle in are left to the time
+        # limit of the job: only the provider itself could send them.
         timeout = cast(dict[str, float | None], request.extensions.get("timeout", {})).get("read")
         deadline = math.inf if timeout is None else time.monotonic() + timeout
         response = super().handle_request(request)
