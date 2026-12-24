@@ -227,10 +227,12 @@ def _ask_for_card(github: Callable[[], WorkflowDispatcher]) -> str:
     try:
         github().send_cards()
     except DispatchError as error:
-        return f"comes with the next hourly run, since GitHub did not start the job: {error.code}"
+        why = f"GitHub did not start the job: {error.code}"
     except ConfigError as error:
-        return f"comes with the next hourly run: {error}"
-    return "is on its way"
+        why = str(error)
+    else:
+        return "is on its way"
+    return f"comes with the next hourly run in the active hours ({why})"
 
 
 def _page(rows: list[Row], limit: int, show: Callable[[Row], Answer]) -> Answer:
