@@ -45,17 +45,17 @@ class StatusNote(StrEnum):
     SUBMITTED = "Submitted"
     PROJECT_CLOSED = "Project closed"
     ALREADY_BID = "You already bid"
-    NO_BIDS_LEFT = "No bids left, reserve kept"
+    NO_BIDS_LEFT = "No bids left, not sent yet, reserve kept"
     DRAFT_CHANGED = "This draft changed"
     EXPIRED = "Expired"
     REJECTED = "Rejected"
     PRICE_POLICY = "Price no longer allowed, draft cancelled"
     APPROVAL_MISMATCH = "Not what you approved, draft cancelled"
     REFUSED = "Freelancer refused the bid"
-    UNCONFIRMED = "Sent, not confirmed yet"
-    NOT_SENT_YET = "Not sent yet, the hourly run tries again"
-    CAPS_REACHED = "Daily limit reached, not sent yet"
-    PAUSED = "Paused, not sent yet"
+    UNCONFIRMED = "Maybe sent, checked again soon. Do not bid again"
+    NOT_SENT_YET = "Not sent yet, will try again soon"
+    CAPS_REACHED = "Daily limit reached, will try again tomorrow"
+    PAUSED = "Paused, not sent yet. Resume to send it"
 
 
 class Action(StrEnum):
