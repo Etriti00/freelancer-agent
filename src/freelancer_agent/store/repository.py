@@ -1574,12 +1574,16 @@ class Repository:
         )
 
     def llm_cost_since(self, since: datetime) -> int:
-        """Total recorded LLM cost in USD micros from ``since`` (the daily cap)."""
+        """Total recorded LLM cost in USD micros from ``since`` (the daily cap).
+
+        The laptop may add rows too, so a sum too large to return must read as a budget
+        that is used up, not as an error that ends every run.
+        """
         require_aware(since, "since")
         return self._count(
             "sum llm cost",
-            "SELECT coalesce(sum(cost_usd_micros), 0)::bigint FROM llm_calls"
-            " WHERE created_at >= %s",
+            "SELECT least(coalesce(sum(cost_usd_micros), 0), 9223372036854775807)::bigint"
+            " FROM llm_calls WHERE created_at >= %s",
             (since,),
         )
 
