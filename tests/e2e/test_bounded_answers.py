@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import time
 import tracemalloc
 from typing import Any
 
@@ -22,6 +23,15 @@ MODEL = "some-model"
 FLOOD = Reply(raw=gzip.compress(bytes(100_000_000)), headers={"Content-Encoding": "gzip"})
 
 
+def ask(stub: StubLLM, provider: str, **config: Any) -> None:
+    make = {"openai": OpenAIAdapter, "anthropic": AnthropicAdapter, "gemini": GeminiAdapter}
+    url = stub.base_url + ("/v1" if provider == "openai" else "")
+    adapter = make[provider](
+        model_config(provider, MODEL, **config), api_key="test-key", base_url=url
+    )
+    adapter.complete(system="s", user="u", json_schema={"type": "object"})
+
+
 def post(stub: StubLLM) -> httpx2.Response:
     with httpx2.Client(transport=isolated_transport()) as client:
         return client.post(f"{stub.base_url}/v1/responses", json={"model": MODEL})
@@ -32,17 +42,14 @@ def post(stub: StubLLM) -> httpx2.Response:
 )
 @pytest.mark.parametrize("provider", ["openai", "anthropic", "gemini"])
 def test_a_packed_answer_is_never_unpacked(
-    request: pytest.FixtureRequest, provider: Any, status: int, code: str
+    request: pytest.FixtureRequest, provider: str, status: int, code: str
 ) -> None:
     stub: StubLLM = request.getfixturevalue(f"{provider}_stub")
     stub.reply(MODEL, Reply(status, raw=FLOOD.raw, headers=FLOOD.headers))
-    make = {"openai": OpenAIAdapter, "anthropic": AnthropicAdapter, "gemini": GeminiAdapter}
-    url = stub.base_url + ("/v1" if provider == "openai" else "")
-    adapter = make[provider](model_config(provider, MODEL), api_key="test-key", base_url=url)
     tracemalloc.start()
     try:
         with pytest.raises(LLMError) as failure:
-            adapter.complete(system="s", user="u", json_schema={"type": "object"})
+            ask(stub, provider)
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
@@ -50,6 +57,30 @@ def test_a_packed_answer_is_never_unpacked(
     assert failure.value.code == code
     (sent,) = stub.requests
     assert sent.headers["accept-encoding"] == "identity"
+
+
+@pytest.mark.parametrize("provider", ["openai", "anthropic", "gemini"])
+def test_an_error_keeps_its_status_whatever_packing_it_names(
+    request: pytest.FixtureRequest, provider: str
+) -> None:
+    stub: StubLLM = request.getfixturevalue(f"{provider}_stub")
+    stub.reply(MODEL, Reply(429, raw=b"x", headers={"Content-Encoding": ", ".join(["gzip"] * 6)}))
+    with pytest.raises(LLMError) as failure:
+        ask(stub, provider)
+    assert failure.value.code == "http_429"
+
+
+@pytest.mark.parametrize("provider", ["openai", "anthropic", "gemini"])
+def test_an_answer_that_trickles_in_ends_at_the_timeout(
+    request: pytest.FixtureRequest, provider: str
+) -> None:
+    stub: StubLLM = request.getfixturevalue(f"{provider}_stub")
+    stub.reply(MODEL, Reply(raw=b" " * 1600, chunk_delay_s=0.05))  # about 5 s in total
+    started = time.monotonic()
+    with pytest.raises(LLMError) as failure:
+        ask(stub, provider, timeout_s=0.5)
+    assert time.monotonic() - started < 2.5
+    assert (failure.value.code, failure.value.maybe_billed) == ("timeout", True)
 
 
 def test_an_endless_answer_is_cut_off(

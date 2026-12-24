@@ -13,6 +13,7 @@ import math
 import os
 import re
 import socket
+import time
 from collections.abc import Collection, Iterator, Mapping
 from http import HTTPStatus
 from typing import cast
@@ -70,16 +71,19 @@ def keepalive_options() -> list[tuple[int, int, int | bool]]:
 
 
 class _Bounded(httpx2.SyncByteStream):
-    """A body as it came, up to ``MAX_ANSWER_BYTES``.
+    """A body as it came, up to ``MAX_ANSWER_BYTES`` and until ``deadline``.
 
     A packed or larger one is refused. That of an error is cut off instead, so that
     its status still decides what happens next.
     """
 
-    def __init__(self, body: httpx2.SyncByteStream, *, packed: bool, error: bool) -> None:
+    def __init__(
+        self, body: httpx2.SyncByteStream, *, packed: bool, error: bool, deadline: float
+    ) -> None:
         self._body = body
         self._packed = packed
         self._error = error
+        self._deadline = deadline
 
     def __iter__(self) -> Iterator[bytes]:
         if self._packed:
@@ -91,6 +95,8 @@ class _Bounded(httpx2.SyncByteStream):
             if size > MAX_ANSWER_BYTES:
                 yield from self._stop(f"an answer larger than {MAX_ANSWER_BYTES} bytes")
                 return
+            if time.monotonic() > self._deadline:
+                raise httpx2.ReadTimeout("the whole answer took too long")
             yield chunk
 
     def _stop(self, why: str) -> tuple[bytes, ...]:
@@ -106,12 +112,22 @@ class _BoundedTransport(httpx2.HTTPTransport):
     def handle_request(self, request: httpx2.Request) -> httpx2.Response:
         # A small packed answer can unpack to one that fills the memory.
         request.headers["Accept-Encoding"] = "identity"
+        # The client's timeout is for each read, so an answer that trickles in could last
+        # for ever; here it is for all of them together.
+        timeout = cast(dict[str, float | None], request.extensions.get("timeout", {})).get("read")
+        deadline = math.inf if timeout is None else time.monotonic() + timeout
         response = super().handle_request(request)
         packing = response.headers.get("Content-Encoding", "identity").strip().lower()
+        packed = packing not in ("", "identity")
+        error = response.status_code != HTTPStatus.OK
+        if packed and error:
+            # The body is left out, and some values of the header fail even without one.
+            del response.headers["Content-Encoding"]
         response.stream = _Bounded(
             cast(httpx2.SyncByteStream, response.stream),
-            packed=packing not in ("", "identity"),
-            error=response.status_code != HTTPStatus.OK,
+            packed=packed,
+            error=error,
+            deadline=deadline,
         )
         return response
 
