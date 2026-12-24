@@ -257,6 +257,36 @@ def test_a_bid_that_may_be_on_its_way_counts_as_spent(
     assert released(db, draft, freelancer_stub)
 
 
+@pytest.mark.parametrize("listed", [False, True])
+def test_a_bid_another_job_places_meanwhile_counts_once(  # noqa: PLR0913, PLR0917
+    db: Conn,
+    submitter: Submitter,
+    reader: Reader,
+    draft: str,
+    freelancer_stub: StubFreelancer,
+    listed: bool,
+) -> None:
+    # Of the six bids one is kept in reserve.
+    spent = [bid(10 + n) for n in range(4 if not listed else 3)]
+    freelancer_stub.success(BIDS, {"bids": [*spent, *([bid(2, id=77)] if listed else [])]})
+
+    def another_job() -> None:
+        other = insert_open_draft(db, 2, "submitting", claimed_ago=timedelta(0))
+        db.execute(
+            "UPDATE drafts SET status = 'submitted', submitted_remote_id = 77 WHERE id = %s",
+            (other,),
+        )
+        as_role(db, "fa_drafter")
+
+    reader.meanwhile = another_job
+    done = submitter.submit(draft)
+    if listed:
+        assert done.outcome is R.BID_PLACED
+    else:
+        assert done.outcome is R.NO_BIDS_LEFT
+        assert released(db, draft, freelancer_stub)
+
+
 @pytest.mark.parametrize(
     ("since_midnight", "outcome"),
     [(timedelta(seconds=1), R.CAPS_REACHED), (timedelta(minutes=-1), R.BID_PLACED)],

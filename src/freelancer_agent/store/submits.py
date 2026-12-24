@@ -69,6 +69,8 @@ class OtherSubmits:
     today: int
     # Their outcome is open: they may cost a bid Freelancer does not show yet.
     unsettled: int
+    # Freelancer's ids of the bids placed of late; each one was spent, listed or not.
+    placed: frozenset[int]
 
 
 class SubmitRepository(Repository):
@@ -136,22 +138,28 @@ class SubmitRepository(Repository):
         self._insert_audit("draft_moved", bid.draft_id, bid.project_id, None, details)
         return claim
 
-    def other_submits(self, claim: Claim, day_start: datetime) -> OtherSubmits:
+    def other_submits(
+        self, claim: Claim, *, day_start: datetime, placed_since: datetime
+    ) -> OtherSubmits:
         """``day_start`` is the owner's last midnight, as for every daily limit."""
         require_aware(day_start, "day_start")
+        require_aware(placed_since, "placed_since")
         row = self._run(
             "count the other submits",
             lambda: self._db.execute(
                 "SELECT count(*) FILTER (WHERE claimed_at >= %s),"
-                " count(*) FILTER (WHERE status <> 'submitted')"
+                " count(*) FILTER (WHERE status <> 'submitted'),"
+                " array_agg(submitted_remote_id)"
+                "   FILTER (WHERE status = 'submitted' AND claimed_at >= %s)"
                 " FROM drafts WHERE kind = 'bid' AND id <> %s"
                 " AND status IN ('submitting', 'submit_unknown', 'submitted')",
-                (day_start, claim.draft_id),
+                (day_start, placed_since, claim.draft_id),
             ).fetchone(),
         )
         if row is None:
             raise LookupError("a count is never empty")
-        return OtherSubmits(*row)
+        today, unsettled, placed = row
+        return OtherSubmits(today, unsettled, frozenset(placed or ()))
 
     def may_send(self, claim: Claim) -> bool:
         """The fence: whether this job still holds the draft and is early enough to send.

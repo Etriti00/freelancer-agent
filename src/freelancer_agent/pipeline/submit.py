@@ -30,9 +30,14 @@ from freelancer_agent.freelancer.bids import (
 )
 from freelancer_agent.freelancer.client import FreelancerApiError
 from freelancer_agent.freelancer.mapping import UnusableProjectError, pricing_context
-from freelancer_agent.freelancer.schemas import Bid, Project
+from freelancer_agent.freelancer.schemas import Bid, BidPage, Project
 from freelancer_agent.pipeline.cards import CardResult, CardsService
-from freelancer_agent.pipeline.discover import AllowanceUnknownError, bid_limit, bids_left
+from freelancer_agent.pipeline.discover import (
+    ALLOWANCE_WINDOW,
+    AllowanceUnknownError,
+    bid_limit,
+    bids_left,
+)
 from freelancer_agent.pipeline.reconcile import (
     OPEN_PROJECT,
     ReconcileReader,
@@ -132,11 +137,10 @@ class Submitter:
         # expected would look like proof that there is none.
         bids = self._reader.own_bids(user.id)
         project = self._reader.get_project(claim.project_id)
-        now = self._clock()
         return user.id, (
             _already_there(claim, bids.bids)
             or self._not_allowed(claim, project)
-            or self._too_many(claim, bids_left(bid_limit(user, self._config), bids, now), now)
+            or self._too_many(claim, bid_limit(user, self._config), bids)
             # Last, so that a pause of this very moment still counts.
             or self._paused()
         )
@@ -160,10 +164,20 @@ class Submitter:
             allowed = False
         return None if allowed else _never(Reason.PRICE_POLICY, StatusNote.PRICE_POLICY)
 
-    def _too_many(self, claim: Claim, left: int, now: datetime) -> _End | None:
-        others = self._repo.other_submits(claim, local_day_start(now, self._config))
+    def _too_many(self, claim: Claim, limit: int, bids: BidPage) -> _End | None:
+        now = self._clock()
+        others = self._repo.other_submits(
+            claim,
+            day_start=local_day_start(now, self._config),
+            placed_since=now - ALLOWANCE_WINDOW,
+        )
+        # Another job may have placed its bid after ``bids`` were read.
+        unseen = others.placed - {bid.id for bid in bids.bids}
         caps = self._config.caps
-        if left - others.unsettled <= caps.bids_kept_in_reserve:
+        if (
+            bids_left(limit, bids, now) - others.unsettled - len(unseen)
+            <= caps.bids_kept_in_reserve
+        ):
             return _again(Reason.NO_BIDS_LEFT, StatusNote.NO_BIDS_LEFT)
         if others.today >= caps.max_drafts_per_day:
             return _again(Reason.CAPS_REACHED, StatusNote.CAPS_REACHED)
