@@ -70,7 +70,8 @@ def test_a_project_is_rated_priced_and_stored(
     assert made["untrusted"]["price_rationale"] == "Within budget."
     assert seen["analysis"]["fit_score"] == made["fit_score"]
     calls = db.execute(
-        "SELECT role, outcome, cost_usd_micros > 0 FROM llm_calls WHERE project_id = %s ORDER BY id",
+        "SELECT role, outcome, cost_usd_micros > 0 FROM llm_calls WHERE project_id = %s"
+        " ORDER BY id",
         (number,),
     ).fetchall()
     assert calls == [("triage", "ok", True), ("analyst", "ok", True)]

@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Collection
 from pathlib import Path
 
 from freelancer_agent.config import AppConfig, ConfigError, load_config, require_secret
 from freelancer_agent.dispatch import WorkflowDispatcher
 from freelancer_agent.endpoints import Endpoints
 from freelancer_agent.llm.service import LLMService, build_role_models
-from freelancer_agent.llm.types import CallRecorder
-from freelancer_agent.mcp_server.analysing import MICROS, ROLES
+from freelancer_agent.llm.types import CallRecorder, Role
+from freelancer_agent.mcp_server.analysing import MICROS
 from freelancer_agent.mcp_server.tools import build_server
 from freelancer_agent.store.connection import connection_string
 from freelancer_agent.store.proposing import laptop_writer
@@ -31,9 +32,9 @@ def github() -> WorkflowDispatcher:
     return WorkflowDispatcher(repository, require_secret("github_token"), base_url=url)
 
 
-def models(config: AppConfig, recorder: CallRecorder) -> LLMService:
+def models(config: AppConfig, recorder: CallRecorder, roles: Collection[Role]) -> LLMService:
     """The models of the hourly run, within the budget of the day that both share."""
-    used = [role for role in ROLES if getattr(config.llm, role.value) is not None]
+    used = [role for role in roles if getattr(config.llm, role.value) is not None]
     return LLMService(
         build_role_models(config.llm, used, base_urls=endpoints().models),
         recorder,

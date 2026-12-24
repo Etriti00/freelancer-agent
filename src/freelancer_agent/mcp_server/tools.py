@@ -4,7 +4,7 @@ GitHub to send a bid the owner approved; the job there checks that itself."""
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Collection, Generator
 from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime
 from typing import Annotated, Any, Final
@@ -21,8 +21,8 @@ from freelancer_agent.domain.money import exact_minor
 from freelancer_agent.domain.pricing_policy import MAX_PERIOD_DAYS
 from freelancer_agent.domain.transitions import DraftStatus
 from freelancer_agent.llm.service import LLMService
-from freelancer_agent.llm.types import CallRecorder
-from freelancer_agent.mcp_server.analysing import Rated, rate
+from freelancer_agent.llm.types import CallRecorder, Role
+from freelancer_agent.mcp_server.analysing import ANALYSIS, Rated, for_one_call, open_project, rate
 from freelancer_agent.mcp_server.envelope import NOTICE, third_party
 from freelancer_agent.mcp_server.proposing import RefusedError, checked_bid
 from freelancer_agent.store.proposing import LaptopWriter, ProjectChangedError
@@ -31,7 +31,7 @@ from freelancer_agent.store.repository import DraftConflictError, StoreError
 
 type Open = Callable[[], AbstractContextManager[LaptopReader]]
 type OpenToWrite = Callable[[], AbstractContextManager[LaptopWriter]]
-type Models = Callable[[AppConfig, CallRecorder], LLMService]
+type Models = Callable[[AppConfig, CallRecorder, Collection[Role]], LLMService]
 # No ``type`` statement: the SDK looks at the type itself and would wrap this one.
 Answer = dict[str, Any]
 
@@ -143,8 +143,9 @@ def build_server(
         stores the analysis. The price is a suggestion within the owner's limits."""
         trace_id = uuid.uuid4().hex
         with _writing(writer, settings, "the analysis was not stored") as (db, config):
-            row = db.project_to_price(project_id)
-            rated = rate(models(config, db.calls), row, config, trace_id=trace_id)
+            project = open_project(db.project_to_price(project_id), config)
+            llm = for_one_call(models(config, db.calls, ANALYSIS), config)
+            rated = rate(llm, project, config, trace_id=trace_id)
             db.store_analysis(project_id, rated.analysed.record, trace_id=trace_id)
         return _rated(rated)
 

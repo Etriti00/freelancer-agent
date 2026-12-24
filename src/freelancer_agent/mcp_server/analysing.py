@@ -6,6 +6,8 @@ project, so the names of its skills are missing and only their numbers can be to
 
 from __future__ import annotations
 
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Final
 
@@ -24,7 +26,7 @@ from freelancer_agent.mcp_server.proposing import OPEN, RefusedError, price_limi
 from freelancer_agent.pipeline.analysis import Analysed, Skipped, Triaged, analyse, triage
 from freelancer_agent.store.reading import Row
 
-ROLES: Final = (Role.TRIAGE, Role.ANALYST, Role.FALLBACK)
+ANALYSIS: Final = (Role.TRIAGE, Role.ANALYST, Role.FALLBACK)
 MICROS: Final = 1_000_000
 
 
@@ -34,14 +36,26 @@ class Rated:
     analysed: Analysed
 
 
-def rate(llm: LLMService, row: Row | None, config: AppConfig, *, trace_id: str) -> Rated:
+def for_one_call(llm: LLMService, config: AppConfig) -> LLMService:
+    """The models with the limit of one run, so that one call cannot use up the day."""
+    return llm.within(Allowance(int(config.caps.run_llm_budget_usd * MICROS)))
+
+
+def rate(llm: LLMService, project: Project, config: AppConfig, *, trace_id: str) -> Rated:
     """Raises ``RefusedError`` with the reason when there is no analysis."""
-    project = _open_project(row, config)
-    allowance = Allowance(int(config.caps.run_llm_budget_usd * MICROS))
-    llm = llm.within(allowance)
-    try:
+    with refusing():
         triaged = triage(llm, project, config, trace_id=trace_id)
         analysed = analyse(llm, project, triaged, config, trace_id=trace_id)
+    if isinstance(analysed, Skipped):
+        raise RefusedError("the budget of the project is below the owner's minimum")
+    return Rated(triaged, analysed)
+
+
+@contextmanager
+def refusing() -> Generator[None]:
+    """Says in words why the models gave nothing."""
+    try:
+        yield
     except UnusableProjectError:
         raise RefusedError("the budget of the project cannot be used") from None
     except BudgetExceededError:
@@ -52,12 +66,10 @@ def rate(llm: LLMService, row: Row | None, config: AppConfig, *, trace_id: str) 
         raise RefusedError("the models cost more than one run may") from None
     except LLMUnavailableError as error:
         raise RefusedError(f"the models gave no usable answer: {error.code}") from None
-    if isinstance(analysed, Skipped):
-        raise RefusedError("the budget of the project is below the owner's minimum")
-    return Rated(triaged, analysed)
 
 
-def _open_project(row: Row | None, config: AppConfig) -> Project:
+def open_project(row: Row | None, config: AppConfig) -> Project:
+    """The stored project as the pipeline reads it, if one could bid on it."""
     if row is None:
         raise RefusedError("no such project is stored")
     if row["status"] != OPEN:
