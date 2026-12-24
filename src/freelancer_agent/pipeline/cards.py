@@ -19,7 +19,7 @@ A card is rebuilt from the database alone, so the hourly run, the command
 3. edits that card in place, or sends a new one when there was none or
    Telegram can no longer edit it, and records the message for the revision,
    unless another job drew the card meanwhile: then every button ends, and a pass
-   draws it once more. If that is overtaken as well, the next pass has to.
+   with time left draws it once more. Otherwise the next pass has to.
 
 ``redraw`` is the same for decide, after the owner's edit: it only edits the card
 the draft has, and it leaves a draft that cannot be shown to the next pass.
@@ -298,10 +298,14 @@ class CardsService:
         whose row the database will not give up is reported and the rest go on.
         """
         started = self._clock()
+
+        def late() -> bool:
+            return self._clock() - started > PASS_BUDGET_S
+
         outcomes: list[CardOutcome] = []
         down = False
         for draft_id, note in endings:
-            if down or self._clock() - started > PASS_BUDGET_S:
+            if down or late():
                 outcomes.append(CardOutcome(draft_id, CardResult.SKIPPED))
                 continue
             outcomes.append(self._alone(draft_id, partial(self.close, draft_id, note)))
@@ -309,16 +313,18 @@ class CardsService:
         if down:
             return outcomes
         for draft_id in self._repo.drafts_needing_cards(limit):
-            if self._clock() - started > PASS_BUDGET_S:
+            if late():
                 break
-            outcomes.append(self._alone(draft_id, partial(self._show_again, draft_id)))
+            outcomes.append(self._alone(draft_id, partial(self._show_again, draft_id, late)))
         return outcomes
 
-    def _show_again(self, draft_id: str) -> CardOutcome:
+    def _show_again(self, draft_id: str, late: Callable[[], bool]) -> CardOutcome:
         """``show``, and once more if another job drew the card meanwhile, which leaves
-        neither card with a working button."""
+        neither card with a working button, unless the time of the pass is up."""
         outcome = self.show(draft_id)
-        return self.show(draft_id) if outcome.result is CardResult.STALE else outcome
+        if outcome.result is not CardResult.STALE or late():
+            return outcome
+        return self.show(draft_id)
 
     @staticmethod
     def _alone(draft_id: str, step: Callable[[], CardOutcome]) -> CardOutcome:
