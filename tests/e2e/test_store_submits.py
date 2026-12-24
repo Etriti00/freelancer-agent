@@ -76,6 +76,7 @@ def test_a_claim_holds_what_was_approved(db: Conn, submits: SubmitRepository) ->
     assert claim.bid.text == "A proposal."
     assert claim.approved_hash == claim.bid.content_hash()
     assert (claim.exchange_rate, claim.hours_low_clamped) == (Decimal(1), None)
+    assert claim.project_type == "fixed"
     assert "A proposal." not in repr(claim)
     assert db.execute("SELECT approved_at FROM approvals").fetchone() == (claim.approved_at,)
     row = db.execute("SELECT status, submit_attempts, claimed_at FROM drafts").fetchone()

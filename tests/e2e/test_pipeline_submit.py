@@ -149,6 +149,8 @@ CLOSED = {**USD, "status": "closed"}
 POOR = {**USD, "budget": {"minimum": 5.0, "maximum": 60.0}}
 EUROS = {**USD, "currency": {"id": 8, "code": "EUR", "exchange_rate": 1.0}}
 UNPRICED = {**USD, "budget": {"minimum": 5.0}}
+# The approved price would now be one for each hour.
+HOURLY = {**USD, "type": "hourly"}
 
 
 @pytest.mark.parametrize(
@@ -158,8 +160,9 @@ UNPRICED = {**USD, "budget": {"minimum": 5.0}}
         (POOR, R.PRICE_POLICY, StatusNote.PRICE_POLICY),
         (EUROS, R.PRICE_POLICY, StatusNote.PRICE_POLICY),
         (UNPRICED, R.PRICE_POLICY, StatusNote.PRICE_POLICY),
+        (HOURLY, R.PRICE_POLICY, StatusNote.PRICE_POLICY),
     ],
-    ids=["closed", "budget", "currency", "no budget"],
+    ids=["closed", "budget", "currency", "no budget", "type"],
 )
 def test_a_project_that_changed_cancels_the_bid(  # noqa: PLR0913, PLR0917
     db: Conn,

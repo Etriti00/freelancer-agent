@@ -557,7 +557,8 @@ class Repository:
         A refresh updates what the API reports but never the runner's decision
         (disposition, skip reason) or when the project was first seen. A purged
         project gets back neither its text nor its client, and its client row is
-        not written, so a refetch cannot undo a purge or an erasure.
+        not written, so a refetch cannot undo a purge or an erasure. While a bid draft is
+        open the type stays what its price was made for; submit compares it.
         """
         params = self._project_params(project)
 
@@ -585,7 +586,10 @@ class Repository:
                 " title = CASE WHEN projects.purged_at IS NULL THEN EXCLUDED.title END,"
                 " description = CASE WHEN projects.purged_at IS NULL"
                 "   THEN EXCLUDED.description END,"
-                " type = EXCLUDED.type, budget_min_minor = EXCLUDED.budget_min_minor,"
+                " type = CASE WHEN EXISTS (SELECT 1 FROM drafts d WHERE d.project_id = projects.id"
+                "   AND d.kind = 'bid' AND d.status IN ('awaiting_approval', 'approved',"
+                "   'submitting', 'submit_unknown')) THEN projects.type ELSE EXCLUDED.type END,"
+                " budget_min_minor = EXCLUDED.budget_min_minor,"
                 " budget_max_minor = EXCLUDED.budget_max_minor, currency = EXCLUDED.currency,"
                 " exchange_rate = EXCLUDED.exchange_rate, skill_ids = EXCLUDED.skill_ids,"
                 " bid_count = EXCLUDED.bid_count, bid_avg_minor = EXCLUDED.bid_avg_minor,"

@@ -50,6 +50,8 @@ class Claim:
     approved_hash: str
     exchange_rate: Decimal
     hours_low_clamped: Decimal | None
+    # What the price was approved for: the whole project, or one hour of it.
+    project_type: str
     status: DraftStatus = field(default=DraftStatus.SUBMITTING, init=False)
 
     @property
@@ -91,10 +93,11 @@ class SubmitRepository(Repository):
             " coalesce(d.claimed_at + %s > clock_timestamp(), false),"
             " d.project_id, d.id::text, r.rev, r.amount_minor, r.currency, r.period_days, r.text,"
             " r.floor_minor, r.ceiling_minor, a.approved_at, a.content_hash,"
-            " r.exchange_rate, r.hours_low_clamped"
+            " r.exchange_rate, r.hours_low_clamped, p.type"
             " FROM drafts d JOIN approvals a ON a.draft_id = d.id"
             # What was approved, never what is current.
             " JOIN draft_revisions r ON r.draft_id = a.draft_id AND r.rev = a.rev"
+            " JOIN projects p ON p.id = d.project_id"
             " WHERE d.id = %s AND d.kind = 'bid' AND d.status = 'approved'"
             " FOR NO KEY UPDATE OF d",
             (ttl, CLAIM_STALLED_AFTER, draft_id),

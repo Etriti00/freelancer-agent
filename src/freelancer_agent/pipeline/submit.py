@@ -146,7 +146,8 @@ class Submitter:
             return _never(Reason.PROJECT_CLOSED, StatusNote.PROJECT_CLOSED)
         bid = claim.bid
         try:
-            allowed = may_still_send(
+            # 30 an hour must never go out as 30 for everything, nor the other way round.
+            allowed = project.type == claim.project_type and may_still_send(
                 from_minor(bid.amount_minor),
                 currency=bid.currency,
                 floor=from_minor(bid.floor_minor),

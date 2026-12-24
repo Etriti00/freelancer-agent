@@ -43,6 +43,7 @@ from freelancer_agent.store.repository import (
 from freelancer_agent.telegram.tokens import mint_token_set
 from tests.e2e.test_store_guards import add_revision
 from tests.fixtures.config_factory import make_config
+from tests.fixtures.drafts import insert_open_draft
 from tests.fixtures.freelancer_stub import project_json
 from tests.fixtures.hourly_world import World, server, world
 from tests.fixtures.postgres import as_role, insert_draft, reset_role
@@ -185,6 +186,19 @@ class TestDiscovery:
             "SELECT bid_count, disposition, skip_reason, first_seen_at FROM projects"
             " WHERE id = 40810453",
         ) == (41, "skipped_filter", "too_many_bids", first_seen)
+
+    def test_the_type_stays_what_an_open_draft_was_priced_for(
+        self, repo: Repository, db: Conn
+    ) -> None:
+        kind = "SELECT type FROM projects WHERE id = 7"
+        hourly = project(id=7, type="hourly")
+        insert_open_draft(db, 7, "approved")
+        as_role(db, "fa_drafter")
+        repo.upsert_project(hourly)
+        assert one(db, kind) == ("fixed",)
+        db.execute("UPDATE drafts SET status = 'cancelled'")
+        repo.upsert_project(hourly)
+        assert one(db, kind) == ("hourly",)
 
     def test_a_project_links_its_client_and_keeps_it_on_refresh(
         self, repo: Repository, db: Conn
