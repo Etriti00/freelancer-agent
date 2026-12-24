@@ -111,8 +111,8 @@ def submit_failed_alert(code: str, run_url: str | None) -> Card:
     if not _CODE.fullmatch(code):
         raise ValueError("a failure must be a short code")
     return _with_link(
-        f"An approved bid may not have been sent: {code}\n"
-        "The hourly run checks and tries again. Do not bid by hand before that.",
+        f"An approved bid may or may not have been sent: {code}\n"
+        "It is checked again soon. Do not bid by hand.",
         run_url,
     )
 

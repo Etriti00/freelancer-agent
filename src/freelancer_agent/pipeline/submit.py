@@ -81,13 +81,15 @@ class Submitted:
 _TEXTS: Final[Mapping[Reason, str]] = {
     Reason.API_REJECTED: "Freelancer refused it ({answer}). It is not tried again.",
     Reason.APPROVAL_MISMATCH: (
-        "cancelled, because the stored text or price is not what you approved."
-        " Check who can write to the database."
+        "cancelled and not sent, because the text or price in the database is not what you"
+        " approved. Check who can write to the database."
     ),
-    Reason.PRICE_POLICY: "cancelled, because the project changed and its price is not allowed.",
+    Reason.PRICE_POLICY: (
+        "cancelled and not sent, because the project changed and your price is not allowed now."
+    ),
     Reason.OUTCOME_UNKNOWN: (
         "Freelancer did not confirm it, so it may or may not have arrived."
-        " The hourly run checks it. Do not bid by hand before that."
+        " It is checked again soon. Do not bid by hand."
     ),
 }
 
@@ -96,11 +98,14 @@ def submit_text(done: Submitted) -> str | None:
     """What the owner must be told in a message of its own; None if the card says it all."""
     if done.not_saved:
         return (
-            "its result could not be saved. The hourly run checks it."
-            " Do not bid by hand before that."
+            "not sure if it was sent, and the result was not saved."
+            " It is checked again soon. Do not bid by hand."
         )
     if "preflight:401" in done.faults:
-        return "not sent, because Freelancer rejected the token. Rotate it."
+        return (
+            "not sent, because Freelancer rejected the token. Rotate it, then it is tried"
+            " again. The approval may expire."
+        )
     text = _TEXTS.get(done.outcome) if isinstance(done.outcome, Reason) else None
     if text is not None:
         return text.format(answer=done.answer)

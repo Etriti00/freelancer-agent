@@ -484,7 +484,7 @@ def test_a_job_that_lost_its_claim_does_nothing_more(  # noqa: PLR0913, PLR0917
     done = submitter.submit(draft)
     assert done == Submitted(Lost.CLAIM_LOST, 1, faults=("not_sent",))
     assert done.not_saved
-    assert "could not be saved" in (submit_text(done) or "")
+    assert "the result was not saved" in (submit_text(done) or "")
     assert (status(db, draft), posts(freelancer_stub)) == ("submit_unknown", 0)
     assert telegram_stub.calls == []
 

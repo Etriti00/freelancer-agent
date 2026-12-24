@@ -234,7 +234,7 @@ def test_a_job_killed_while_sending_never_leads_to_a_second_bid(
                 }
             ),
             "cancelled",
-            "its price is not allowed",
+            "your price is not allowed now",
         ),
     ],
     ids=["refused", "unclear", "token", "price"],
@@ -297,7 +297,7 @@ def test_a_result_that_cannot_be_saved_is_told_and_fails_the_job(
         )
     assert job.returncode == 1, printed
     (message,) = world.cards()
-    assert "could not be saved" in message["text"]
+    assert "the result was not saved" in message["text"]
     assert (world.drafts(), len(bids(world))) == ([(1, "submitting")], 1)
 
 
