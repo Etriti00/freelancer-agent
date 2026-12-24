@@ -21,7 +21,7 @@ permissions: {}
 
 jobs:
   submit:
-    if: github.ref == 'refs/heads/main' && vars.AGENT_ENABLED == 'true'
+    if: github.ref == 'refs/heads/main' && vars.AGENT_ENABLED == 'true' && inputs.task == 'submit'
     runs-on: ubuntu-latest
     environment: runner
     # The same group in every workflow that submits, so that two jobs for one draft wait

@@ -114,7 +114,8 @@ def test_the_event_is_put_nowhere_that_is_printed() -> None:
 def test_only_main_reaches_the_secrets_and_only_the_switch_starts_a_submit() -> None:
     run, decide, submit, later = (jobs(w)[name]["if"] for w, name, *_ in SECRET_JOBS)
     main, on = "github.ref == 'refs/heads/main'", "vars.AGENT_ENABLED == 'true'"
-    assert run == later == f"{main} && {on}"
+    assert run == f"{main} && {on}"
+    assert later == f"{main} && {on} && inputs.task == 'submit'"
     assert decide == main
     assert submit == f"!cancelled() && {main} && {on} && needs.decide.outputs.draft_id != ''"
     assert jobs(EVENT)["submit"]["needs"] == "decide"
