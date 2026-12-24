@@ -511,3 +511,10 @@ def test_a_response_that_does_not_match_leaves_no_client_text_in_the_error(
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
     assert "private" not in str(caught.value)
+
+
+def test_an_address_no_request_can_use_is_an_api_error() -> None:
+    client = FreelancerClient("https://*.example.test/api/", SecretStr("test-token"))
+    with pytest.raises(FreelancerApiError, match="InvalidURL") as failure:
+        client.get_self()
+    assert failure.value.code == "unavailable"

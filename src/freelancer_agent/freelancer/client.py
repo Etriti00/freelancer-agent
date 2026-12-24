@@ -283,17 +283,17 @@ class FreelancerClient:
         self, path: str, params: Params, deadline: float, remaining: float
     ) -> Mapping[str, object] | _Retry:
         per_op = min(self._timeout_s, remaining)
-        request = requests.Request(
-            "GET",
-            self._base_url + path,
-            params=list(params),
-            headers={
-                AUTH_HEADER: self._token.get_secret_value(),
-                "Accept-Encoding": "gzip, identity",
-                "User-Agent": default_user_agent(),
-            },
-        ).prepare()
         try:
+            request = requests.Request(
+                "GET",
+                self._base_url + path,
+                params=list(params),
+                headers={
+                    AUTH_HEADER: self._token.get_secret_value(),
+                    "Accept-Encoding": "gzip, identity",
+                    "User-Agent": default_user_agent(),
+                },
+            ).prepare()
             with closing(
                 self._http.send(request, stream=True, timeout=(per_op, per_op))
             ) as response:
