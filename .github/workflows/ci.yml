@@ -35,6 +35,27 @@ jobs:
         run: uv run pyright
       - name: Tests
         run: uv run pytest
+      # In this job, so that the protection of main already waits for it.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: worker/package.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: worker/pnpm-lock.yaml
+      - name: Worker
+        working-directory: worker
+        env:
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm run format
+          pnpm run typecheck # Also writes the types that the linter reads.
+          pnpm run lint
+          pnpm run test
+          pnpm run build
+          pnpm audit
 
   security:
     runs-on: ubuntu-latest

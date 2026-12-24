@@ -1,0 +1,24 @@
+"$schema" = "node_modules/wrangler/config-schema.json"
+name = "telegram-relay"
+main = "src/index.ts"
+compatibility_date = "2026-12-17"
+workers_dev = true
+preview_urls = false
+
+# Secrets, set with `wrangler secret put`: GITHUB_TOKEN, OWNER_ID, WEBHOOK_PATH_SECRET,
+# WEBHOOK_SECRET.
+[secrets]
+required = ["GITHUB_TOKEN", "OWNER_ID", "WEBHOOK_PATH_SECRET", "WEBHOOK_SECRET"]
+
+[vars]
+GITHUB_REPOSITORY = "Etriti00/freelancer-agent"
+
+[observability]
+enabled = true
+
+[observability.logs]
+# Only our own lines: the log of a call would hold the URL with its secret.
+invocation_logs = false
+
+[observability.traces]
+enabled = false # They hold the URL as well.

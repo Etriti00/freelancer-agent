@@ -1,0 +1,26 @@
+{
+  "name": "telegram-relay",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.28.0",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "format": "prettier --check .",
+    "lint": "eslint --max-warnings 0 .",
+    "typecheck": "wrangler types --env-file=.secrets.example && tsc --noEmit",
+    "build": "wrangler deploy --dry-run",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.13.2",
+    "@eslint/js": "10.0.1",
+    "eslint": "10.17.0",
+    "prettier": "3.10.3",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.77.0",
+    "vitest": "5.1.2",
+    "wrangler": "4.177.0"
+  }
+}
