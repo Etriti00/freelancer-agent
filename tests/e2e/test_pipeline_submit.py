@@ -382,7 +382,7 @@ def test_the_daily_limit_makes_a_bid_wait(  # noqa: PLR0913, PLR0917
         (BIDS, Reply(403), "account:403", SubmitNews.NO_ACCESS),
         (project_path(1), Reply(401), "preflight:401", SubmitNews.NO_ACCESS),
         # About the project alone: no reason to replace the token.
-        (project_path(1), Reply(403), "preflight:403", SubmitNews.PROJECT_HIDDEN),
+        (project_path(1), Reply(403), "preflight:403", SubmitNews.PROJECT_UNREAD),
         (SELF, Reply(503), "account:503", None),
         (
             SELF,
@@ -391,7 +391,7 @@ def test_the_daily_limit_makes_a_bid_wait(  # noqa: PLR0913, PLR0917
             None,
         ),
         (BIDS, Reply(500), "account:500", None),
-        (project_path(1), Reply(404), "preflight:404", SubmitNews.PROJECT_HIDDEN),
+        (project_path(1), Reply(404), "preflight:404", SubmitNews.PROJECT_UNREAD),
         (project_path(1), Reply(body="<html>"), "preflight:bad_answer", None),
     ],
 )

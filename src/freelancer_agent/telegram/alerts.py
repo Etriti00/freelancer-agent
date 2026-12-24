@@ -52,9 +52,9 @@ class SubmitNews(StrEnum):
         "not sent, because Freelancer rejected the token. Rotate it, then it is tried again."
         " The approval may expire."
     )
-    PROJECT_HIDDEN = (
-        "not sent yet, because Freelancer does not show the project now. It is tried again"
-        " until the approval expires."
+    PROJECT_UNREAD = (
+        "not sent yet, because the project could not be read from Freelancer. It is tried"
+        " again until the approval expires."
     )
 
 

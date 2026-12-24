@@ -224,7 +224,7 @@ def test_a_job_killed_while_sending_never_leads_to_a_second_bid(
         (POST, Reply(503), "submit_unknown", "Freelancer did not confirm it"),
         (SELF, Reply(401), "approved", "Rotate it"),
         (SELF, Reply(403), "approved", "Rotate it"),
-        (project_path(1), Reply(403), "approved", "does not show the project now"),
+        (project_path(1), Reply(403), "approved", "the project could not be read"),
         (
             project_path(1),
             Reply(
@@ -239,7 +239,7 @@ def test_a_job_killed_while_sending_never_leads_to_a_second_bid(
             "your price is no longer allowed",
         ),
     ],
-    ids=["refused", "unclear", "token_401", "token_403", "hidden", "price"],
+    ids=["refused", "unclear", "token_401", "token_403", "project", "price"],
 )
 def test_the_owner_hears_why_an_approved_bid_did_not_go_out(  # noqa: PLR0913, PLR0917
     world: World, config: Path, approved: str, path: str, reply: Reply, ends: str, says: str

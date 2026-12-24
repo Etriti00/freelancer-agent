@@ -87,8 +87,8 @@ _NEWS: Final[Mapping[Reason, SubmitNews]] = {
 }
 # When the project is read, a 403 can be about that project alone.
 _TOKEN_FAULTS: Final = frozenset({*(f"account:{code}" for code in TOKEN_REFUSED), "preflight:401"})
-# Freelancer hides the project from the owner, or the client took it away.
-_HIDDEN_FAULTS: Final = frozenset({"preflight:403", "preflight:404"})
+# Hidden from the owner or taken away; a 403 can also be a limit.
+_PROJECT_FAULTS: Final = frozenset({"preflight:403", "preflight:404"})
 
 
 def submit_news(done: Submitted) -> SubmitNews | StatusNote | None:
@@ -97,8 +97,8 @@ def submit_news(done: Submitted) -> SubmitNews | StatusNote | None:
         return SubmitNews.NOT_SAVED
     if not _TOKEN_FAULTS.isdisjoint(done.faults):
         return SubmitNews.NO_ACCESS
-    if not _HIDDEN_FAULTS.isdisjoint(done.faults):
-        return SubmitNews.PROJECT_HIDDEN
+    if not _PROJECT_FAULTS.isdisjoint(done.faults):
+        return SubmitNews.PROJECT_UNREAD
     news = _NEWS.get(done.outcome) if isinstance(done.outcome, Reason) else None
     return news or done.unshown
 
