@@ -36,6 +36,7 @@ SECRET_JOBS = [
     (EVENT, "decide", "telegram_event", "approver"),
     (EVENT, "submit", "submit", "runner"),
     (LATER, "submit", "submit", "runner"),
+    (LATER, "send_cards", "send_cards", "runner"),
 ]
 every_secret_job = pytest.mark.parametrize(
     ("workflow", "name", "command", "environment"), SECRET_JOBS, ids=str
@@ -92,6 +93,12 @@ def test_the_submit_job_gets_only_the_id_of_the_draft() -> None:
     assert outputs == {"draft_id": "${{ steps.run.outputs.draft_id }}"}
 
 
+def test_the_cards_job_gets_nothing_that_could_place_a_bid() -> None:
+    assert given(LATER, "send_cards", "send_cards") == expected(
+        TELL | {"FA_DATABASE_URL"}, {"AGENT_ENABLED", "DRY_RUN"}
+    )
+
+
 def test_the_event_is_put_nowhere_that_is_printed() -> None:
     """The log is public, and an expression inside a command would run what it says."""
     workflow = yaml.safe_load(text_of(EVENT))
@@ -112,10 +119,11 @@ def test_the_event_is_put_nowhere_that_is_printed() -> None:
 
 
 def test_only_main_reaches_the_secrets_and_only_the_switch_starts_a_submit() -> None:
-    run, decide, submit, later = (jobs(w)[name]["if"] for w, name, *_ in SECRET_JOBS)
+    run, decide, submit, later, cards = (jobs(w)[name]["if"] for w, name, *_ in SECRET_JOBS)
     main, on = "github.ref == 'refs/heads/main'", "vars.AGENT_ENABLED == 'true'"
     assert run == f"{main} && {on}"
     assert later == f"{main} && {on} && inputs.task == 'submit'"
+    assert cards == f"{main} && {on} && inputs.task == 'send_cards'"
     assert decide == main
     assert submit == f"!cancelled() && {main} && {on} && needs.decide.outputs.draft_id != ''"
     assert jobs(EVENT)["submit"]["needs"] == "decide"
@@ -127,7 +135,7 @@ def test_every_job_may_do_only_what_it_needs() -> None:
     read = {"contents": "read"}
     starts = read | {"actions": "write"}
     given = [jobs(workflow)[name]["permissions"] for workflow, name, *_ in SECRET_JOBS]
-    assert given == [starts, starts, read, read]
+    assert given == [starts, starts, read, read, read]
 
 
 def test_a_bid_that_waited_goes_out_exactly_like_one_that_did_not() -> None:
@@ -145,6 +153,14 @@ def test_no_event_of_the_owner_and_no_submit_is_ever_replaced_by_a_newer_one() -
     assert "concurrency" not in jobs(EVENT)["decide"]
     assert jobs(EVENT)["submit"]["concurrency"] == {
         "group": "submit-${{ needs.decide.outputs.draft_id }}",
+        "cancel-in-progress": False,
+    }
+
+
+def test_two_runs_never_draw_the_same_card() -> None:
+    """Both would end the buttons of the other. One that still waits may be replaced."""
+    assert jobs(LATER)["send_cards"]["concurrency"] == {
+        "group": "cards",
         "cancel-in-progress": False,
     }
 
@@ -181,10 +197,10 @@ def test_the_owner_can_still_be_told_after_any_step_was_killed(
     one = jobs(workflow)[name]
     installed, bare = one["steps"][-2:]
     assert installed is step(one, "failed")
-    assert installed["env"] == {
-        "FAILED_COMMAND": command,
-        **{secret: f"${{{{ secrets.{secret} }}}}" for secret in TELL},
-    }
+    # Nothing else: neither needs it, and no other test looks at these two steps.
+    assert bare["env"] == {secret: f"${{{{ secrets.{secret} }}}}" for secret in TELL}
+    assert installed["env"] == {"FAILED_COMMAND": command, **bare["env"]}
+    assert "env" not in yaml.safe_load(text_of(workflow))  # Every step would inherit it.
     ended = "(failure() || cancelled()) && steps.install.outcome"
     assert installed["if"] == f"{ended} == 'success' && steps.run.outputs.alerted != 'true'"
     assert bare["if"] == f"{ended} != 'success'"
@@ -199,8 +215,14 @@ def test_the_owner_can_still_be_told_after_any_step_was_killed(
         ("hourly", "run", "Hourly run failed: setup"),
         (EVENT, "decide", "Your tap or message was not carried out: setup. Please send it again."),
         (EVENT, "submit", "An approved bid was not sent yet: setup. It is tried again soon."),
+        (
+            LATER,
+            "send_cards",
+            "The card of a new draft may be missing: setup."
+            " If the draft still waits, the next hourly run in your active hours sends it.",
+        ),
     ],
-    ids=["hourly", "decide", "submit"],
+    ids=["hourly", "decide", "submit", "send_cards"],
 )
 def test_a_failed_setup_is_told_with_nothing_but_curl(  # noqa: PLR0913, PLR0917
     telegram_stub: StubTelegram, tmp_path: Path, workflow: str, name: str, says: str, refused: bool

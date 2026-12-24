@@ -1,9 +1,12 @@
 name: mcp-dispatch
 
-# Places one bid that the owner approved and that still waits, after a pause or a job that
-# died. The hourly run and the decide job start it, and anybody who may start workflows can:
-# the command itself looks up in the database what the owner approved, and sends nothing
-# else. The id of the draft is no secret, so the log may show it.
+# submit: places one bid that the owner approved and that still waits, after a pause or a job
+# that died. The hourly run and the decide job start it.
+# send_cards: shows the owner the drafts that have no working card yet. The owner's computer
+# starts it after it made one, since it has no way to reach Telegram.
+# Anybody who may start workflows can start both: the commands themselves look up in the
+# database what is due, and do nothing else. The id of a draft is no secret, so the log may
+# show it.
 on:
   workflow_dispatch:
     inputs:
@@ -11,10 +14,10 @@ on:
         description: What to do
         required: true
         type: choice
-        options: [submit]
+        options: [submit, send_cards]
       draft_id:
-        description: The id of the approved draft
-        required: true
+        description: The id of the approved draft, only for submit
+        required: false
         type: string
 
 permissions: {}
@@ -80,5 +83,63 @@ jobs:
         run: |
           link="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           printf '{"chat_id":%s,"text":"An approved bid was not sent yet: setup. It is tried again soon.\\nRun: %s"}' "$FA_OWNER_CHAT_ID" "$link" |
+            curl -fsS --max-time 20 --retry 2 -o /dev/null -H 'Content-Type: application/json' -d @- \
+              "https://api.telegram.org/bot$FA_TELEGRAM_BOT_TOKEN/sendMessage"
+
+  send_cards:
+    if: github.ref == 'refs/heads/main' && vars.AGENT_ENABLED == 'true' && inputs.task == 'send_cards'
+    runs-on: ubuntu-latest
+    environment: runner
+    # A run that still waits may be replaced by a newer one: each sends all cards that miss.
+    concurrency:
+      group: cards
+      cancel-in-progress: false
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      PYTHONPATH: src
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        timeout-minutes: 3
+        with:
+          version: "0.13.17"
+          checksum: aed32e5d7f83da8d91dc5cd266791282eb2c4d0393ae825d26786d1cf72ac55c
+          enable-cache: false
+      - name: Install
+        id: install
+        timeout-minutes: 5
+        run: uv sync --frozen --no-dev --no-install-project --no-build
+      - name: Run
+        id: run
+        timeout-minutes: 5
+        env:
+          AGENT_ENABLED: ${{ vars.AGENT_ENABLED }}
+          DRY_RUN: ${{ vars.DRY_RUN }}
+          FA_OWNER_CHAT_ID: ${{ secrets.FA_OWNER_CHAT_ID }}
+          FA_TELEGRAM_BOT_TOKEN: ${{ secrets.FA_TELEGRAM_BOT_TOKEN }}
+          FA_DATABASE_URL: ${{ secrets.FA_DATABASE_URL }}
+        run: .venv/bin/python -m freelancer_agent.runner send_cards
+      - name: Tell the owner
+        if: (failure() || cancelled()) && steps.install.outcome == 'success' && steps.run.outputs.alerted != 'true'
+        timeout-minutes: 2
+        env:
+          FAILED_COMMAND: send_cards
+          FA_OWNER_CHAT_ID: ${{ secrets.FA_OWNER_CHAT_ID }}
+          FA_TELEGRAM_BOT_TOKEN: ${{ secrets.FA_TELEGRAM_BOT_TOKEN }}
+        run: .venv/bin/python -m freelancer_agent.runner failed
+      - name: Tell the owner without the package
+        if: (failure() || cancelled()) && steps.install.outcome != 'success'
+        timeout-minutes: 2
+        env:
+          FA_OWNER_CHAT_ID: ${{ secrets.FA_OWNER_CHAT_ID }}
+          FA_TELEGRAM_BOT_TOKEN: ${{ secrets.FA_TELEGRAM_BOT_TOKEN }}
+        run: |
+          link="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          printf '{"chat_id":%s,"text":"The card of a new draft may be missing: setup. If the draft still waits, the next hourly run in your active hours sends it.\\nRun: %s"}' "$FA_OWNER_CHAT_ID" "$link" |
             curl -fsS --max-time 20 --retry 2 -o /dev/null -H 'Content-Type: application/json' -d @- \
               "https://api.telegram.org/bot$FA_TELEGRAM_BOT_TOKEN/sendMessage"

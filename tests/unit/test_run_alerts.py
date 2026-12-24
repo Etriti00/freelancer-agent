@@ -12,6 +12,7 @@ from freelancer_agent.telegram.alerts import (
     MAX_PROJECTS,
     RunReport,
     SubmitNews,
+    cards_failed_alert,
     event_alert,
     rejected_actor_alert,
     run_alert,
@@ -48,7 +49,7 @@ def test_a_run_with_nothing_to_report_sends_nothing(url: str | None) -> None:
         ({"token_refused": True}, "Freelancer token rejected, rotate it"),
         (
             {"faults": {"b:1": 3, "a:401": 1, "c:1": 2}},
-            "Problems left for the next run: b:1 x3, a:401, c:1 x2",
+            "Problems in this run: b:1 x3, a:401, c:1 x2",
         ),
     ],
 )
@@ -81,7 +82,7 @@ def test_all_facts_keep_their_order_and_the_link_comes_last() -> None:
             "No new draft for 48 hours: check the skill ids and filters",
             "Bid allowance could not be read: no new drafts this run",
             "Project search was cut at the configured maximum",
-            "Problems left for the next run: project:401",
+            "Problems in this run: project:401",
             f"Run: {URL}",
         ]
     )
@@ -100,7 +101,7 @@ def test_long_project_lists_are_cut_with_their_count(extra: int, last: str | Non
 def test_long_fault_lists_are_cut_with_their_count(extra: int, end: str) -> None:
     faults = [f"f:{n}" for n in range(MAX_FAULTS + extra)]
     assert text(faults=dict.fromkeys(faults, 1)) == (
-        "Problems left for the next run: " + ", ".join(faults[:MAX_FAULTS]) + end
+        "Problems in this run: " + ", ".join(faults[:MAX_FAULTS]) + end
     )
 
 
@@ -153,7 +154,7 @@ def test_a_report_does_not_change_after_its_check() -> None:
     faults["free text"] = 1
     card = run_alert(report)
     assert card is not None
-    assert card.text == "Problems left for the next run: a:1"
+    assert card.text == "Problems in this run: a:1"
 
 
 @pytest.mark.parametrize("url", [None, URL])
@@ -241,6 +242,8 @@ def test_submit_alerts_take_only_short_codes(code: str) -> None:
         submit_alert(5, SubmitNews.REFUSED, URL, answer=code)
     with pytest.raises(ValueError, match="short code"):
         submit_failed_alert(code, URL)
+    with pytest.raises(ValueError, match="short code"):
+        cards_failed_alert(["card:ok", code], URL)
 
 
 def test_a_submit_that_broke_off_says_nobody_knows() -> None:
@@ -248,3 +251,27 @@ def test_a_submit_that_broke_off_says_nobody_knows() -> None:
         "An approved bid may or may not have been sent: OSError:7\n"
         f"It is checked again soon. Do not bid by hand.\nRun: {URL}"
     )
+
+
+def test_an_hourly_run_tells_of_a_cancelled_draft_apart_from_its_problems() -> None:
+    card = run_alert(RunReport("ok", None, faults={"notice:http_502": 1, "a": 2}))
+    assert card is not None
+    problems, cancelled, nothing = card.text.split("\n")
+    assert problems == "Problems in this run: a x2"
+    assert cancelled.startswith("A draft was cancelled")
+    assert cancelled.endswith("was not sent: notice:http_502")
+    assert nothing == "Nothing was submitted."
+    alone = run_alert(RunReport("ok", None, faults={"notice:http_502": 1}))
+    assert alone is not None
+    assert "Problems" not in alone.text
+
+
+def test_missing_cards_and_untold_cancellations_are_told_apart() -> None:
+    missing = "The card of a new draft may be missing: card:send_failed:http_502\n"
+    untold = "the message about it was not sent: notice:http_502\nNothing was submitted.\n"
+    both = cards_failed_alert(["notice:http_502", "card:send_failed:http_502"], URL).text
+    assert both.startswith(missing)
+    assert untold in both
+    assert "sends it" not in cards_failed_alert(["notice:http_502"], URL).text
+    with pytest.raises(ValueError, match="short code"):
+        cards_failed_alert([], URL)
