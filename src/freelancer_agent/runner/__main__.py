@@ -68,7 +68,7 @@ from freelancer_agent.telegram.alerts import (
 )
 from freelancer_agent.telegram.client import API_BASE_URL as TELEGRAM_URL
 from freelancer_agent.telegram.client import TelegramClient, TelegramError
-from freelancer_agent.telegram.event import EventError, read_event
+from freelancer_agent.telegram.event import EventError, raw_token, read_event
 from freelancer_agent.telegram.render import Card
 
 _LOG: Final = logging.getLogger("freelancer_agent.runner")
@@ -271,7 +271,12 @@ def _decide(
     run_id: int,
     start_submit: Callable[[str], str | None] | None,
 ) -> Decided:
-    event = read_event(_sent_event(env), contact.owner_chat_id)
+    sent = _sent_event(env)
+    token = raw_token(sent)
+    if token is not None:
+        # Nothing prints it. Should that ever change, GitHub shows *** instead.
+        print(f"::add-mask::{token}", flush=True)
+    event = read_event(sent, contact.owner_chat_id)
     config = load_config(Path(env.get("FA_CONFIG") or "config/config.yaml"))
     links = tuple(AllowedLink.parse(spec) for spec in config.profile.allowed_links)
     with connect(require_secret("database_url")) as connection:

@@ -72,9 +72,12 @@ class Finished:
     github_output: str
 
 
+MASK = "::add-mask::"  # GitHub hides what follows in the rest of the log.
+
+
 def events(printed: str) -> list[dict[str, Any]]:
     """The log lines without what differs from run to run."""
-    lines = [json.loads(line) for line in printed.splitlines()]
+    lines = [json.loads(line) for line in printed.splitlines() if not line.startswith(MASK)]
     dropped = ("timestamp", "level", "component", "github_run_id")
     return [{k: v for k, v in line.items() if k not in dropped} for line in lines]
 

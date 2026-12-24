@@ -17,6 +17,7 @@ from freelancer_agent.telegram.event import (
     OtherEvent,
     ReplyEvent,
     TapEvent,
+    raw_token,
     read_event,
 )
 from freelancer_agent.telegram.tokens import mint_token_set, token_hash
@@ -60,6 +61,18 @@ def test_a_reply_keeps_its_text_as_it_is() -> None:
     found = read_event(event(reply_to_message_id=5, text=text), OWNER)
     assert found == ReplyEvent(7, 5, text)
     assert "rm" not in repr(found)
+
+
+def test_the_token_to_hide_is_found_whoever_sent_it() -> None:
+    assert raw_token(event(kind="callback", token=TOKEN, from_id=43)) == TOKEN
+
+
+@pytest.mark.parametrize(
+    "raw", ["", event(), event(**{"token": "x\n::error::y"}), event(token=TOKEN + "\n")]
+)
+def test_nothing_but_a_real_token_is_hidden(raw: str) -> None:
+    """It is printed as a command to GitHub, so no other text may get there."""
+    assert raw_token(raw) is None
 
 
 @pytest.mark.parametrize("command", list(Command))
