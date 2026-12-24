@@ -134,8 +134,9 @@ class _Odd(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         _, status, how = self.path.split("/")
-        self.close_connection = True
         self.send_response(int(status))
+        # Announced, or the client may use the connection again while it is being closed.
+        self.send_header("Connection", "close")
         if how == "broken":
             self.send_header("Content-Length", "100")
             self.end_headers()
