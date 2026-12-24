@@ -12,8 +12,8 @@ constraint name: psycopg's own message quotes the failing row, which holds clien
 text that must not reach logs or ``runs.error`` (spec sections 5 and 9).
 
 Card reads and approval token minting serve the cards service (plan item 9);
-``open_bid_drafts`` and ``move_draft`` serve reconcile (item 10). Decide and
-submit access arrive with those services (items 11 and 12).
+``open_bid_drafts`` and ``move_draft`` serve reconcile (item 10). What decide and
+submit need is in ``decisions`` and ``submits``.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any, Final, LiteralString, cast
+from typing import Any, Final, LiteralString, Protocol, cast
 
 import psycopg
 from psycopg import errors, sql
@@ -89,6 +89,7 @@ SUBMIT_OVERDUE_AFTER = timedelta(minutes=5)
 _PROJECT_FACTS = {
     Reason.PROJECT_CLOSED: Disposition.CLOSED,
     Reason.OWN_BID_FOUND: Disposition.BID_SUBMITTED,
+    Reason.BID_PLACED: Disposition.BID_SUBMITTED,
 }
 _DRAFT_LAPSED = frozenset({Reason.DRAFT_TTL, Reason.APPROVAL_EXPIRED})
 
@@ -96,7 +97,8 @@ _DRAFT_LAPSED = frozenset({Reason.DRAFT_TTL, Reason.APPROVAL_EXPIRED})
 # than ``move_draft`` does and have their own methods.
 _RECONCILE_REASONS = frozenset(
     {
-        *_PROJECT_FACTS,
+        Reason.PROJECT_CLOSED,
+        Reason.OWN_BID_FOUND,
         *_DRAFT_LAPSED,
         Reason.OUTCOME_UNKNOWN,
         Reason.PROVEN_ABSENT,
@@ -412,7 +414,7 @@ def store_failure(error: psycopg.Error) -> _Failure:
     )
 
 
-def _require_aware(moment: datetime, name: str) -> None:
+def require_aware(moment: datetime, name: str) -> None:
     if moment.tzinfo is None:
         raise ValueError(f"{name} must be timezone aware")
 
@@ -500,6 +502,19 @@ class OpenDraft:
     stalled: bool
     # Approved long enough ago that the submit run the approval started was lost.
     overdue: bool
+
+
+class MovingDraft(Protocol):
+    """What is needed to write a move, whoever read the draft."""
+
+    @property
+    def draft_id(self) -> str: ...
+    @property
+    def project_id(self) -> int: ...
+    @property
+    def status(self) -> DraftStatus: ...
+    @property
+    def claimed_at(self) -> datetime | None: ...
 
 
 class Repository:
@@ -726,7 +741,7 @@ class Repository:
         ``limit``, one client's flood of posts must not hide the others every time.
         Those in ``last`` follow after all others.
         """
-        _require_aware(since, "since")
+        require_aware(since, "since")
         if limit <= 0:
             raise ValueError("the limit must be positive")
         rows = self._run(
@@ -797,7 +812,7 @@ class Repository:
 
     def drafts_created_since(self, since: datetime) -> int:
         """Runner drafts created at or after ``since`` (the daily cap)."""
-        _require_aware(since, "since")
+        require_aware(since, "since")
         return self._count(
             "count drafts created",
             "SELECT count(*) FROM drafts WHERE source = 'runner' AND created_at >= %s",
@@ -811,7 +826,7 @@ class Repository:
         so no search is no stall. The runs between are not looked at: when a pause of a
         few days ends, up to a day of it can count as time without a draft.
         """
-        _require_aware(since, "since")
+        require_aware(since, "since")
         row = self._run(
             "look for a stall",
             lambda: self._db.execute(
@@ -1407,40 +1422,50 @@ class Repository:
                 reason,
                 TransitionContext(unknown_recoveries=recoveries, approval_valid=approval_valid),
             )
-            self._db.execute(
-                "UPDATE drafts SET status = %s, unknown_recoveries = unknown_recoveries + %s,"
-                " submitted_remote_id = %s WHERE id = %s",
-                (target.value, int(reason is Reason.PROVEN_ABSENT), remote_id, draft.draft_id),
-            )
-            self._db.execute(
-                "UPDATE approval_tokens SET used_at = now()"
-                " WHERE draft_id = %s AND used_at IS NULL",
-                (draft.draft_id,),
-            )
-            self._settle_project(draft, reason)
-            details: dict[str, object] = {
-                "from": draft.status.value,
-                "to": target.value,
-                "reason": reason.value,
-                "rev": rev,
-            }
-            # The audit log outlives the draft, so it has to say which claim and bid.
-            if draft.claimed_at is not None:
-                details["claimed_at"] = draft.claimed_at.astimezone(UTC).isoformat()
-            if remote_id is not None:
-                details["remote_id"] = remote_id
-            self._insert_audit(
-                "draft_moved",
-                draft.draft_id,
-                draft.project_id,
-                None,
-                details,
-            )
+            self._apply_move(draft, target, reason, rev, remote_id)
             return True
 
         return self._run("move draft", work)
 
-    def _settle_project(self, draft: OpenDraft, reason: Reason) -> None:
+    def _apply_move(
+        self,
+        draft: MovingDraft,
+        target: DraftStatus,
+        reason: Reason,
+        rev: int,
+        remote_id: int | None,
+    ) -> None:
+        """What every move of a checked and locked draft writes, in the caller's transaction."""
+        self._db.execute(
+            "UPDATE drafts SET status = %s, unknown_recoveries = unknown_recoveries + %s,"
+            " submitted_remote_id = %s WHERE id = %s",
+            (target.value, int(reason is Reason.PROVEN_ABSENT), remote_id, draft.draft_id),
+        )
+        self._db.execute(
+            "UPDATE approval_tokens SET used_at = now() WHERE draft_id = %s AND used_at IS NULL",
+            (draft.draft_id,),
+        )
+        self._settle_project(draft, reason)
+        details: dict[str, object] = {
+            "from": draft.status.value,
+            "to": target.value,
+            "reason": reason.value,
+            "rev": rev,
+        }
+        # The audit log outlives the draft, so it has to say which claim and bid.
+        if draft.claimed_at is not None:
+            details["claimed_at"] = draft.claimed_at.astimezone(UTC).isoformat()
+        if remote_id is not None:
+            details["remote_id"] = remote_id
+        self._insert_audit(
+            "draft_moved",
+            draft.draft_id,
+            draft.project_id,
+            None,
+            details,
+        )
+
+    def _settle_project(self, draft: MovingDraft, reason: Reason) -> None:
         fact = _PROJECT_FACTS.get(reason)
         if fact is not None:
             self._db.execute(
@@ -1542,7 +1567,7 @@ class Repository:
 
     def llm_cost_since(self, since: datetime) -> int:
         """Total recorded LLM cost in USD micros from ``since`` (the daily cap)."""
-        _require_aware(since, "since")
+        require_aware(since, "since")
         return self._count(
             "sum llm cost",
             "SELECT coalesce(sum(cost_usd_micros), 0)::bigint FROM llm_calls"
@@ -1553,7 +1578,7 @@ class Repository:
     def runner_events(self, events: Collection[str], since: datetime) -> list[tuple[str, int]]:
         """The runner's audit events of these kinds about projects without a draft, as
         (event, project)."""
-        _require_aware(since, "since")
+        require_aware(since, "since")
         rows = self._run(
             "list audit events",
             lambda: self._db.execute(
@@ -1570,7 +1595,7 @@ class Repository:
     def recorded_since(self, event: str, since: datetime, details: dict[str, object]) -> bool:
         """Whether the runner recorded this event with these details, about no draft,
         since then."""
-        _require_aware(since, "since")
+        require_aware(since, "since")
         row = self._run(
             "look for an audit event",
             lambda: self._db.execute(
@@ -1597,7 +1622,7 @@ class Repository:
 
     def advance_watermark(self, to: datetime) -> None:
         """Move the discovery watermark forward; an older value is ignored."""
-        _require_aware(to, "the watermark")
+        require_aware(to, "the watermark")
         self._run(
             "advance watermark",
             lambda: self._db.execute(
