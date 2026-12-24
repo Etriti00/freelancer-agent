@@ -20,7 +20,7 @@ from freelancer_agent.domain.transitions import (
     TransitionContext,
     check_transition,
 )
-from freelancer_agent.store.repository import CLAIM_STALLED_AFTER, Repository
+from freelancer_agent.store.repository import CLAIM_STALLED_AFTER, Repository, require_aware
 
 # A POST may start only this long after its claim. With the 30 seconds it may take, it is
 # over long before anybody may judge the claim (CLAIM_STALLED_AFTER).
@@ -63,7 +63,7 @@ class Claim:
 
 @dataclass(frozen=True, slots=True)
 class OtherSubmits:
-    # Claimed since the owner's midnight and not known to have failed.
+    # Claimed since the owner's midnight, and being sent, sent or possibly sent.
     today: int
     # Their outcome is open: they may cost a bid Freelancer does not show yet.
     unsettled: int
@@ -135,6 +135,7 @@ class SubmitRepository(Repository):
 
     def other_submits(self, claim: Claim, day_start: datetime) -> OtherSubmits:
         """``day_start`` is the owner's last midnight, as for every daily limit."""
+        require_aware(day_start, "day_start")
         row = self._run(
             "count the other submits",
             lambda: self._db.execute(

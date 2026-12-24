@@ -414,7 +414,7 @@ def store_failure(error: psycopg.Error) -> _Failure:
     )
 
 
-def _require_aware(moment: datetime, name: str) -> None:
+def require_aware(moment: datetime, name: str) -> None:
     if moment.tzinfo is None:
         raise ValueError(f"{name} must be timezone aware")
 
@@ -741,7 +741,7 @@ class Repository:
         ``limit``, one client's flood of posts must not hide the others every time.
         Those in ``last`` follow after all others.
         """
-        _require_aware(since, "since")
+        require_aware(since, "since")
         if limit <= 0:
             raise ValueError("the limit must be positive")
         rows = self._run(
@@ -812,7 +812,7 @@ class Repository:
 
     def drafts_created_since(self, since: datetime) -> int:
         """Runner drafts created at or after ``since`` (the daily cap)."""
-        _require_aware(since, "since")
+        require_aware(since, "since")
         return self._count(
             "count drafts created",
             "SELECT count(*) FROM drafts WHERE source = 'runner' AND created_at >= %s",
@@ -826,7 +826,7 @@ class Repository:
         so no search is no stall. The runs between are not looked at: when a pause of a
         few days ends, up to a day of it can count as time without a draft.
         """
-        _require_aware(since, "since")
+        require_aware(since, "since")
         row = self._run(
             "look for a stall",
             lambda: self._db.execute(
@@ -1567,7 +1567,7 @@ class Repository:
 
     def llm_cost_since(self, since: datetime) -> int:
         """Total recorded LLM cost in USD micros from ``since`` (the daily cap)."""
-        _require_aware(since, "since")
+        require_aware(since, "since")
         return self._count(
             "sum llm cost",
             "SELECT coalesce(sum(cost_usd_micros), 0)::bigint FROM llm_calls"
@@ -1578,7 +1578,7 @@ class Repository:
     def runner_events(self, events: Collection[str], since: datetime) -> list[tuple[str, int]]:
         """The runner's audit events of these kinds about projects without a draft, as
         (event, project)."""
-        _require_aware(since, "since")
+        require_aware(since, "since")
         rows = self._run(
             "list audit events",
             lambda: self._db.execute(
@@ -1595,7 +1595,7 @@ class Repository:
     def recorded_since(self, event: str, since: datetime, details: dict[str, object]) -> bool:
         """Whether the runner recorded this event with these details, about no draft,
         since then."""
-        _require_aware(since, "since")
+        require_aware(since, "since")
         row = self._run(
             "look for an audit event",
             lambda: self._db.execute(
@@ -1622,7 +1622,7 @@ class Repository:
 
     def advance_watermark(self, to: datetime) -> None:
         """Move the discovery watermark forward; an older value is ignored."""
-        _require_aware(to, "the watermark")
+        require_aware(to, "the watermark")
         self._run(
             "advance watermark",
             lambda: self._db.execute(

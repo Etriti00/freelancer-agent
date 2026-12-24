@@ -249,6 +249,8 @@ def test_the_other_submits_are_counted(db: Conn, submits: SubmitRepository) -> N
     since = datetime.now(UTC) - day / 2
     assert submits.other_submits(claim, since) == OtherSubmits(today=2, unsettled=2)
     assert submits.other_submits(claim, since - day) == OtherSubmits(today=4, unsettled=2)
+    with pytest.raises(ValueError, match="day_start"):
+        submits.other_submits(claim, since.replace(tzinfo=None))
 
 
 def test_two_jobs_at_once_make_one_claim(world: World) -> None:
