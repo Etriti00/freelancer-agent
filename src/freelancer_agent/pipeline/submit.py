@@ -8,12 +8,12 @@ settles it by looking for the bid.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
-from typing import assert_never
+from typing import Final, assert_never
 
 from freelancer_agent.config import AppConfig
 from freelancer_agent.domain.money import from_minor
@@ -28,9 +28,9 @@ from freelancer_agent.freelancer.bids import (
     SendResult,
     Unknown,
 )
-from freelancer_agent.freelancer.client import FreelancerApiError
+from freelancer_agent.freelancer.client import TOKEN_REFUSED, FreelancerApiError
 from freelancer_agent.freelancer.mapping import UnusableProjectError, pricing_context
-from freelancer_agent.freelancer.schemas import Bid, BidPage, Project
+from freelancer_agent.freelancer.schemas import Bid, BidPage, Project, SelfUser
 from freelancer_agent.pipeline.cards import CardResult, CardsService
 from freelancer_agent.pipeline.discover import (
     ALLOWANCE_WINDOW,
@@ -46,7 +46,10 @@ from freelancer_agent.pipeline.reconcile import (
 )
 from freelancer_agent.store.repository import StoreError
 from freelancer_agent.store.submits import Claim, ClaimRefusal, SubmitRepository
+from freelancer_agent.telegram.alerts import SubmitNews
 from freelancer_agent.telegram.render import StatusNote
+
+_SETTLE: Final = "settle:store:"
 
 
 class Lost(StrEnum):
@@ -64,8 +67,40 @@ class Submitted:
     # Freelancer's answer to a bid it refused.
     answer: str | None = None
     faults: tuple[str, ...] = ()
-    # Why the card does not show how it ended.
+    # Why the card does not show how it ended, and what it should say.
     card_problem: str | None = None
+    unshown: StatusNote | None = None
+
+    @property
+    def not_saved(self) -> bool:
+        """The database does not hold how this job ended."""
+        return self.outcome is Lost.CLAIM_LOST or any(
+            code.startswith(_SETTLE) for code in self.faults
+        )
+
+
+_NEWS: Final[Mapping[Reason, SubmitNews]] = {
+    Reason.API_REJECTED: SubmitNews.REFUSED,
+    Reason.APPROVAL_MISMATCH: SubmitNews.MISMATCH,
+    Reason.PRICE_POLICY: SubmitNews.PRICE,
+    Reason.OUTCOME_UNKNOWN: SubmitNews.UNCLEAR,
+}
+# When the project is read, a 403 can be about that project alone.
+_TOKEN_FAULTS: Final = frozenset({*(f"account:{code}" for code in TOKEN_REFUSED), "preflight:401"})
+# Hidden from the owner or taken away; a 403 can also be a limit.
+_PROJECT_FAULTS: Final = frozenset({"preflight:403", "preflight:404"})
+
+
+def submit_news(done: Submitted) -> SubmitNews | StatusNote | None:
+    """What the owner must be told in a message of its own; None if the card says it all."""
+    if done.not_saved:
+        return SubmitNews.NOT_SAVED
+    if not _TOKEN_FAULTS.isdisjoint(done.faults):
+        return SubmitNews.NO_ACCESS
+    if not _PROJECT_FAULTS.isdisjoint(done.faults):
+        return SubmitNews.PROJECT_UNREAD
+    news = _NEWS.get(done.outcome) if isinstance(done.outcome, Reason) else None
+    return news or done.unshown
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,26 +154,29 @@ class Submitter:
         if claim.bid.content_hash() != claim.approved_hash:
             return _never(Reason.APPROVAL_MISMATCH, StatusNote.APPROVAL_MISMATCH)
         try:
-            bidder_id, objection = self._preflight(claim)
+            user = self._reader.get_self()
+            # All bids, not only those on this project: a filter the API did not apply
+            # as expected would look like proof that there is none.
+            bids = self._reader.own_bids(user.id)
+        except FreelancerApiError as error:
+            return _not_now(_code("account", error))
+        try:
+            objection = self._preflight(claim, user, bids)
         except (FreelancerApiError, AllowanceUnknownError, StoreError) as error:
             return _not_now(_code("preflight", error))
         if objection is not None:
             return objection
         try:
-            sent = self._sender.send(claim.bid, bidder_id, lambda: self._repo.may_send(claim))
+            sent = self._sender.send(claim.bid, user.id, lambda: self._repo.may_send(claim))
         except StoreError as error:
             # Only the check of the claim asks the database, and it comes before the request.
             return _not_now(_code("fence", error))
         return _judge(sent)
 
-    def _preflight(self, claim: Claim) -> tuple[int, _End | None]:
-        """The owner's Freelancer id, and what speaks against sending now."""
-        user = self._reader.get_self()
-        # All bids, not only those on this project: a filter the API did not apply as
-        # expected would look like proof that there is none.
-        bids = self._reader.own_bids(user.id)
+    def _preflight(self, claim: Claim, user: SelfUser, bids: BidPage) -> _End | None:
+        """What speaks against sending now."""
         project = self._reader.get_project(claim.project_id)
-        return user.id, (
+        return (
             _already_there(claim, bids.bids)
             or self._not_allowed(claim, project)
             or self._too_many(claim, bid_limit(user, self._config), bids)
@@ -195,13 +233,13 @@ class Submitter:
             kept = self._repo.settle(claim, end.target, end.reason, remote_id=end.remote_id)
         except StoreError as error:
             # The claim stays open, and the hourly run finds out what became of it.
-            faults.append(f"settle:store:{error.sqlstate}")
+            faults.append(f"{_SETTLE}{error.sqlstate}")
             return Submitted(end.reason, claim.project_id, end.answer, tuple(faults))
         if not kept:
             return Submitted(Lost.CLAIM_LOST, claim.project_id, end.answer, tuple(faults))
-        return Submitted(
-            end.reason, claim.project_id, end.answer, tuple(faults), self._show(claim, end.note)
-        )
+        problem = self._show(claim, end.note)
+        note = end.note if problem is not None else None
+        return Submitted(end.reason, claim.project_id, end.answer, tuple(faults), problem, note)
 
     def _show(self, claim: Claim, note: StatusNote) -> str | None:
         try:
