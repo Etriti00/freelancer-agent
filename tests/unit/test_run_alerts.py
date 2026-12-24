@@ -219,6 +219,11 @@ def test_a_refused_bid_is_shown_with_the_answer() -> None:
     )
 
 
+def test_a_refusal_without_an_answer_is_shown_as_unknown() -> None:
+    text = submit_alert(5, SubmitNews.REFUSED, None).text
+    assert text == "Bid for #5: Freelancer refused it (unknown). It is not tried again."
+
+
 def test_a_note_its_card_could_not_show_is_told_as_it_is() -> None:
     text = submit_alert(5, StatusNote.REFUSED, None).text
     assert text == f"Bid for #5: {StatusNote.REFUSED.value}. The card may not show this."
