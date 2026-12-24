@@ -7,15 +7,17 @@ Create Date: 2026-12-24
 The tools on the owner's computer will call models too, and their cost must count in
 the same daily budget as that of the runner. So fa_mcp may read ``llm_calls`` and add
 rows. It may not change or remove one, and as with the other tables it cannot choose
-the id or the time: a row counts for the day it is written.
+the id or the time: a row gets the time its transaction began, so one kept open over
+midnight counts for the day before, and none can count for a later day.
 
 The rows hold no prompts and no answers, only names, numbers and codes. The laptop is
 outside the trust boundary (ADR 0004): with a forged row it can use up the budget of a
 day, so that the runner drafts nothing until midnight UTC, and nothing tells its rows
 from those of the runner. It could always leave a call of its own out.
 
-Only privileges change; no row is read or written, and older code is not affected.
-Reversible: downgrade takes the grants away and keeps the rows.
+Only privileges change; no row of the application is read or written, a running job is
+not held up, and older code is not affected. Reversible: downgrade takes the grants away
+and keeps the rows.
 """
 
 from __future__ import annotations

@@ -36,7 +36,16 @@ TABLES = (
     "runs",
     "runtime_state",
 )
-PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
+PRIVILEGES = (
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "TRUNCATE",
+    "REFERENCES",
+    "TRIGGER",
+    "MAINTAIN",  # Allows a lock that stops everybody else.
+)
 HASH = "a" * 64
 OTHER_HASH = "b" * 64
 EMOJI = chr(0x1F600)
@@ -324,6 +333,17 @@ class TestGrants:
         for grantee, table, privilege, column in rows:
             actual.setdefault((grantee, table, privilege), set()).add(column)
         assert actual == EXPECTED_COLUMNS
+
+    def test_no_role_can_pass_a_right_on(self, db: Conn) -> None:
+        rows = db.execute(
+            "SELECT c.relname, x.grantee::regrole::text, x.privilege_type"
+            " FROM pg_class AS c LEFT JOIN pg_attribute AS a ON a.attrelid = c.oid"
+            " CROSS JOIN LATERAL (SELECT * FROM aclexplode(c.relacl)"
+            "   UNION ALL SELECT * FROM aclexplode(a.attacl)) AS x"
+            " WHERE c.relnamespace = 'public'::regnamespace"
+            " AND x.is_grantable AND x.grantee <> c.relowner"
+        ).fetchall()
+        assert rows == []
 
     def test_functions_pin_search_path_and_limit_execute(self, db: Conn) -> None:
         # A NULL ACL means the defaults, which include EXECUTE for PUBLIC.

@@ -317,7 +317,25 @@ GUARDS: LiteralString = (
 )
 
 
+# Every right on every table and column, and whether it may be passed on.
+RIGHTS: LiteralString = (
+    "SELECT c.relname, a.attname, x.grantee::regrole::text, x.privilege_type, x.is_grantable"
+    " FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid"
+    " CROSS JOIN LATERAL aclexplode(a.attacl) x WHERE c.relnamespace = 'public'::regnamespace"
+    " UNION ALL"
+    " SELECT c.relname, NULL, x.grantee::regrole::text, x.privilege_type, x.is_grantable"
+    " FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) x"
+    " WHERE c.relnamespace = 'public'::regnamespace"
+)
+
+
 class TestMigration:
+    @pytest.fixture(autouse=True)
+    def _back_at_the_newest(self, server: DatabaseUrls) -> Iterator[None]:
+        """Also after a failure, so that the next test does not fail for its sake."""
+        yield
+        upgrade(server.owner_url)
+
     def test_it_refuses_an_unfinished_draft_without_a_revision_then_round_trips(
         self, server: DatabaseUrls
     ) -> None:
@@ -341,23 +359,25 @@ class TestMigration:
     def test_the_laptop_may_count_its_calls_from_0005_and_going_back_keeps_them(
         self, server: DatabaseUrls
     ) -> None:
-        rights: LiteralString = (
-            "SELECT has_table_privilege('fa_mcp', 'llm_calls', 'SELECT'),"
-            " has_any_column_privilege('fa_mcp', 'llm_calls', 'INSERT'),"
-            " (SELECT count(*) FROM llm_calls)"
-        )
+        # From 0003, so that nothing 0005 did before can hide in what is compared.
         upgrade(server.owner_url)
-        downgrade(server.owner_url, "0004")
+        downgrade(server.owner_url, "0003")
+        upgrade(server.owner_url, "0004")
         with psycopg.connect(server.superuser_url, autocommit=True) as db:
-            assert db.execute(rights).fetchone() == (False, False, 0)
+            before = set(db.execute(RIGHTS))
             upgrade(server.owner_url, "0005")
-            as_role(db, "fa_mcp")
-            Repository(db).record_llm_call(TestModelCosts.call(5))
-            reset_role(db)
-            assert db.execute(rights).fetchone() == (True, True, 1)
+            added = set(db.execute(RIGHTS)) - before
+            assert {(table, *rest) for table, _, *rest in added} == {
+                ("llm_calls", "fa_mcp", "SELECT", False),
+                ("llm_calls", "fa_mcp", "INSERT", False),
+            }
+            with db.transaction():
+                as_role(db, "fa_mcp")
+                assert db.execute("SELECT current_user").fetchone() == ("fa_mcp",)
+                Repository(db).record_llm_call(TestModelCosts.call(5))
             downgrade(server.owner_url, "0004")
-            assert db.execute(rights).fetchone() == (False, False, 1)
-        upgrade(server.owner_url)
+            assert set(db.execute(RIGHTS)) == before
+            assert db.execute("SELECT count(*) FROM llm_calls").fetchone() == (1,)
 
     def test_it_refuses_a_claimed_draft_without_a_claim_time(self, server: DatabaseUrls) -> None:
         downgrade(server.owner_url, "0003")
