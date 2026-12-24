@@ -68,15 +68,15 @@ def refusing() -> Generator[None]:
         raise RefusedError(f"the models gave no usable answer: {error.code}") from None
 
 
-def open_project(row: Row | None, config: AppConfig) -> Project:
-    """The stored project as the pipeline reads it, if one could bid on it."""
+def open_project(row: Row | None, config: AppConfig) -> tuple[Row, Project]:
+    """The row, and the project in it as the pipeline reads it, if one could bid on it."""
     if row is None:
         raise RefusedError("no such project is stored")
     if row["status"] != OPEN:
         raise RefusedError("the project is not open for bids")
     price_limits(row, config)  # Refuses a budget nobody can bid on, before it costs anything.
     average, maximum = row["bid_avg_minor"], row["budget_max_minor"]
-    return Project.model_validate(
+    project = Project.model_validate(
         {
             "id": row["id"],
             "title": row["title"],
@@ -96,3 +96,4 @@ def open_project(row: Row | None, config: AppConfig) -> Project:
             "time_submitted": int(row["submitted_at"].timestamp()),
         }
     )
+    return row, project

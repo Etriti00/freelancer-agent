@@ -23,7 +23,7 @@ from freelancer_agent.domain.pricing_policy import (
     check_owner_price,
     price_bounds,
 )
-from freelancer_agent.domain.proposal_checks import AllowedLink, check_proposal
+from freelancer_agent.domain.proposal_checks import AllowedLink, ProposalWarning, check_proposal
 from freelancer_agent.store.proposing import LaptopBid
 from freelancer_agent.store.reading import Row
 
@@ -43,7 +43,7 @@ def checked_bid(  # noqa: PLR0913
     amount_minor: int,
     currency: str,
     period_days: int,
-) -> tuple[LaptopBid, tuple[str, ...]]:
+) -> tuple[LaptopBid, tuple[ProposalWarning, ...]]:
     """The bid to store and what the owner's card will warn about."""
     if project is None:
         raise RefusedError("no such project is stored")
@@ -79,7 +79,7 @@ def checked_bid(  # noqa: PLR0913
         status=project["status"],
         fetched_at=project["fetched_at"],
     )
-    return bid, tuple(warning.value for warning in report.warnings)
+    return bid, report.warnings
 
 
 def price_limits(project: Row, config: AppConfig) -> PriceBounds:

@@ -24,7 +24,12 @@ from freelancer_agent.domain.pricing_policy import PriceBounds
 from freelancer_agent.llm.types import CallRecorder
 from freelancer_agent.store.connection import Connection, connect
 from freelancer_agent.store.reading import LaptopReader, Row
-from freelancer_agent.store.repository import AnalysisRecord, Repository, in_transaction
+from freelancer_agent.store.repository import (
+    AnalysisRecord,
+    DraftConflictError,
+    Repository,
+    in_transaction,
+)
 
 # The database refuses less than 2 hours, counted a moment later than here.
 MIN_TTL: Final = timedelta(hours=2, minutes=1)
@@ -50,6 +55,10 @@ class LaptopBid:
     # Which version of the project the checks saw.
     status: str
     fetched_at: datetime
+    # Of a price the models found: the hours its lower limit was made from, which submit
+    # uses again, and what the price rules changed.
+    hours_low: Decimal | None = None
+    adjustments: tuple[str, ...] = ()
 
 
 @contextmanager
@@ -75,6 +84,22 @@ class LaptopWriter:
                 ).fetchone()
 
         return in_transaction(self._db, "read_project", read)
+
+    def check_free(self, project_id: int) -> None:
+        """``DraftConflictError`` if the project has a bid already. The index of the
+        database decides; asked first, this saves the cost of a text nobody can use."""
+
+        def taken() -> bool:
+            row = self._db.execute(
+                "SELECT EXISTS (SELECT 1 FROM drafts WHERE project_id = %s AND kind = 'bid'"
+                " AND status IN ('awaiting_approval', 'approved', 'submitting',"
+                " 'submit_unknown', 'submitted'))",
+                (project_id,),
+            ).fetchone()
+            return row is not None and bool(row[0])
+
+        if in_transaction(self._db, "read_drafts", taken):
+            raise DraftConflictError("the project already has a live bid draft")
 
     @property
     def calls(self) -> CallRecorder:
@@ -149,7 +174,8 @@ class LaptopWriter:
             self._db.execute(
                 "INSERT INTO draft_revisions (draft_id, rev, amount_minor, currency,"
                 " period_days, text, content_hash, author, floor_minor, ceiling_minor,"
-                " exchange_rate) VALUES (%s, 1, %s, %s, %s, %s, %s, 'mcp', %s, %s, %s)",
+                " exchange_rate, hours_low_clamped, policy_adjustments)"
+                " VALUES (%s, 1, %s, %s, %s, %s, %s, 'mcp', %s, %s, %s, %s, %s)",
                 (
                     draft_id,
                     bid.amount_minor,
@@ -160,6 +186,8 @@ class LaptopWriter:
                     exact_minor(bid.bounds.floor),
                     exact_minor(bid.bounds.ceiling),
                     bid.usd_per_unit,
+                    bid.hours_low,
+                    json.dumps(bid.adjustments),
                 ),
             )
             details: dict[str, object] = {
@@ -167,7 +195,7 @@ class LaptopWriter:
                 "amount_minor": bid.amount_minor,
                 "currency": bid.currency,
                 "period_days": bid.period_days,
-                "adjustments": [],
+                "adjustments": list(bid.adjustments),
                 "content_hash": content_hash,
             }
             # The database replaces the actor by the one its login stands for.

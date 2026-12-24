@@ -4,7 +4,7 @@ GitHub to send a bid the owner approved; the job there checks that itself."""
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Collection, Generator
+from collections.abc import Callable, Collection, Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime
 from typing import Annotated, Any, Final
@@ -19,10 +19,12 @@ from freelancer_agent.dispatch import DispatchError, WorkflowDispatcher
 from freelancer_agent.domain.content_hash import MAX_PROPOSAL_UNITS
 from freelancer_agent.domain.money import exact_minor
 from freelancer_agent.domain.pricing_policy import MAX_PERIOD_DAYS
+from freelancer_agent.domain.proposal_checks import ProposalWarning
 from freelancer_agent.domain.transitions import DraftStatus
 from freelancer_agent.llm.service import LLMService
 from freelancer_agent.llm.types import CallRecorder, Role
 from freelancer_agent.mcp_server.analysing import ANALYSIS, Rated, for_one_call, open_project, rate
+from freelancer_agent.mcp_server.drafting import write, written_bid
 from freelancer_agent.mcp_server.envelope import NOTICE, third_party
 from freelancer_agent.mcp_server.proposing import RefusedError, checked_bid
 from freelancer_agent.store.proposing import LaptopWriter, ProjectChangedError
@@ -75,6 +77,8 @@ def build_server(
         ),
         log_level="ERROR",
     )
+
+    _add_writing_tools(server, writer, settings, github, models)
 
     @server.tool(annotations=_READS)
     def search_projects(  # noqa: PLR0913, PLR0917
@@ -136,49 +140,6 @@ def build_server(
         found = None if row is None else {"draft": _facts(row, _DRAFT_FACTS) | _text(row)}
         return _found(found, "no such draft")
 
-    @server.tool(annotations=_ADDS)
-    def analyse_project(project_id: ProjectId) -> Answer:
-        """Have the models of the hourly run rate a stored project and estimate its hours, worth
-        and price. It takes up to some minutes, costs money from the budget of the day, and
-        stores the analysis. The price is a suggestion within the owner's limits."""
-        trace_id = uuid.uuid4().hex
-        with _writing(writer, settings, "the analysis was not stored") as (db, config):
-            project = open_project(db.project_to_price(project_id), config)
-            llm = for_one_call(models(config, db.calls, ANALYSIS), config)
-            rated = rate(llm, project, config, trace_id=trace_id)
-            db.store_analysis(project_id, rated.analysed.record, trace_id=trace_id)
-        return _rated(rated)
-
-    @server.tool(annotations=_ADDS)
-    def propose_bid(
-        project_id: ProjectId,
-        text: Annotated[str, Field(min_length=1, max_length=MAX_PROPOSAL_UNITS)],
-        amount_minor: Annotated[int, Field(gt=0, lt=2**63)],
-        currency: Currency,
-        period_days: Annotated[int, Field(ge=1, le=MAX_PERIOD_DAYS)],
-    ) -> Answer:
-        """Store a bid you wrote as a draft. No bid is sent: the owner gets a card in Telegram
-        and decides there. Amounts are whole cents, for an hourly project per hour. A price
-        outside the owner's limits is refused."""
-        with _writing(writer, settings, "the draft was not stored") as (db, config):
-            bid, warnings = checked_bid(
-                project_id,
-                db.project_to_price(project_id),
-                config,
-                text=text,
-                amount_minor=amount_minor,
-                currency=currency,
-                period_days=period_days,
-            )
-            draft_id, expires_at = db.store(bid)
-        return {
-            "draft_id": draft_id,
-            "status": DraftStatus.AWAITING_APPROVAL.value,
-            "expires_at": expires_at.isoformat(),
-            "warnings": list(warnings),
-            "card": _ask_for_card(github),
-        }
-
     @server.tool(annotations=_SUBMITS)
     def submit_approved_draft(draft_id: DraftId) -> Answer:
         """Ask GitHub to send a bid now that the owner approved in Telegram. Only for one that
@@ -217,6 +178,68 @@ _CLIENT_FACTS: Final = ("country", "rating", "review_count", "payment_verified",
 # Without the estimated worth: it is stored without its currency, which the project may have
 # changed since. A draft has its price together with the currency.
 _ANALYSIS_FACTS: Final = ("fit_score", "est_hours_low", "est_hours_high", "created_at")
+
+
+def _add_writing_tools(
+    server: MCPServer,
+    writer: OpenToWrite,
+    settings: Callable[[], AppConfig],
+    github: Callable[[], WorkflowDispatcher],
+    models: Models,
+) -> None:
+    @server.tool(annotations=_ADDS)
+    def analyse_project(project_id: ProjectId) -> Answer:
+        """Have the models of the hourly run rate a stored project and estimate its hours, worth
+        and price. It takes up to some minutes, costs money from the budget of the day, and
+        stores the analysis. The price is a suggestion within the owner's limits."""
+        trace_id = uuid.uuid4().hex
+        with _writing(writer, settings, "the analysis was not stored") as (db, config):
+            _, project = open_project(db.project_to_price(project_id), config)
+            llm = for_one_call(models(config, db.calls, ANALYSIS), config)
+            rated = rate(llm, project, config, trace_id=trace_id)
+            db.store_analysis(project_id, rated.analysed.record, trace_id=trace_id)
+        return _rated(rated)
+
+    @server.tool(annotations=_ADDS)
+    def draft_proposal(project_id: ProjectId) -> Answer:
+        """Have the models of the hourly run rate a stored project and write a bid, with price
+        and text. It takes up to some minutes and costs money from the budget of the day. No
+        bid is sent: the owner gets a card in Telegram and decides there. The project is
+        drafted even if it is rated low, so look at fit_score."""
+        trace_id = uuid.uuid4().hex
+        with _writing(writer, settings, "the draft was not stored") as (db, config):
+            row, project = open_project(db.project_to_price(project_id), config)
+            db.check_free(project_id)
+            llm = for_one_call(models(config, db.calls, tuple(Role)), config)
+            rated = rate(llm, project, config, trace_id=trace_id)
+            db.store_analysis(project_id, rated.analysed.record, trace_id=trace_id)
+            proposal = write(llm, project, rated, config, trace_id=trace_id)
+            draft_id, expires_at = db.store(written_bid(row, rated, proposal, config))
+        return _rated(rated) | _stored(draft_id, expires_at, proposal.warnings, github)
+
+    @server.tool(annotations=_ADDS)
+    def propose_bid(
+        project_id: ProjectId,
+        text: Annotated[str, Field(min_length=1, max_length=MAX_PROPOSAL_UNITS)],
+        amount_minor: Annotated[int, Field(gt=0, lt=2**63)],
+        currency: Currency,
+        period_days: Annotated[int, Field(ge=1, le=MAX_PERIOD_DAYS)],
+    ) -> Answer:
+        """Store a bid you wrote as a draft. No bid is sent: the owner gets a card in Telegram
+        and decides there. Amounts are whole cents, for an hourly project per hour. A price
+        outside the owner's limits is refused."""
+        with _writing(writer, settings, "the draft was not stored") as (db, config):
+            bid, warnings = checked_bid(
+                project_id,
+                db.project_to_price(project_id),
+                config,
+                text=text,
+                amount_minor=amount_minor,
+                currency=currency,
+                period_days=period_days,
+            )
+            draft_id, expires_at = db.store(bid)
+        return _stored(draft_id, expires_at, warnings, github)
 
 
 def _read[T](reader: Open, work: Callable[[LaptopReader], T]) -> T:
@@ -279,6 +302,21 @@ def _rated(rated: Rated) -> Answer:
         red_flags="; ".join(record.red_flags),
         price_rationale=record.price_rationale,
     )
+
+
+def _stored(
+    draft_id: str,
+    expires_at: datetime,
+    warnings: Iterable[ProposalWarning],
+    github: Callable[[], WorkflowDispatcher],
+) -> Answer:
+    return {
+        "draft_id": draft_id,
+        "status": DraftStatus.AWAITING_APPROVAL.value,
+        "expires_at": expires_at.isoformat(),
+        "warnings": [warning.value for warning in warnings],
+        "card": _ask_for_card(github),
+    }
 
 
 def _ask_for_card(github: Callable[[], WorkflowDispatcher]) -> str:
