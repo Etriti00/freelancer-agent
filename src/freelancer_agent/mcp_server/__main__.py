@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import sys
+from pathlib import Path
 
-from freelancer_agent.config import ConfigError, require_secret
+from freelancer_agent.config import ConfigError, load_config, require_secret
 from freelancer_agent.mcp_server.tools import build_server
 from freelancer_agent.store.connection import connection_string
+from freelancer_agent.store.proposing import laptop_writer
 from freelancer_agent.store.reading import laptop_reader
 
 
@@ -17,7 +20,13 @@ def main() -> int:
     except ConfigError as error:
         print(f"configuration: {error}", file=sys.stderr)
         return 2
-    build_server(lambda: laptop_reader(url)).run("stdio")
+    path = Path(os.environ.get("FA_CONFIG") or "config/config.yaml")
+    build_server(
+        lambda: laptop_reader(url),
+        lambda: laptop_writer(url),
+        # Read at each call, so a changed limit counts without a restart.
+        lambda: load_config(path),
+    ).run("stdio")
     return 0
 
 

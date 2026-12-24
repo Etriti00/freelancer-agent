@@ -1,4 +1,4 @@
-"""The tools. Each one reads; none of them can change anything anywhere."""
+"""The tools. One stores a draft, which waits for the owner; the others only read."""
 
 from __future__ import annotations
 
@@ -12,18 +12,31 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from freelancer_agent.config import ConfigError
+from freelancer_agent.config import AppConfig, ConfigError
+from freelancer_agent.domain.content_hash import MAX_PROPOSAL_UNITS
+from freelancer_agent.domain.pricing_policy import MAX_PERIOD_DAYS
 from freelancer_agent.domain.transitions import DraftStatus
 from freelancer_agent.mcp_server.envelope import NOTICE, third_party
+from freelancer_agent.mcp_server.proposing import RefusedError, checked_bid
+from freelancer_agent.store.proposing import LaptopWriter
 from freelancer_agent.store.reading import LaptopReader, Row
-from freelancer_agent.store.repository import StoreError
+from freelancer_agent.store.repository import DraftConflictError, StoreError
 
 type Open = Callable[[], AbstractContextManager[LaptopReader]]
+type OpenToWrite = Callable[[], AbstractContextManager[LaptopWriter]]
 # No ``type`` statement: the SDK looks at the type itself and would wrap this one.
 Answer = dict[str, Any]
 
 SOURCE: Final = "What the hourly run stored, not a live search. 'fetched_at' says how old it is."
 _READS: Final = ToolAnnotations(read_only_hint=True, open_world_hint=False)
+_ADDS: Final = ToolAnnotations(
+    read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False
+)
+# What the triggers of the database refuse, by the name of the rule.
+_LIMITS: Final = {
+    "draft_laptop_waiting_limit": "5 drafts of this computer already wait for the owner",
+    "draft_laptop_daily_limit": "this computer already made 20 drafts in the last 24 hours",
+}
 
 _MAX_ID: Final = 2**63 - 1
 ProjectId = Annotated[int, Field(gt=0, le=_MAX_ID)]
@@ -32,9 +45,10 @@ DraftId = Annotated[
 ]
 SkillId = Annotated[int, Field(gt=0, lt=2**31)]
 Limit = Annotated[int, Field(ge=1, le=25)]
+Currency = Annotated[str, Field(pattern=r"^[A-Z]{3}$")]
 
 
-def build_server(reader: Open) -> MCPServer:
+def build_server(reader: Open, writer: OpenToWrite, settings: Callable[[], AppConfig]) -> MCPServer:
     server = MCPServer(
         "freelancer-agent",
         instructions=(
@@ -49,7 +63,7 @@ def build_server(reader: Open) -> MCPServer:
         query: Annotated[str, Field(max_length=200)] | None = None,
         skill_ids: Annotated[list[SkillId], Field(max_length=50)] | None = None,
         min_budget_minor: Annotated[int, Field(ge=0, lt=2**63)] | None = None,
-        currency: Annotated[str, Field(pattern=r"^[A-Z]{3}$")] | None = None,
+        currency: Currency | None = None,
         limit: Limit = 10,
         cursor: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,18}$")] | None = None,
     ) -> Answer:
@@ -103,6 +117,48 @@ def build_server(reader: Open) -> MCPServer:
         row = _read(reader, lambda db: db.draft(draft_id))
         found = None if row is None else {"draft": _facts(row, _DRAFT_FACTS) | _text(row)}
         return _found(found, "no such draft")
+
+    @server.tool(annotations=_ADDS)
+    def propose_bid(
+        project_id: ProjectId,
+        text: Annotated[str, Field(min_length=1, max_length=MAX_PROPOSAL_UNITS)],
+        amount_minor: Annotated[int, Field(gt=0, lt=2**63)],
+        currency: Currency,
+        period_days: Annotated[int, Field(ge=1, le=MAX_PERIOD_DAYS)],
+    ) -> Answer:
+        """Store a bid you wrote as a draft. It sends nothing: the owner gets a card in
+        Telegram with the next hourly run and decides there. Amounts are whole cents, for an
+        hourly project per hour. A price outside the owner's limits is refused."""
+        try:
+            config = settings()
+            with writer() as db:
+                bid, warnings = checked_bid(
+                    project_id,
+                    db.project_to_price(project_id),
+                    config,
+                    text=text,
+                    amount_minor=amount_minor,
+                    currency=currency,
+                    period_days=period_days,
+                )
+                draft_id, expires_at = db.store(bid)
+        except RefusedError as refused:
+            raise ToolError(f"refused: {refused}") from None
+        except DraftConflictError:
+            raise ToolError("refused: the project already has a bid, see list_drafts") from None
+        except StoreError as error:
+            limit = _LIMITS.get(error.constraint or "")
+            raise ToolError(
+                f"the draft was not stored: {error}" if limit is None else f"refused: {limit}"
+            ) from None
+        except ConfigError as error:
+            raise ToolError(f"configuration: {error}") from None
+        return {
+            "draft_id": draft_id,
+            "status": DraftStatus.AWAITING_APPROVAL.value,
+            "expires_at": expires_at.isoformat(),
+            "warnings": list(warnings),
+        }
 
     return server
 
