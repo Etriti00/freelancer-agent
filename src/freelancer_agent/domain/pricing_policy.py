@@ -185,6 +185,30 @@ def check_owner_price(amount: Decimal, floor: Decimal, ceiling: Decimal) -> Owne
     return OwnerPriceVerdict.ACCEPT
 
 
+def may_still_send(  # noqa: PLR0913
+    amount: Decimal,
+    *,
+    currency: str,
+    floor: Decimal,
+    ceiling: Decimal,
+    est_hours_low: Decimal,
+    ctx: PricingContext,
+    pricing: PricingConfig,
+) -> bool:
+    """Whether an approved price may be sent, judged by the project as it is now.
+
+    The limits stored with the draft may come from the laptop, so they can only narrow
+    what the project and the configuration allow. Hours that are no number allow nothing.
+    """
+    if currency != ctx.currency:
+        return False
+    try:
+        now = price_bounds(ctx, pricing, est_hours_low)
+    except ValueError:
+        return False
+    return max(floor, now.floor) <= amount <= min(ceiling, now.ceiling)
+
+
 def validate_period(period_days: int) -> int:
     if not MIN_PERIOD_DAYS <= period_days <= MAX_PERIOD_DAYS:
         raise ValueError(f"period must be {MIN_PERIOD_DAYS} to {MAX_PERIOD_DAYS} days")

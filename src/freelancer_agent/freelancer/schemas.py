@@ -143,5 +143,13 @@ class Bid(_Response):
     time_submitted: Id
 
 
+class PlacedBid(_Response):
+    """The answer to placing a bid."""
+
+    id: Id
+    project_id: Id
+    bidder_id: Id
+
+
 class BidPage(_Response):
     bids: tuple[Bid, ...]

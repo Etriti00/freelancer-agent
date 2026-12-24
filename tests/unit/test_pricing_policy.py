@@ -12,6 +12,7 @@ from freelancer_agent.domain.pricing_policy import (
     ProjectType,
     apply_policy,
     check_owner_price,
+    may_still_send,
     price_bounds,
     validate_period,
 )
@@ -125,6 +126,67 @@ class TestOwnerPrice:
     def test_malformed_owner_price_is_rejected(self, bad: Decimal) -> None:
         with pytest.raises(ValueError, match="a price must"):
             check_owner_price(bad, D(100), D(375))
+
+
+class TestMayStillSend:
+    @staticmethod
+    def judge(  # noqa: PLR0913
+        amount: str,
+        *,
+        ctx: PricingContext | None = None,
+        currency: str = "USD",
+        floor: str = "30",
+        ceiling: str = "375",
+        hours: str = "0",
+    ) -> bool:
+        return may_still_send(
+            D(amount),
+            currency=currency,
+            floor=D(floor),
+            ceiling=D(ceiling),
+            est_hours_low=D(hours),
+            ctx=ctx or fixed_usd(),
+            pricing=PRICING,
+        )
+
+    @pytest.mark.parametrize(
+        ("amount", "sent"), [("30", True), ("375", True), ("29.99", False), ("375.01", False)]
+    )
+    def test_an_unchanged_project_takes_every_price_inside_its_limits(
+        self, amount: str, sent: bool
+    ) -> None:
+        assert self.judge(amount) is sent
+
+    def test_forged_limits_open_nothing(self) -> None:
+        assert not self.judge("1", floor="0.01", ceiling="10000000")
+        assert not self.judge("9000", floor="0.01", ceiling="10000000")
+
+    def test_stored_limits_still_narrow(self) -> None:
+        assert not self.judge("99.99", floor="100")
+        assert not self.judge("200.01", ceiling="200")
+
+    def test_the_hours_of_the_draft_raise_the_floor_up_to_the_ceiling(self) -> None:
+        assert not self.judge("99.99", hours="4")
+        assert self.judge("100", hours="4")
+        assert self.judge("375", hours="1000")
+
+    def test_a_changed_project_stops_the_bid(self) -> None:
+        assert not self.judge("300", ctx=fixed_usd(budget_max="150"))
+        # The minimum of the owner no longer fits the budget at all.
+        assert not self.judge("30", ctx=fixed_usd("5", "10"))
+        assert not self.judge("100", currency="EUR")
+        weaker = PricingContext(ProjectType.FIXED, "USD", D("0.5"), D(30), D(250))
+        assert not self.judge("59.99", ctx=weaker)
+        assert self.judge("60", ctx=weaker)
+
+    @pytest.mark.parametrize("hours", ["NaN", "sNaN", "Infinity"])
+    def test_stored_hours_that_are_no_number_stop_the_bid(self, hours: str) -> None:
+        # The database takes these from the laptop.
+        assert not self.judge("100", hours=hours)
+
+    def test_an_hourly_rate_is_judged_as_a_rate(self) -> None:
+        assert self.judge("25", ctx=hourly_usd("20", "40"), floor="25", ceiling="60", hours="40")
+        assert not self.judge("24.99", ctx=hourly_usd("20", "40"), floor="1", ceiling="60")
 
 
 # Live exchange rates from 2026-11-09 (USD per unit) and deliberately odd budgets.
