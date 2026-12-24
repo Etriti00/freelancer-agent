@@ -26,10 +26,10 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from typing import Final
-from urllib.parse import urlsplit, urlunsplit
 
 import psycopg
 from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from pydantic import SecretStr
 
 from freelancer_agent.config import ConfigError, require_secret, secret_env_var
@@ -55,10 +55,11 @@ def create_login(owner: SecretStr, group: str, name: str, keep: Sequence[str]) -
     if program is None:
         raise NotKeptError(f"there is no program {keep[0]}")
     password = secrets.token_urlsafe(32)
-    parts = urlsplit(owner.get_secret_value())
-    host = parts.netloc.rpartition("@")[2]
-    address = SecretStr(urlunsplit(parts._replace(netloc=f"{name}:{password}@{host}")))
-    with connect(owner) as connection:
+    with connect(owner) as connection:  # Refuses an address it cannot read.
+        # From the parts as libpq reads them: a URL can name its user and password a second
+        # time, as ``?user=``, and with those the rights of the owner would be handed on.
+        parts = conninfo_to_dict(owner.get_secret_value()) | {"user": name, "password": password}
+        address = SecretStr(make_conninfo("", **parts))
         create = sql.SQL("CREATE ROLE {} LOGIN PASSWORD {} IN ROLE {}")
         _run(
             connection,

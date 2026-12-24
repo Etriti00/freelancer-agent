@@ -15,7 +15,7 @@ from psycopg.conninfo import conninfo_to_dict
 from pydantic import SecretStr
 
 from freelancer_agent.store.reading import laptop_reader
-from tests.fixtures.postgres import DatabaseUrls
+from tests.fixtures.postgres import OWNER, OWNER_PASSWORD, DatabaseUrls
 
 # Stands for ``gh secret set``: keeps its input, and says whether it could see the owner's.
 KEEP = (
@@ -116,6 +116,17 @@ def test_a_login_that_cannot_connect_is_removed_and_not_handed_on(
             owner.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO PUBLIC").format(name))
     assert (made.returncode, (tmp_path / "kept").exists()) == (1, False)
     assert not exists(migrated_database, "shut_out")
+
+
+def test_nothing_of_the_owner_is_handed_on(migrated_database: DatabaseUrls, tmp_path: Path) -> None:
+    """Parameters after the question mark count more than the user in front of the host."""
+    twice = f"{migrated_database.owner_url}?user={OWNER}&password={OWNER_PASSWORD}"
+    made = create(twice, "fa_drafter", "not_the_owner", keep=keeping(tmp_path))
+    assert made.returncode == 0, made.stderr
+    address = (tmp_path / "kept").read_text()
+    assert OWNER_PASSWORD not in address
+    with psycopg.connect(address) as connection:
+        assert connection.execute("SELECT session_user::text").fetchone() == ("not_the_owner",)
 
 
 @pytest.mark.parametrize(
