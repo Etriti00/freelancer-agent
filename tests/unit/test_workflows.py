@@ -29,11 +29,13 @@ TELL = {"FA_OWNER_CHAT_ID", "FA_TELEGRAM_BOT_TOKEN"}
 SWITCHES = {"AGENT_ENABLED", "SUBMIT_ENABLED", "DRY_RUN"}
 JOB_TOKEN = {"FA_GITHUB_TOKEN": "${{ github.token }}"}
 EVENT = "telegram-event"
+LATER = "mcp-dispatch"
 # Every job that holds secrets: its workflow, its name, its command and its environment.
 SECRET_JOBS = [
     ("hourly", "run", "hourly", "runner"),
     (EVENT, "decide", "telegram_event", "approver"),
     (EVENT, "submit", "submit", "runner"),
+    (LATER, "submit", "submit", "runner"),
 ]
 every_secret_job = pytest.mark.parametrize(
     ("workflow", "name", "command", "environment"), SECRET_JOBS, ids=str
@@ -107,18 +109,31 @@ def test_the_event_is_put_nowhere_that_is_printed() -> None:
 
 
 def test_only_main_reaches_the_secrets_and_only_the_switch_starts_a_submit() -> None:
-    run, decide, submit = (jobs(w)[name]["if"] for w, name, *_ in SECRET_JOBS)
+    run, decide, submit, later = (jobs(w)[name]["if"] for w, name, *_ in SECRET_JOBS)
     main, on = "github.ref == 'refs/heads/main'", "vars.AGENT_ENABLED == 'true'"
-    assert run == f"{main} && {on}"
+    assert run == later == f"{main} && {on}"
     assert decide == main
     assert submit == f"!cancelled() && {main} && {on} && needs.decide.outputs.draft_id != ''"
     assert jobs(EVENT)["submit"]["needs"] == "decide"
 
 
 def test_every_job_may_do_only_what_it_needs() -> None:
-    assert {yaml.safe_load(text_of(w))["permissions"] == {} for w in ("hourly", EVENT)} == {True}
-    for workflow, name, *_ in SECRET_JOBS:
-        assert jobs(workflow)[name]["permissions"] == {"contents": "read"}
+    for workflow in ("hourly", EVENT, LATER):
+        assert yaml.safe_load(text_of(workflow))["permissions"] == {}
+    read = {"contents": "read"}
+    starts = read | {"actions": "write"}
+    given = [jobs(workflow)[name]["permissions"] for workflow, name, *_ in SECRET_JOBS]
+    assert given == [starts, starts, read, read]
+
+
+def test_a_bid_that_waited_goes_out_exactly_like_one_that_did_not() -> None:
+    at_once, later = jobs(EVENT)["submit"], jobs(LATER)["submit"]
+    for only_there in ("needs", "if"):
+        del at_once[only_there]
+    del later["if"]
+    assert later == yaml.safe_load(
+        yaml.safe_dump(at_once).replace("needs.decide.outputs.draft_id", "inputs.draft_id")
+    )
 
 
 def test_no_event_of_the_owner_and_no_submit_is_ever_replaced_by_a_newer_one() -> None:
@@ -149,7 +164,7 @@ def test_no_secret_is_in_reach_of_what_installs_the_packages(
 
 def test_every_job_installs_the_same_checked_uv() -> None:
     pins: set[tuple[str, str]] = set()
-    for one in [one for w in ("ci", "hourly", EVENT) for one in jobs(w).values()]:
+    for one in [one for w in ("ci", "hourly", EVENT, LATER) for one in jobs(w).values()]:
         (setup,) = [s["with"] for s in one["steps"] if "setup-uv@" in s.get("uses", "")]
         pins.add((setup["version"], setup["checksum"]))
     assert len(pins) == 1
