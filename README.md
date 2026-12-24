@@ -76,8 +76,8 @@ Other commands:
 
 | Command | What it does |
 |---|---|
-| `uv run python -m freelancer_agent.store.migrate upgrade` | Runs database migrations as the owner of the database (secret `database_owner_url`) |
-| `uv run python -m freelancer_agent.store.login <group> <name>` | Creates a database login and hands its address on through a pipe |
+| `uv run python -m freelancer_agent.store.migrate upgrade` | Runs database migrations as the owner of the database, see the [runbook](docs/runbook.md#0-accounts-and-values) |
+| `uv run python -m freelancer_agent.store.login <group> <name> -- <command>` | Creates a database login and gives its address to a command that keeps it |
 | `uv run python -m freelancer_agent.mcp_server` | Starts the MCP server for Claude Code |
 
 What the switches do is in the [runbook](docs/runbook.md#switches).

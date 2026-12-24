@@ -4,11 +4,17 @@ How to set the system up, switch it, check it and undo a change. All commands ru
 
 You need Git for Windows (with Git Bash, `curl` and `openssl`), `gh` after `gh auth login`, `uv`, Node 22.19 or newer, `pnpm`, and `claude` for the last section. `<name> --version` shows whether one is there.
 
-Many commands below use this small function, which asks for a value without showing it. Paste it once into every new window:
+Many commands below use these two small functions. The first asks for a value without showing it. The second creates a login of the database with a new password and gives its address to the command after `--`, so that nobody sees it. Paste both once into every new window:
 
 ```sh
 hidden() { local value; read -rsp "$1: " value; echo >&2; printf %s "$value"; }
+new_login() {
+  FA_DATABASE_OWNER_URL="$(hidden 'Address of the owner of the database')" \
+    uv run python -m freelancer_agent.store.login "$@"
+}
 ```
+
+The owner of the database can do everything, also approve. Its address stays in your password manager. This computer gets it only for the length of one command.
 
 ## What runs where
 
@@ -33,7 +39,7 @@ These are variables of the **repository**, not of an environment. Only the exact
 
 A bid is sent only when all three are live.
 
-A bid that waited, after a pause or a job that died, is sent by the workflow `mcp-dispatch`. The hourly run starts it.
+A bid that waited, after a pause or a job that died, is sent by the workflow `mcp-dispatch`. Your tap on Resume starts it, and the hourly run starts what is still left.
 
 **Stop everything now:** `gh variable set AGENT_ENABLED --body false`. A submit that already runs is not stopped by it. Your taps are still carried out, but no bid goes out.
 
@@ -41,7 +47,7 @@ A bid that waited, after a pause or a job that died, is sent by the workflow `mc
 
 ## First setup
 
-Do the steps in this order and leave all three switches safe until the checks below have passed.
+Do the steps in this order and leave all three switches safe until check 8 below.
 
 ### 0. Accounts and values
 
@@ -51,8 +57,7 @@ Get these first and keep them in your password manager.
 
    ```sh
    uv sync
-   hidden 'Address of the owner' | uv run keyring set freelancer-agent database_owner_url
-   uv run python -m freelancer_agent.store.migrate upgrade
+   FA_DATABASE_OWNER_URL="$(hidden 'Address of the owner')" uv run python -m freelancer_agent.store.migrate upgrade
    ```
 
 2. **Telegram.** Send `/newbot` to `@BotFather` and keep the token. Your own user id is a number. A bot such as `@userinfobot` tells you yours.
@@ -61,22 +66,25 @@ Get these first and keep them in your password manager.
 
 ### 1. GitHub environments
 
-Create `runner` and `approver` under Settings, Environments. In each, choose **Selected branches and tags** and add only `main`. There must be no secret at the level of the repository: `gh secret list` shows nothing.
+Create `runner` and `approver` under Settings, Environments. In each, choose **Selected branches and tags** and add one rule: ref type **Branch**, name `main`. There must be no secret at the level of the repository: `gh secret list` shows nothing.
 
 ```sh
 for name in FA_OWNER_CHAT_ID FA_TELEGRAM_BOT_TOKEN FA_FREELANCER_TOKEN \
-  FA_ANTHROPIC_API_KEY FA_OPENAI_API_KEY FA_GEMINI_API_KEY FA_HEARTBEAT_URL
+  FA_ANTHROPIC_API_KEY FA_OPENAI_API_KEY FA_GEMINI_API_KEY
 do hidden "$name" | gh secret set "$name" --env runner; done
+hidden FA_HEARTBEAT_URL | gh secret set FA_HEARTBEAT_URL --env runner   # Once the monitor exists.
 for name in FA_OWNER_CHAT_ID FA_TELEGRAM_BOT_TOKEN
 do hidden "$name" | gh secret set "$name" --env approver; done
 ```
 
-Each environment gets a database login of its own. This command makes one with a new password and hands its address on, so that nobody sees it. Do not create logins in the console of Neon, since those may do far more:
+Each environment gets a database login of its own. Do not create logins in the console of Neon, since those may do far more:
 
 ```sh
-uv run python -m freelancer_agent.store.login fa_drafter runner_1 | gh secret set FA_DATABASE_URL --env runner
-uv run python -m freelancer_agent.store.login fa_approver approver_1 | gh secret set FA_DATABASE_URL --env approver
+new_login fa_drafter runner_1 -- gh secret set FA_DATABASE_URL --env runner
+new_login fa_approver approver_1 -- gh secret set FA_DATABASE_URL --env approver
 ```
+
+If the command after `--` fails, the login is removed again. Correct the cause and repeat the line.
 
 The chat id is your own Telegram user id. It is a secret only because the logs are public.
 
@@ -97,7 +105,7 @@ gh variable set RELAY_ACTOR --env approver --body 'name-of-the-app[bot]'
 
 ### 3. The Worker
 
-If Cloudflare asks for a subdomain of `workers.dev`, choose a neutral one. It is part of the address.
+First choose a neutral subdomain of `workers.dev` in the Cloudflare dashboard under Workers & Pages. It is part of the address, and without one the deploy fails. The first secret creates the Worker.
 
 ```sh
 cd worker
@@ -127,7 +135,7 @@ Tell Telegram where the relay is. Use the address that `wrangler deploy` printed
 read -rsp 'Bot token: ' bot; echo
 read -rsp 'Path secret: ' path; echo
 read -rsp 'Header secret: ' header; echo
-read -rp 'Address of the Worker, with https://: ' worker
+read -rp 'Address of the Worker, with https:// and no slash at the end: ' worker
 { printf 'url = "https://api.telegram.org/bot%s/setWebhook"\n' "$bot"
   printf 'data-urlencode = "url=%s/telegram/%s"\n' "$worker" "$path"
   printf 'data-urlencode = "secret_token=%s"\n' "$header"
@@ -157,7 +165,7 @@ Go through all of them after the first setup and after every change of a secret 
 4. **Other branches get nothing.** Whoever can push a branch can change the workflows in it, so only the rule of step 1 protects the secrets. Take the conditions out on a test branch and start one job for each environment:
 
    ```sh
-   git switch --detach main
+   git fetch origin && git switch --detach origin/main
    sed -i "s#github.ref == 'refs/heads/main'#true#; s#vars.AGENT_ENABLED == 'true'#true#" \
      .github/workflows/telegram-event.yml .github/workflows/mcp-dispatch.yml
    git commit -am 'test: may another branch use the environments'
@@ -166,7 +174,7 @@ Go through all of them after the first setup and after every change of a secret 
    gh workflow run mcp-dispatch.yml --ref check-branch -f task=submit -f draft_id=none
    ```
 
-   Both runs must fail before their first step, with the message that the branch is not allowed to deploy to `approver` and to `runner`. If a step ran, correct the environments and do the check again. Then go back and remove the branch:
+   Both runs must fail before their first step, with the message that the branch is not allowed to deploy to `approver` and to `runner`. `gh run list --branch check-branch` lists them, and the page of each run has the message. If a step ran, the bot sends you the messages of checks 2 and 9: correct the environments and do the check again. Then go back and remove the branch:
 
    ```sh
    git switch main
@@ -175,15 +183,16 @@ Go through all of them after the first setup and after every change of a secret 
 5. **Strangers learn nothing.** Both answers must be 200 with an empty body, and no run may start. The first asks without the path, the second with the right path and without the header:
 
    ```sh
-   read -rp 'Address of the Worker, with https://: ' worker
+   read -rp 'Address of the Worker, with https:// and no slash at the end: ' worker
    curl -i -X POST "$worker/"
    read -rsp 'Path secret: ' path; echo
    printf 'url = "%s/telegram/%s"\n' "$worker" "$path" | curl -i -X POST -K -
    unset path worker
+   gh run list --workflow telegram-event.yml --limit 3
    ```
-6. **Nothing of the relay is left on this computer.** `pnpm exec wrangler whoami` in `worker/` says that you are not logged in, and `ls ~/Downloads/*.pem` finds nothing.
+6. **Nothing of the relay is left on this computer.** `pnpm exec wrangler whoami` in `worker/` says that you are not logged in, and `ls ~/Downloads/*.pem` finds nothing. `uv run keyring del freelancer-agent database_owner_url` must end with `PasswordDeleteError`, since nothing of that name is stored here. If it ends without a word, it has just removed one.
 7. **Pause and resume.** Send `/pause`, tap the button, and check with `/status`. Then the same with `/resume`.
-8. **Dry run.** Within the active hours of `config/config.yaml` (07:00 to 23:00 in Belgrade), start the hourly run by hand:
+8. **Dry run.** Set the switches and, within the active hours of `config/config.yaml` (07:00 to 23:00 in Belgrade), start the hourly run by hand:
 
    ```sh
    gh variable set DRY_RUN --body true
@@ -195,17 +204,20 @@ Go through all of them after the first setup and after every change of a secret 
    Cards arrive that say `TEST RUN` and whose buttons do nothing. A run that finds no fitting project sends none, so this may need a later run.
 9. **The job for waiting bids starts and sends nothing by mistake.** With the switches as in check 8, run `gh workflow run mcp-dispatch.yml -f task=submit -f draft_id=none`. The bot must tell you that a submit was started without a valid draft id.
 
-Only after all of these, and after a look at several days of dry runs: `gh variable set DRY_RUN --body false`, and last of all `gh variable set SUBMIT_ENABLED --body true`.
+Before `DRY_RUN` goes to `false`, the monitor must exist and `FA_HEARTBEAT_URL` must be set, or every run stops. Only after all of these checks, and after a look at several days of dry runs: `gh variable set DRY_RUN --body false`, and last of all `gh variable set SUBMIT_ENABLED --body true`.
 
 ## When something is reported
 
 | Message | What to do |
 |---|---|
-| Could not confirm bid for #..., check Freelancer | Look at the project on Freelancer. If your bid is not there, it is not tried again: bid by hand if you still want the project |
-| Bid for #...: not sure if it was sent, or may or may not have arrived. An approved bid may or may not have been sent | Do not bid by hand. It is checked again soon, and you are told if it cannot be confirmed |
+| Could not confirm bid for #..., check Freelancer | Look at the project on Freelancer. If your bid is there, nothing is left to do. If not, a later run may still send it, so wait until the draft has expired, 12 hours after it was made. If there is still no bid then, you can bid by hand |
+| Bid for #...: not sure if it was sent, or: Bid for #...: it may or may not have arrived, or: An approved bid may or may not have been sent | Do not bid by hand. It is checked again soon, and you are told if it cannot be confirmed |
 | Bid for #...: Freelancer refused it | Nothing was placed and it is not tried again. The code in brackets is the answer of Freelancer |
 | Bid for #...: your price is no longer allowed | Nothing was sent. Ask Claude Code for a new draft if you still want the project |
-| Bid for #...: not what you approved | Switch everything off, rotate all database logins, look at the table `audit_log` |
+| Bid for #...: not what you approved | Stop everything (`gh variable set AGENT_ENABLED --body false`), rotate all database logins, look at the table `audit_log` |
+| Bid for #...: ... The card may not show this | The message says what happened. Only the card could not be changed |
+| An approved bid was not sent yet: setup | Nothing. It is tried again soon. If it comes again, open the link of the message |
+| Your tap or message was not carried out: setup | Send it again, or tap again |
 | Bid for #...: the project could not be read | Nothing. It is tried again until the approval expires |
 | Freelancer token rejected, or Bid for #...: Freelancer rejected the token | Make a new token and set it in `runner`. A bid that waits is then tried again until its approval expires |
 | Hourly run failed: ... | Open the link of the message. The code names the step that failed. The next hourly run tries again |
@@ -232,11 +244,19 @@ Twice a year, and at once if one may have leaked. The Telegram token and the web
 | Webhook secrets | New values as in step 3, then step 4 at once |
 | Telegram token | `/revoke` at BotFather, set it in `runner` and `approver` as in step 1, then step 4 |
 | Freelancer token, model keys | New one at the provider, set it in `runner`, delete the old one after a good run |
-| Database logins of GitHub | The commands of step 1 with the next name, such as `runner_2`. After a good run remove the old one in the SQL editor of Neon: `DROP ROLE runner_1;` |
-| Database login of this computer | The same with the command of the last section, for example `laptop_2` |
+| Database logins of GitHub | The lines with `new_login` of step 1 with the next name, such as `runner_2`. After a good run remove the old one in the SQL editor of Neon: `DROP ROLE runner_1;` |
+| Database login of this computer | The same with the line of the last section, for example `laptop_2` |
+| Owner of the database | New password at Neon, only into your password manager. The logins go on working |
+| Address of the monitor | New check at the service, set `FA_HEARTBEAT_URL` as in step 1, delete the old check |
 | GitHub token of this computer | New token as in the last section, also when the old one reaches its end date. Then delete the old one |
 
-If a database login has leaked, take it away **first**: `ALTER ROLE runner_1 NOLOGIN;` in the SQL editor of Neon refuses every new connection. Then make the new one.
+If a database login has leaked, take it away **first**, in the SQL editor of Neon. The second line lets the owner end the connections that are still open. Then make the new one and remove the old one.
+
+```sql
+ALTER ROLE runner_1 NOLOGIN;
+GRANT runner_1 TO CURRENT_USER WITH INHERIT TRUE;
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'runner_1';
+```
 
 If the key of the app may have been stolen: delete it in the settings of the app **first**, then make a new one. Until the new one is set, taps are not carried out and Telegram delivers them again. Look at the runs of the last days, and check that all workflows are still on: `gh workflow list --all`.
 
@@ -266,11 +286,11 @@ It needs two secrets in Windows Credential Manager:
 * `github_token`: a fine grained token for this repository only, with **Actions** set to **Read and write** and nothing else, and with an end date (<https://github.com/settings/personal-access-tokens/new>). Without it drafts are still stored, and their cards come with the next hourly run.
 
 ```sh
-uv run python -m freelancer_agent.store.login fa_mcp laptop_1 | uv run keyring set freelancer-agent database_url
+new_login fa_mcp laptop_1 -- keyring set freelancer-agent database_url
 hidden 'GitHub token' | uv run keyring set freelancer-agent github_token
 claude mcp add freelancer --scope user \
   --env "FA_GITHUB_REPOSITORY=$(gh repo view --json nameWithOwner --jq .nameWithOwner)" \
-  -- uv --directory "$(cygpath -m "$PWD")" run python -m freelancer_agent.mcp_server
+  -- uv --directory "$(cygpath -m "$(git rev-parse --show-toplevel)")" run python -m freelancer_agent.mcp_server
 ```
 
 To check it, ask Claude Code for the latest projects. A login that may do more than read projects and create drafts is refused with the words `must be the one of fa_mcp`.
