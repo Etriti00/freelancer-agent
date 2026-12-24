@@ -501,8 +501,9 @@ class TestRejected:
 
 def insert_reply(db: Conn, source: str) -> None:
     db.execute(
-        "WITH draft AS (INSERT INTO drafts (kind, thread_id, source, expires_at)"
-        "   VALUES ('reply', 5, %s, now() + interval '1 year') RETURNING id)"
+        "WITH draft AS (INSERT INTO drafts (kind, thread_id, project_id, source, expires_at)"
+        "   VALUES ('reply', 5, (SELECT min(id) FROM projects), %s, now() + interval '1 year')"
+        "   RETURNING id)"
         " INSERT INTO draft_revisions (draft_id, rev, text, content_hash, author)"
         " SELECT id, 1, 'Hello.', repeat('a', 64), 'mcp' FROM draft",
         (source,),
@@ -523,10 +524,11 @@ class TestReplies:
         reset_role(db)
         assert db.execute("SELECT DISTINCT status FROM drafts").fetchall() == [("cancelled",)]
         audit = db.execute(
-            "SELECT count(DISTINCT draft_id), min(details->>'reason'), min(details->>'to')"
+            "SELECT count(DISTINCT draft_id), min(details->>'reason'), min(details->>'to'),"
+            " min(project_id), min(details->>'rev')"
             " FROM audit_log WHERE event = 'draft_moved' AND actor = 'runner'"
         ).fetchone()
-        assert audit == (5, "card_refused", "cancelled")
+        assert audit == (5, "reply_not_supported", "cancelled", 1, "1")
         assert telegram_stub.calls == []
         as_role(db, "fa_mcp")
         db.execute(

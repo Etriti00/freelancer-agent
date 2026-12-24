@@ -1383,15 +1383,17 @@ class Repository:
         def work() -> int:
             return self._db.execute(
                 "WITH ended AS (UPDATE drafts SET status = 'cancelled'"
-                "   WHERE kind = 'reply' AND status = 'awaiting_approval' RETURNING id)"
-                " INSERT INTO audit_log (actor, event, draft_id, details)"
-                " SELECT 'runner', 'draft_moved', id, %s FROM ended",
+                "   WHERE kind = 'reply' AND status = 'awaiting_approval'"
+                "   RETURNING id, project_id, current_rev)"
+                " INSERT INTO audit_log (actor, event, draft_id, project_id, details)"
+                " SELECT 'runner', 'draft_moved', id, project_id,"
+                "   %s::jsonb || jsonb_build_object('rev', current_rev) FROM ended",
                 (
                     json.dumps(
                         {
                             "from": DraftStatus.AWAITING_APPROVAL.value,
                             "to": DraftStatus.CANCELLED.value,
-                            "reason": Reason.CARD_REFUSED.value,
+                            "reason": Reason.REPLY_NOT_SUPPORTED.value,
                         }
                     ),
                 ),
