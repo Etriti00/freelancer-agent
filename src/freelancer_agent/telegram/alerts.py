@@ -36,7 +36,10 @@ class SubmitNews(StrEnum):
         "cancelled and not sent, because the text or price in the database is not what you"
         " approved. Check who can write to the database."
     )
-    PRICE = "cancelled and not sent, because the project changed and your price is not allowed now."
+    PRICE = (
+        "cancelled and not sent, because your price is no longer allowed for this project or"
+        " by your settings."
+    )
     UNCLEAR = (
         "Freelancer did not confirm it, so it may or may not have arrived."
         " It is checked again soon. Do not bid by hand."
@@ -48,6 +51,10 @@ class SubmitNews(StrEnum):
     NO_ACCESS = (
         "not sent, because Freelancer rejected the token. Rotate it, then it is tried again."
         " The approval may expire."
+    )
+    PROJECT_HIDDEN = (
+        "not sent yet, because Freelancer does not show the project now. It is tried again"
+        " until the approval expires."
     )
 
 
@@ -124,7 +131,11 @@ def event_alert(code: str, run_url: str | None) -> Card:
 
 
 def submit_alert(
-    project_id: int, news: SubmitNews | StatusNote, run_url: str | None, *, answer: str = "unknown"
+    project_id: int,
+    news: SubmitNews | StatusNote,
+    run_url: str | None,
+    *,
+    answer: str | None = None,
 ) -> Card:
     """What became of an approved bid: ``news``, or the note its card could not show.
 
@@ -132,12 +143,12 @@ def submit_alert(
     """
     if type(project_id) is not int or not 0 < project_id <= _MAX_ID:
         raise ValueError("a project id must be a positive bigint")
-    if not _CODE.fullmatch(answer):
+    if answer is not None and not _CODE.fullmatch(answer):
         raise ValueError("an answer must be a short code")
     if isinstance(news, StatusNote):
         text = f"{news.value}. The card may not show this."
     else:
-        text = news.value.format(answer=answer)
+        text = news.value.format(answer=answer or "unknown")
     return _with_link(f"Bid for #{project_id}: {text}", run_url)
 
 

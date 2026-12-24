@@ -313,7 +313,7 @@ def submit(env: Mapping[str, str]) -> int:
     news = submit_news(done)
     if done.project_id is None or news is None:
         return SUCCESS
-    alert = submit_alert(done.project_id, news, contact.run_url, answer=done.answer or "unknown")
+    alert = submit_alert(done.project_id, news, contact.run_url, answer=done.answer)
     told = _send(env, telegram, alert)
     return SUCCESS if told and not done.not_saved else FAILURE
 
