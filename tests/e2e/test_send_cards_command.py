@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -90,6 +91,26 @@ def test_a_card_that_was_not_sent_is_told_and_left_for_the_next_run(
     )
     assert "alerted=true" in config.with_name("github_output").read_text(encoding="utf-8")
     assert inside("send_cards", DRY_RUN="false")[0] == 0
+
+
+@pytest.mark.usefixtures("draft")
+def test_a_card_that_is_overtaken_twice_is_reported(
+    world: World, inside: Inside, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mint = Repository.replace_card_tokens
+
+    def then_another_job_mints(
+        repo: Repository, draft_id: str, rev: int, content_hash: str, tokens: Any
+    ) -> None:
+        mint(repo, draft_id, rev, content_hash, tokens)
+        others = [(action, token[::-1]) for action, token in tokens]
+        mint(repo, draft_id, rev, content_hash, others)
+
+    monkeypatch.setattr(Repository, "replace_card_tokens", then_another_job_mints)
+    assert inside("send_cards", DRY_RUN="false")[0] == 1
+    *drawn, alert = world.cards()
+    assert len(drawn) == 2
+    assert alert["text"].startswith("The card of a new draft may be missing: card:stale")
 
 
 def test_a_draft_that_was_cancelled_untold_promises_no_card(
