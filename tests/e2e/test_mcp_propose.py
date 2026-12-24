@@ -4,9 +4,11 @@ the rules of the hourly run refuse is stored."""
 from __future__ import annotations
 
 import itertools
+import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, LiteralString
 
 import psycopg
 import pytest
@@ -196,6 +198,32 @@ def test_a_project_gets_only_one_bid(laptop: str, db: psycopg.Connection[Any]) -
     (_, made), (failed, why) = ask(laptop, bid(105), bid(105, amount_minor=13000))
     assert "draft_id" in made
     assert (failed, "already has a bid" in why, stored(db, 105)) == (True, True, 1)
+
+
+def wait_for_the_insert(db: psycopg.Connection[Any]) -> None:
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if db.execute(
+            "SELECT 1 FROM pg_locks WHERE NOT granted AND relation = 'drafts'::regclass"
+        ).fetchone():
+            return
+        time.sleep(0.02)
+    raise AssertionError("the draft was never inserted")
+
+
+@pytest.mark.parametrize("change", ["fetched_at = now()", "status = 'closed'", "purged_at = now()"])
+def test_a_project_that_changes_after_the_checks_gets_no_draft(
+    laptop: str, db: psycopg.Connection[Any], change: LiteralString
+) -> None:
+    number = project(db, next(NUMBERS))
+    with ThreadPoolExecutor(1) as pool:
+        with db.transaction():
+            db.execute("LOCK TABLE drafts IN SHARE MODE")  # Reading goes on, storing waits.
+            asked = pool.submit(ask, laptop, bid(number))
+            wait_for_the_insert(db)
+            db.execute(f"UPDATE projects SET {change} WHERE id = %s", (number,))  # noqa: S608
+        ((failed, why),) = asked.result(timeout=30)
+    assert (failed, "the project just changed" in why, stored(db, number)) == (True, True, 0), why
 
 
 def test_the_limits_of_the_database_are_told_in_words(

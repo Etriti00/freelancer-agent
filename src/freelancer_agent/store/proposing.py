@@ -29,6 +29,10 @@ from freelancer_agent.store.repository import in_transaction
 MIN_TTL: Final = timedelta(hours=2, minutes=1)
 
 
+class ProjectChangedError(Exception):
+    """The project is no longer the one the bid was checked against."""
+
+
 @dataclass(frozen=True, slots=True)
 class LaptopBid:
     """A bid that passed every check, with the limits its price was checked against."""
@@ -42,6 +46,9 @@ class LaptopBid:
     usd_per_unit: Decimal
     injection_flag: bool
     ttl: timedelta
+    # Which version of the project the checks saw.
+    status: str
+    fetched_at: datetime
 
 
 @contextmanager
@@ -69,16 +76,25 @@ class LaptopWriter:
 
     def store(self, bid: LaptopBid) -> tuple[str, datetime]:
         """The id of the new draft and when it expires. ``DraftConflictError`` if the
-        project has a bid that waits or was sent."""
+        project has a bid that waits or was sent, ``ProjectChangedError`` if it was
+        refreshed, closed or purged since the bid was checked."""
 
         def work() -> tuple[str, datetime]:
             row = self._db.execute(
                 "INSERT INTO drafts (kind, project_id, source, injection_flag, expires_at)"
-                " VALUES ('bid', %s, 'mcp', %s, clock_timestamp() + %s)"
+                " SELECT 'bid', id, 'mcp', %s, clock_timestamp() + %s FROM projects"
+                " WHERE id = %s AND status = %s AND fetched_at = %s AND purged_at IS NULL"
                 " RETURNING id::text, expires_at",
-                (bid.project_id, bid.injection_flag, max(bid.ttl, MIN_TTL)),
+                (
+                    bid.injection_flag,
+                    max(bid.ttl, MIN_TTL),
+                    bid.project_id,
+                    bid.status,
+                    bid.fetched_at,
+                ),
             ).fetchone()
-            assert row is not None  # noqa: S101 (RETURNING of one inserted row)
+            if row is None:
+                raise ProjectChangedError
             draft_id, expires_at = row
             content_hash = ApprovedContent(
                 kind="bid",
