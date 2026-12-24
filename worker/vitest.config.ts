@@ -1,3 +1,5 @@
+import { createPrivateKey } from "node:crypto";
+
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 
@@ -22,6 +24,8 @@ async function exported(format: "pkcs8" | "spki", key: CryptoKey, skip = 0): Pro
 // GitHub hands out PKCS #1, which is what PKCS #8 holds after 26 bytes for this size.
 const pem = (await exported("pkcs8", pair.privateKey, 26)).replace(/.{64}/g, "$&\n");
 
+const privateKey = `-----BEGIN RSA PRIVATE KEY-----\n${pem}\n-----END RSA PRIVATE KEY-----\n`;
+
 export default defineConfig({
   plugins: [
     cloudflareTest({
@@ -30,8 +34,9 @@ export default defineConfig({
         bindings: {
           GITHUB_APP_CLIENT_ID: "Iv1.test",
           GITHUB_APP_INSTALLATION_ID: "77",
-          GITHUB_APP_PRIVATE_KEY: `-----BEGIN RSA PRIVATE KEY-----\n${pem}\n-----END RSA PRIVATE KEY-----\n`,
+          GITHUB_APP_PRIVATE_KEY: privateKey,
           TEST_WRAPPED_KEY: await exported("pkcs8", pair.privateKey),
+          TEST_OTHER_FORMAT: createPrivateKey(privateKey).export({ type: "pkcs8", format: "pem" }),
           TEST_PUBLIC_KEY: await exported("spki", pair.publicKey),
           OWNER_ID: "1001",
           WEBHOOK_PATH_SECRET: "path-secret",

@@ -233,22 +233,24 @@ describe("GitHub", () => {
     expect(logged).toHaveBeenLastCalledWith(JSON.stringify({ outcome: "dispatch_failed", code }));
   });
 
-  it.each(["no key", "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----"])(
-    "is not asked with a key that cannot be read",
-    async (key) => {
-      const request = new Request<unknown, IncomingRequestCfProperties>(URL_OK, {
-        method: "POST",
-        headers: { [HEADER]: "header-secret" },
-        body: JSON.stringify(tap()),
-      });
-      const response = await relay.fetch(request, { ...env, GITHUB_APP_PRIVATE_KEY: key });
-      expect(response.status).toBe(500);
-      expect(tokens).not.toHaveBeenCalled();
-      expect(logged).toHaveBeenLastCalledWith(
-        JSON.stringify({ outcome: "dispatch_failed", code: "private_key" }),
-      );
-    },
-  );
+  // The last one would be fine in itself, but one format is enough: the one GitHub hands out.
+  it.each([
+    "no key",
+    "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----",
+    (env as Env & { TEST_OTHER_FORMAT: string }).TEST_OTHER_FORMAT,
+  ])("is not asked with a key that cannot be read", async (key) => {
+    const request = new Request<unknown, IncomingRequestCfProperties>(URL_OK, {
+      method: "POST",
+      headers: { [HEADER]: "header-secret" },
+      body: JSON.stringify(tap()),
+    });
+    const response = await relay.fetch(request, { ...env, GITHUB_APP_PRIVATE_KEY: key });
+    expect(response.status).toBe(500);
+    expect(tokens).not.toHaveBeenCalled();
+    expect(logged).toHaveBeenLastCalledWith(
+      JSON.stringify({ outcome: "dispatch_failed", code: "private_key" }),
+    );
+  });
 
   it("has answers that nobody reads closed", async () => {
     const closed = vi.fn();
