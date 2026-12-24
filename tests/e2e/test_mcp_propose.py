@@ -124,7 +124,7 @@ def test_a_shorter_life_than_the_database_allows_is_made_longer(
     assert "draft_ttl_hours: 12" in given
     config = tmp_path / "config.yaml"
     config.write_text(given.replace("draft_ttl_hours: 12", "draft_ttl_hours: 1"), encoding="utf-8")
-    ((failed, made),) = ask(laptop, bid(project(db, 106)), config=config)
+    ((failed, made),) = ask(laptop, bid(project(db, 106)), FA_CONFIG=str(config))
     assert not failed, made
     row = db.execute(
         "SELECT expires_at - created_at BETWEEN interval '2 hours' AND interval '3 hours'"

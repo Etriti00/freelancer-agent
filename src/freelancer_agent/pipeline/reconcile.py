@@ -9,7 +9,8 @@ submits a bid itself:
    still arrive. An outcome that stays unreadable is
    reported every run and fails after the draft lifetime;
 2. drafts the owner or the submit left too long expire, and drafts whose project
-   closed are cancelled; their cards say so and lose their buttons;
+   closed are cancelled; their cards say so and lose their buttons. A draft of a
+   reply, which nothing here makes, is cancelled and reported;
 3. approved drafts whose submit run was lost get a new one, in its own process,
    unless the kill switch is on. The switch stops nothing else here: it never
    cancels a draft and never stops one from ageing out;
@@ -112,6 +113,7 @@ class Reconciler:
         # Read again after each step: a step acts on what the one before left.
         self._resolve_unknown(done)
         self._retire(done)
+        self._cancel_replies(done)
         self._settle_rejected(done)
         if submits_allowed:
             self._dispatch(done)
@@ -196,6 +198,16 @@ class Reconciler:
             failed_reads = 0
             if project.status != OPEN_PROJECT:
                 self._move(done, draft, DraftStatus.CANCELLED, Reason.PROJECT_CLOSED)
+
+    def _cancel_replies(self, done: Reconciled) -> None:
+        """A fault for each, so that the owner hears of it: only somebody who holds the
+        laptop's login can have made one."""
+        try:
+            done.faults.extend(["draft:reply"] * self._repo.cancel_replies())
+        except StoreError as error:
+            if error.sqlstate is None:
+                raise  # The connection is gone: nothing after this can work.
+            done.faults.append(f"store:{error.sqlstate}")
 
     def _settle_rejected(self, done: Reconciled) -> None:
         try:

@@ -5,13 +5,13 @@ Status: Accepted (revised after review of PR 1; token minting rule added after r
 
 ## Context
 
-The MCP server (interactive, on the owner's laptop) and the hourly runner (headless, on Actions) need the same Freelancer client, LLM layer, pricing policy, drafting pipeline, and store. Duplicated logic would diverge, and divergent approval or submit paths would be a security risk. Review of PR 1 also established that the laptop cannot be a trust boundary (ADR 0004), so the submit path must not run there at all, and review round 2 established that approval tokens must not be created there either.
+The MCP server (interactive, on the owner's laptop) and the hourly runner (headless, on Actions) need the same LLM layer, pricing policy, drafting pipeline, and store. Duplicated logic would diverge, and divergent approval or submit paths would be a security risk. Review of PR 1 also established that the laptop cannot be a trust boundary (ADR 0004), so the submit path must not run there at all, and review round 2 established that approval tokens must not be created there either.
 
 ## Decision
 
 Build a modular monolith: one Python package `freelancer_agent` with modules `domain`, `freelancer`, `llm`, `pipeline`, `store`, `telegram`, and thin composition roots `runner` and `mcp_server`. Dependencies point inward to `domain`. Both entrypoints call the same pipeline services for analysis and draft persistence, with two deliberate exceptions that are wired only into the Actions `runner` composition root:
 
-* The submit service is the only code path that can place a bid or send a reply, and it runs only in the GitHub Actions `submit` job. The MCP composition root does not import it or construct a write capable Freelancer client; `submit_approved_draft` and draft card sending dispatch `mcp-dispatch.yml`.
+* The submit service is the only code path that can place a bid, and it runs only in the GitHub Actions `submit` job. The MCP composition root does not import it or construct a Freelancer client; `submit_approved_draft` and draft card sending dispatch `mcp-dispatch.yml`.
 * Token minting (`telegram/tokens.py` mint and `pipeline/cards.py`) is a separate step from draft persistence. The draft persistence service (`pipeline/draft.py`) creates the draft and its revision and never tokens, so the MCP server can reuse it without ever creating a token. The cards service mints tokens at card send time, inside Actions.
 
 The Cloudflare Worker is the only code outside the package. Python 3.12, uv with a committed lockfile, Pydantic v2, ruff, pyright strict, pytest, sync code with requests and psycopg 3. The MCP server uses the official MCP Python SDK over stdio; its license, maintenance, and API (including any elicitation support) are confirmed when PR 14 is opened.
