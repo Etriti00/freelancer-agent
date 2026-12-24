@@ -65,7 +65,7 @@ class RunReport:
     run_url: str | None
     # Projects whose approved bid could not be confirmed on Freelancer.
     unconfirmed_projects: tuple[int, ...] = ()
-    # Codes of failures that left something for the next run, with how often each came.
+    # Codes of what went wrong without ending the run, with how often each came.
     faults: Mapping[str, int] = field(default_factory=dict[str, int])
     token_refused: bool = False
     capped: bool = False
@@ -109,8 +109,12 @@ def run_alert(report: RunReport) -> Card | None:
         lines.append("Bid allowance could not be read: no new drafts this run")
     if report.capped:
         lines.append("Project search was cut at the configured maximum")
-    if report.faults:
-        lines.append(f"Problems left for the next run: {_faults(report.faults)}")
+    untold, others = _split(report.faults)
+    if others:
+        # Not all of them are tried again, so nothing is promised.
+        lines.append(f"Problems in this run: {_faults({c: report.faults[c] for c in others})}")
+    if untold:
+        lines.append(_untold(untold[0]))
     if not lines:
         return None
     if report.run_url is not None:
@@ -167,9 +171,7 @@ def cards_failed_alert(codes: Collection[str], run_url: str | None) -> Card:
     """What went wrong with the cards of new drafts, by the codes of the faults."""
     if not codes or not all(_CODE.fullmatch(code) for code in codes):
         raise ValueError("a failure must be a short code")
-    # Nobody repeats the message about a draft that was cancelled, and no card follows.
-    untold = [code for code in codes if code.startswith("notice:")]
-    missing = [code for code in codes if code not in untold]
+    untold, missing = _split(codes)
     lines: list[str] = []
     if missing:
         lines.append(
@@ -177,11 +179,22 @@ def cards_failed_alert(codes: Collection[str], run_url: str | None) -> Card:
             "If the draft still waits, the next hourly run in your active hours sends it."
         )
     if untold:
-        lines.append(
-            "A new draft was cancelled, since it cannot be offered for approval, and the"
-            f" message about it was not sent: {untold[0]}\nNothing was submitted."
-        )
+        lines.append(_untold(untold[0]))
     return _with_link("\n".join(lines), run_url)
+
+
+def _split(codes: Collection[str]) -> tuple[list[str], list[str]]:
+    """The messages about a cancelled draft that were not delivered, and the rest. Nobody
+    repeats the first, and no card follows for that draft."""
+    untold = [code for code in codes if code.startswith("notice:")]
+    return untold, [code for code in codes if code not in untold]
+
+
+def _untold(code: str) -> str:
+    return (
+        "A draft was cancelled, since it cannot be offered for approval, and the message"
+        f" about it was not sent: {code}\nNothing was submitted."
+    )
 
 
 def no_such_submit_alert(run_url: str | None) -> Card:

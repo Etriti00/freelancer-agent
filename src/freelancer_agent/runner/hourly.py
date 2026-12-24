@@ -84,7 +84,7 @@ class _Progress:
     token_refused: bool = False
     # The cards of the drafts of this run.
     cards: list[CardOutcome] = field(default_factory=list[CardOutcome])
-    # What the other steps left for the next run.
+    # What went wrong in the other steps.
     faults: Counter[str] = field(default_factory=Counter[str])
 
     def all_faults(self) -> Counter[str]:
@@ -275,7 +275,7 @@ def _allowance(parts: HourlyParts, progress: _Progress, now: datetime) -> BidAll
 
 
 def card_faults(outcomes: Iterable[CardOutcome]) -> Counter[str]:
-    """What the cards left for the next run, as codes with how often each came."""
+    """What went wrong with the cards, as codes with how often each came."""
     faults: Counter[str] = Counter()
     for outcome in outcomes:
         if outcome.result in _NOT_SHOWN:
