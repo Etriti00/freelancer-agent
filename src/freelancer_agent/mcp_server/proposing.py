@@ -13,7 +13,7 @@ from typing import Final
 from freelancer_agent.config import AppConfig
 from freelancer_agent.domain.content_hash import normalize_text
 from freelancer_agent.domain.injection_heuristics import scan_untrusted
-from freelancer_agent.domain.money import from_minor
+from freelancer_agent.domain.money import exact_minor, from_minor
 from freelancer_agent.domain.pricing_policy import (
     FloorAboveCeilingError,
     OwnerPriceVerdict,
@@ -56,8 +56,9 @@ def checked_bid(  # noqa: PLR0913
         OwnerPriceVerdict.ACCEPT
     ):
         raise RefusedError(
-            f"the price must be from {bounds.floor} to {bounds.ceiling} {currency}"
-            f" and was {from_minor(amount_minor)}"
+            f"amount_minor must be from {exact_minor(bounds.floor)} to"
+            f" {exact_minor(bounds.ceiling)} ({bounds.floor} to {bounds.ceiling} {currency})"
+            f" and was {amount_minor}"
         )
     stored = normalize_text(text)
     links = tuple(AllowedLink.parse(spec) for spec in config.profile.allowed_links)
