@@ -118,18 +118,19 @@ def environment(url: str | None) -> dict[str, str]:
     return given if url is None else given | {"FA_DATABASE_URL": url}
 
 
-def client_of(url: str) -> Client:
+def client_of(url: str, config: Path | None = None) -> Client:
     command, *args = SERVER
-    server = StdioServerParameters(command=command, args=args, env=environment(url))
+    env = environment(url) | ({} if config is None else {"FA_CONFIG": str(config)})
+    server = StdioServerParameters(command=command, args=args, env=env)
     return Client(server, read_timeout_seconds=30)
 
 
-def ask(url: str, *calls: Call) -> list[tuple[bool, Any]]:
+def ask(url: str, *calls: Call, config: Path | None = None) -> list[tuple[bool, Any]]:
     """Whether each call failed, and its answer."""
 
     async def session() -> list[tuple[bool, Any]]:
         answers: list[tuple[bool, Any]] = []
-        async with client_of(url) as client:
+        async with client_of(url, config) as client:
             for name, arguments in calls:
                 result = await client.call_tool(name, arguments)
                 (content,) = result.content

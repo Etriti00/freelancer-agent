@@ -7,6 +7,7 @@ what it may store, and card, approval and submit check the draft again.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Generator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -104,6 +105,20 @@ class LaptopWriter:
                     exact_minor(bid.bounds.ceiling),
                     bid.usd_per_unit,
                 ),
+            )
+            details: dict[str, object] = {
+                "rev": 1,
+                "amount_minor": bid.amount_minor,
+                "currency": bid.currency,
+                "period_days": bid.period_days,
+                "adjustments": [],
+                "content_hash": content_hash,
+            }
+            # The database replaces the actor by the one its login stands for.
+            self._db.execute(
+                "INSERT INTO audit_log (actor, event, draft_id, project_id, details)"
+                " VALUES ('mcp', 'draft_created', %s, %s, %s)",
+                (draft_id, bid.project_id, json.dumps(details)),
             )
             return draft_id, expires_at
 

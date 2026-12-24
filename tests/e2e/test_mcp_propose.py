@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import itertools
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 import psycopg
@@ -87,6 +88,21 @@ def test_a_bid_waits_for_the_owner_and_can_be_shown_on_a_card(
         (made["draft_id"],),
     ).fetchone()
     assert row == ("mcp", False, "mcp", None, source.ceiling_minor, None, True, 0)
+    written = db.execute(
+        "SELECT a.actor, a.event, a.project_id, a.details, r.content_hash FROM audit_log a"
+        " JOIN draft_revisions r USING (draft_id) WHERE a.draft_id = %s",
+        (made["draft_id"],),
+    ).fetchall()
+    ((*who, details, content_hash),) = written
+    assert who == ["mcp", "draft_created", 101]
+    assert details == {
+        "rev": 1,
+        "amount_minor": 12000,
+        "currency": "USD",
+        "period_days": 5,
+        "adjustments": [],
+        "content_hash": content_hash,
+    }
     ((_, shown),) = ask(laptop, ("get_draft", {"draft_id": made["draft_id"]}))
     assert shown["draft"]["amount_minor"] == 12000
 
@@ -99,6 +115,23 @@ def test_a_project_that_gives_orders_is_marked_for_the_owner(
     assert source_of(db, made["draft_id"]).injection_flag
 
 
+def test_a_shorter_life_than_the_database_allows_is_made_longer(
+    laptop: str, db: psycopg.Connection[Any], tmp_path: Path
+) -> None:
+    given = Path("config/config.yaml").read_text(encoding="utf-8")
+    assert "draft_ttl_hours: 12" in given
+    config = tmp_path / "config.yaml"
+    config.write_text(given.replace("draft_ttl_hours: 12", "draft_ttl_hours: 1"), encoding="utf-8")
+    ((failed, made),) = ask(laptop, bid(project(db, 106)), config=config)
+    assert not failed, made
+    row = db.execute(
+        "SELECT expires_at - created_at BETWEEN interval '2 hours' AND interval '3 hours'"
+        " FROM drafts WHERE id = %s",
+        (made["draft_id"],),
+    ).fetchone()
+    assert row == (True,)
+
+
 def test_the_owner_may_ask_again_for_a_project_they_rejected(
     laptop: str, db: psycopg.Connection[Any]
 ) -> None:
@@ -109,8 +142,12 @@ def test_the_owner_may_ask_again_for_a_project_they_rejected(
 @pytest.mark.parametrize(
     ("columns", "changes", "why"),
     [
-        ({}, {"amount_minor": 2999}, "the price must be from 30.00 to"),
-        ({}, {"amount_minor": 10**9}, "the price must be from 30.00 to"),
+        (
+            {},
+            {"amount_minor": 2999},
+            "amount_minor must be from 3000 to 37500 (30.00 to 375.00 USD)",
+        ),
+        ({}, {"amount_minor": 10**9}, "amount_minor must be from 3000 to"),
         ({}, {"currency": "EUR"}, "the project is priced in USD"),
         ({"status": "closed"}, {}, "not open for bids"),
         ({"purged_at": "2026-01-01T00:00:00Z"}, {}, "no such project"),
