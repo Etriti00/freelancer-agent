@@ -140,32 +140,15 @@ def build_server(
         """Store a bid you wrote as a draft. No bid is sent: the owner gets a card in Telegram
         and decides there. Amounts are whole cents, for an hourly project per hour. A price
         outside the owner's limits is refused."""
-        try:
-            config = settings()
-            with writer() as db:
-                bid, warnings = checked_bid(
-                    project_id,
-                    db.project_to_price(project_id),
-                    config,
-                    text=text,
-                    amount_minor=amount_minor,
-                    currency=currency,
-                    period_days=period_days,
-                )
-                draft_id, expires_at = db.store(bid)
-        except RefusedError as refused:
-            raise ToolError(f"refused: {refused}") from None
-        except DraftConflictError:
-            raise ToolError("refused: the project already has a bid, see list_drafts") from None
-        except ProjectChangedError:
-            raise ToolError("refused: the project just changed, look at it again") from None
-        except StoreError as error:
-            limit = _LIMITS.get(error.constraint or "")
-            raise ToolError(
-                f"the draft was not stored: {error}" if limit is None else f"refused: {limit}"
-            ) from None
-        except ConfigError as error:
-            raise ToolError(f"configuration: {error}") from None
+        draft_id, expires_at, warnings = _check_and_store(
+            writer,
+            settings,
+            project_id,
+            text=text,
+            amount_minor=amount_minor,
+            currency=currency,
+            period_days=period_days,
+        )
         return {
             "draft_id": draft_id,
             "status": DraftStatus.AWAITING_APPROVAL.value,
@@ -219,6 +202,44 @@ def _read[T](reader: Open, work: Callable[[LaptopReader], T]) -> T:
     except StoreError as error:
         # Its text names the operation and a code, never a row or the address.
         raise ToolError(f"the database could not be read: {error}") from None
+    except ConfigError as error:
+        raise ToolError(f"configuration: {error}") from None
+
+
+def _check_and_store(  # noqa: PLR0913 (what a bid consists of)
+    writer: OpenToWrite,
+    settings: Callable[[], AppConfig],
+    project_id: int,
+    *,
+    text: str,
+    amount_minor: int,
+    currency: str,
+    period_days: int,
+) -> tuple[str, datetime, tuple[str, ...]]:
+    try:
+        config = settings()
+        with writer() as db:
+            bid, warnings = checked_bid(
+                project_id,
+                db.project_to_price(project_id),
+                config,
+                text=text,
+                amount_minor=amount_minor,
+                currency=currency,
+                period_days=period_days,
+            )
+            return (*db.store(bid), warnings)
+    except RefusedError as refused:
+        raise ToolError(f"refused: {refused}") from None
+    except DraftConflictError:
+        raise ToolError("refused: the project already has a bid, see list_drafts") from None
+    except ProjectChangedError:
+        raise ToolError("refused: the project just changed, look at it again") from None
+    except StoreError as error:
+        limit = _LIMITS.get(error.constraint or "")
+        raise ToolError(
+            f"the draft was not stored: {error}" if limit is None else f"refused: {limit}"
+        ) from None
     except ConfigError as error:
         raise ToolError(f"configuration: {error}") from None
 
