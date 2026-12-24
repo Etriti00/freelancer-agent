@@ -208,6 +208,10 @@ class TestDrafting:
         ]
         assert stage.decisions() == {1: ("drafted", None)}
 
+    def test_a_budget_near_the_largest_amount_does_not_stop_the_run(self, stage: Stage) -> None:
+        huge = item(1, budget={"minimum": 50.0, "maximum": 9_000_000.0})
+        assert len(stage.run(stage.store(huge, item(2))).created) == 2
+
     def test_the_best_projects_get_the_slots_and_the_rest_stay_open(self, stage: Stage) -> None:
         stage.claude.text(TRIAGE, rating(80), rating(99), rating(20))
         done = stage.run(stage.store(item(1, hours=1), item(2, hours=2), item(3, hours=3)), slots=1)

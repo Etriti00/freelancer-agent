@@ -132,6 +132,16 @@ def test_a_shorter_life_than_the_database_allows_is_made_longer(
     assert row == (True,)
 
 
+def test_a_budget_near_the_largest_amount_is_no_fault(
+    laptop: str, db: psycopg.Connection[Any]
+) -> None:
+    huge = project(db, 107, budget_max_minor=900_000_000)
+    (low_failed, why), (failed, made) = ask(laptop, bid(huge, amount_minor=2999), bid(huge))
+    assert (low_failed, "from 3000 to 1000000000 (30.00 to" in why) == (True, True), why
+    assert not failed, made
+    assert card_view(source_of(db, made["draft_id"]), ()).amount == 120
+
+
 def test_the_owner_may_ask_again_for_a_project_they_rejected(
     laptop: str, db: psycopg.Connection[Any]
 ) -> None:
