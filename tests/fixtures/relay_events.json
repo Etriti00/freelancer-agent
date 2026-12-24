@@ -1,0 +1,227 @@
+{
+  "owner_id": 1001,
+  "max_text": 4000,
+  "cases": [
+    {
+      "name": "a tap on a real button",
+      "update": {
+        "update_id": 1,
+        "callback_query": {
+          "id": "cb-1",
+          "from": {
+            "id": 1001,
+            "is_bot": false,
+            "first_name": "Owner"
+          },
+          "chat_instance": "1",
+          "data": "t:AAAAAAAAAAAAAAAAAAAAAA",
+          "message": {
+            "message_id": 7,
+            "date": 0,
+            "chat": {
+              "id": 1001,
+              "type": "private"
+            }
+          }
+        }
+      },
+      "event": {
+        "kind": "callback",
+        "update_id": 1,
+        "from_id": 1001,
+        "chat_id": 1001,
+        "message_id": 7,
+        "token": "AAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "read_as": "TapEvent"
+    },
+    {
+      "name": "a tap on a button of a test card",
+      "update": {
+        "update_id": 2,
+        "callback_query": {
+          "id": "cb-1",
+          "from": {
+            "id": 1001,
+            "is_bot": false,
+            "first_name": "Owner"
+          },
+          "chat_instance": "1",
+          "data": "test:1",
+          "message": {
+            "message_id": 7,
+            "date": 0,
+            "chat": {
+              "id": 1001,
+              "type": "private"
+            }
+          }
+        }
+      },
+      "event": {
+        "kind": "callback",
+        "update_id": 2,
+        "from_id": 1001,
+        "chat_id": 1001,
+        "message_id": 7
+      },
+      "read_as": "OtherEvent"
+    },
+    {
+      "name": "an answer to a prompt",
+      "update": {
+        "update_id": 3,
+        "message": {
+          "message_id": 8,
+          "date": 1,
+          "chat": {
+            "id": 1001,
+            "type": "private"
+          },
+          "from": {
+            "id": 1001,
+            "is_bot": false,
+            "first_name": "Owner"
+          },
+          "text": "120",
+          "reply_to_message": {
+            "message_id": 3
+          }
+        }
+      },
+      "event": {
+        "kind": "message",
+        "update_id": 3,
+        "from_id": 1001,
+        "chat_id": 1001,
+        "message_id": 8,
+        "reply_to_message_id": 3,
+        "text": "120"
+      },
+      "read_as": "ReplyEvent"
+    },
+    {
+      "name": "an answer with characters of a shell",
+      "update": {
+        "update_id": 4,
+        "message": {
+          "message_id": 8,
+          "date": 1,
+          "chat": {
+            "id": 1001,
+            "type": "private"
+          },
+          "from": {
+            "id": 1001,
+            "is_bot": false,
+            "first_name": "Owner"
+          },
+          "text": "it's \"quoted\" ${{ x }} $(y)\n\ud83d\ude00",
+          "reply_to_message": {
+            "message_id": 3
+          }
+        }
+      },
+      "event": {
+        "kind": "message",
+        "update_id": 4,
+        "from_id": 1001,
+        "chat_id": 1001,
+        "message_id": 8,
+        "reply_to_message_id": 3,
+        "text": "it's \"quoted\" ${{ x }} $(y)\n\ud83d\ude00"
+      },
+      "read_as": "ReplyEvent"
+    },
+    {
+      "name": "an answer with half an emoji",
+      "update": {
+        "update_id": 5,
+        "message": {
+          "message_id": 8,
+          "date": 1,
+          "chat": {
+            "id": 1001,
+            "type": "private"
+          },
+          "from": {
+            "id": 1001,
+            "is_bot": false,
+            "first_name": "Owner"
+          },
+          "text": "ok \ud83d",
+          "reply_to_message": {
+            "message_id": 3
+          }
+        }
+      },
+      "event": {
+        "kind": "message",
+        "update_id": 5,
+        "from_id": 1001,
+        "chat_id": 1001,
+        "message_id": 8,
+        "reply_to_message_id": 3,
+        "text": "ok \ufffd"
+      },
+      "read_as": "ReplyEvent"
+    },
+    {
+      "name": "a command",
+      "update": {
+        "update_id": 6,
+        "message": {
+          "message_id": 8,
+          "date": 1,
+          "chat": {
+            "id": 1001,
+            "type": "private"
+          },
+          "from": {
+            "id": 1001,
+            "is_bot": false,
+            "first_name": "Owner"
+          },
+          "text": "/pause"
+        }
+      },
+      "event": {
+        "kind": "message",
+        "update_id": 6,
+        "from_id": 1001,
+        "chat_id": 1001,
+        "message_id": 8,
+        "text": "/pause"
+      },
+      "read_as": "CommandEvent"
+    },
+    {
+      "name": "a picture",
+      "update": {
+        "update_id": 7,
+        "message": {
+          "message_id": 8,
+          "date": 1,
+          "chat": {
+            "id": 1001,
+            "type": "private"
+          },
+          "from": {
+            "id": 1001,
+            "is_bot": false,
+            "first_name": "Owner"
+          },
+          "photo": []
+        }
+      },
+      "event": {
+        "kind": "message",
+        "update_id": 7,
+        "from_id": 1001,
+        "chat_id": 1001,
+        "message_id": 8
+      },
+      "read_as": "OtherEvent"
+    }
+  ]
+}

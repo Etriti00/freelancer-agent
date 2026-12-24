@@ -1,0 +1,33 @@
+"$schema" = "node_modules/wrangler/config-schema.json"
+name = "telegram-relay"
+main = "src/index.ts"
+compatibility_date = "2026-12-17"
+compatibility_flags = ["no_nodejs_compat", "no_nodejs_compat_v2"] # Nothing of Node.js is used.
+workers_dev = true
+preview_urls = false
+
+# Set with `wrangler secret put`, see docs/runbook.md. The two ids are no secrets, but this
+# way everything that belongs to one installation is in one place. The key goes in as GitHub
+# hands it out: `wrangler secret put GITHUB_APP_PRIVATE_KEY < the-key.pem`.
+[secrets]
+required = [
+  "GITHUB_APP_CLIENT_ID",
+  "GITHUB_APP_INSTALLATION_ID",
+  "GITHUB_APP_PRIVATE_KEY",
+  "OWNER_ID",
+  "WEBHOOK_PATH_SECRET",
+  "WEBHOOK_SECRET",
+]
+
+[vars]
+GITHUB_REPOSITORY = "Etriti00/freelancer-agent"
+
+[observability]
+enabled = true
+
+[observability.logs]
+# Only our own lines: the log of a call would hold the URL with its secret.
+invocation_logs = false
+
+[observability.traces]
+enabled = false # They hold the URL as well.
