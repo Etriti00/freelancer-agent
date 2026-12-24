@@ -1,7 +1,7 @@
 """The cards service: show a waiting bid draft to the owner (spec 4.5 step 11, 4.6).
 
-A card is rebuilt from the database alone, so the hourly run, ``mcp_task
-send_cards`` and reconcile all use this one path. For each draft it:
+A card is rebuilt from the database alone, so the hourly run, the command
+``send_cards`` and reconcile all use this one path. For each draft it:
 
 1. reads the card source and, before any token exists, refuses a draft that is
    not waiting, and cancels one whose card cannot be shown honestly: a stored
