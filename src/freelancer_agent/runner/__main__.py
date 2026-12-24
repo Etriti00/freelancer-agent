@@ -43,7 +43,7 @@ from freelancer_agent.freelancer.bids import BidSender
 from freelancer_agent.freelancer.client import FreelancerClient
 from freelancer_agent.llm.service import BASE_URLS, LLMService, build_role_models
 from freelancer_agent.llm.types import Role
-from freelancer_agent.pipeline.cards import CardsService
+from freelancer_agent.pipeline.cards import CardOutcome, CardsService
 from freelancer_agent.pipeline.decide import Decided, Decider
 from freelancer_agent.pipeline.submit import Submitted, Submitter, submit_news
 from freelancer_agent.runner.heartbeat import Heartbeat
@@ -381,20 +381,22 @@ def send_cards(env: Mapping[str, str]) -> int:
     telegram = _telegram(contact)
     config = load_config(Path(env.get("FA_CONFIG") or "config/config.yaml"))
     links = tuple(AllowedLink.parse(spec) for spec in config.profile.allowed_links)
+    done: list[CardOutcome] = []
+    faults: Counter[str] = Counter()
     try:
         with connect(require_secret("database_url")) as connection:
             repo = Repository(connection)
             if repo.runtime_state().paused:
                 log(_LOG, "nothing_to_do", reason="paused")
                 return SUCCESS
-            outcomes = CardsService(repo, telegram, links, dry_run=dry_run).show_pending()
+            CardsService(repo, telegram, links, dry_run=dry_run).show_pending(done=done)
     except ConfigError:
         raise
     except Exception as error:
-        faults = Counter([error_code(error)])
+        faults[error_code(error)] += 1
     else:
-        faults = card_faults(outcomes)
-        log(_LOG, "cards_finished", times=len(outcomes))
+        log(_LOG, "cards_finished", times=len(done))
+    faults.update(card_faults(done))
     for code, times in faults.items():
         log(_LOG, "left_for_next_run", code=code, times=times)
     if not faults:

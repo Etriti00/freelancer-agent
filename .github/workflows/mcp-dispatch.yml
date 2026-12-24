@@ -140,6 +140,6 @@ jobs:
           FA_TELEGRAM_BOT_TOKEN: ${{ secrets.FA_TELEGRAM_BOT_TOKEN }}
         run: |
           link="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          printf '{"chat_id":%s,"text":"The card of a new draft may be missing: setup. The next hourly run in your active hours sends it.\\nRun: %s"}' "$FA_OWNER_CHAT_ID" "$link" |
+          printf '{"chat_id":%s,"text":"The card of a new draft may be missing: setup. If the draft still waits, the next hourly run in your active hours sends it.\\nRun: %s"}' "$FA_OWNER_CHAT_ID" "$link" |
             curl -fsS --max-time 20 --retry 2 -o /dev/null -H 'Content-Type: application/json' -d @- \
               "https://api.telegram.org/bot$FA_TELEGRAM_BOT_TOKEN/sendMessage"
