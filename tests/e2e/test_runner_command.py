@@ -272,14 +272,39 @@ def test_the_second_command_fails_when_the_owner_could_not_be_told(
 ) -> None:
     refused = TelegramReply(status=403, body={"ok": False, "error_code": 403})
     world.telegram.queue("sendMessage", refused)
-    code, printed = inside("failed")
+    code, printed = inside("failed", FAILED_COMMAND="hourly")
     assert (code, events(printed)) == (1, [{"event": "alert_not_sent", "code": "api_403"}])
+
+
+@pytest.mark.parametrize(
+    ("command", "says"),
+    [
+        ("telegram_event", "A tap or message was not finished: run_died\n"),
+        ("submit", "An approved bid may or may not have been sent: run_died\n"),
+    ],
+)
+def test_the_second_command_says_what_was_broken_off(
+    world: World, inside: Inside, command: str, says: str
+) -> None:
+    assert inside("failed", FAILED_COMMAND=command)[0] == 0
+    (alert,) = world.cards()
+    assert alert["text"].startswith(says)
+    assert alert["text"].endswith(f"Run: {RUN_LINK}")
+
+
+@pytest.mark.parametrize("command", [None, "", "failed"])
+def test_the_second_command_must_know_what_failed(
+    world: World, inside: Inside, command: str | None
+) -> None:
+    code, printed = inside("failed", FAILED_COMMAND=command)
+    assert (code, world.cards()) == (2, [])
+    assert "FAILED_COMMAND" in printed
 
 
 def test_an_alert_counts_as_sent_even_if_the_workflow_cannot_be_told(
     world: World, inside: Inside
 ) -> None:
-    code, printed = inside("failed", GITHUB_OUTPUT=".")
+    code, printed = inside("failed", FAILED_COMMAND="hourly", GITHUB_OUTPUT=".")
     assert (code, events(printed)) == (0, [{"event": "output_not_written"}])
     assert len(world.cards()) == 1
 
@@ -298,7 +323,8 @@ def test_a_killed_run_is_reported_by_the_second_command(world: World, config: Pa
     assert config.with_name("github_output").read_text(encoding="utf-8") == ""
     assert world.cards() == []
     # Whatever else is missing or broken may be why the run died.
-    done = world.command("failed", config, FA_DATABASE_URL=None, FA_CONFIG="missing.yaml")
+    broken = {"FA_DATABASE_URL": None, "FA_CONFIG": "missing.yaml"}
+    done = world.command("failed", config, FAILED_COMMAND="hourly", **broken)
     assert done.code == 0
     assert world.cards()[0]["text"] == f"Hourly run failed: run_died\nRun: {RUN_LINK}"
 

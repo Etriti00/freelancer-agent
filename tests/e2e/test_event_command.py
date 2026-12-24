@@ -1,5 +1,5 @@
-"""The decide job as the event workflow starts it: a process of its own, the event in its
-environment, the approver's login, and only stub servers and PostgreSQL around it."""
+"""The decide job as the event workflow starts it: a process of its own, the event in
+the file GitHub writes, the approver's login, and only stub servers and PostgreSQL around it."""
 
 from __future__ import annotations
 
@@ -13,24 +13,31 @@ from freelancer_agent.runner.dispatch import WORKFLOW
 from tests.e2e.test_runner_command import RUN_LINK, Inside, config, inside
 from tests.e2e.test_store_decisions import approver_login
 from tests.fixtures.drafts import insert_open_draft
-from tests.fixtures.hourly_world import Finished, World, events, server, world
+from tests.fixtures.hourly_world import MASK, Finished, World, events, server, world
 from tests.fixtures.telegram_stub import OWNER_CHAT_ID, api_error
 
 __all__ = ["config", "inside", "server", "world"]
 
 RELAY = "relay-bot"
 LIVE = {"DRY_RUN": "false", "SUBMIT_ENABLED": "true"}
+RELAYED = json.loads(
+    (Path(__file__).parents[1] / "fixtures" / "relay_events.json").read_text(encoding="utf-8")
+)
 NOTHING = "SELECT (SELECT count(*) FROM telegram_updates), (SELECT count(*) FROM approvals)"
 
 
 def event(**changes: Any) -> str:
+    """One in a shape that the tests of the Worker prove it sends."""
     base = {"update_id": 501, "message_id": 101, "kind": "message"}
-    return json.dumps(base | {"from_id": OWNER_CHAT_ID, "chat_id": OWNER_CHAT_ID} | changes)
+    made = base | {"from_id": OWNER_CHAT_ID, "chat_id": OWNER_CHAT_ID} | changes
+    shapes = [(case["event"]["kind"], set(case["event"])) for case in RELAYED["cases"]]
+    assert (made["kind"], set(made)) in shapes, made
+    return json.dumps(made)
 
 
 def settings(world: World, sent: str, **changes: str | None) -> dict[str, str | None]:
     return {
-        "EVENT_JSON": sent,
+        "EVENT": sent,
         "GITHUB_ACTOR": RELAY,
         "GITHUB_TRIGGERING_ACTOR": RELAY,
         "RELAY_ACTOR": RELAY,
@@ -85,6 +92,10 @@ def test_a_card_is_edited_and_approved_from_the_phone(world: World, config: Path
     ((draft_id,),) = world.rows("SELECT id::text FROM drafts")
     assert (done.code, done.github_output) == (0, f"draft_id={draft_id}\n")
     assert events(done.printed) == [{"event": "event_finished", "outcome": "tap_approved"}]
+    # The log is public: the token stands in it once, where it tells GitHub to hide it.
+    token = button(new, "Approve")
+    assert done.printed.startswith(f"{MASK}{token}\n")
+    assert done.printed.count(token) == 1
     assert world.drafts() == [(1, "approved")]
     assert world.rows(
         "SELECT a.rev, a.telegram_update_id, r.amount_minor, r.period_days FROM approvals a"
@@ -192,8 +203,11 @@ def test_resume_starts_the_submits_that_wait(world: World, inside: Inside) -> No
 @pytest.mark.parametrize(
     ("changes", "code"),
     [
-        ({"EVENT_JSON": "secret-text"}, "event:malformed"),
-        ({"EVENT_JSON": event(from_id=43)}, "event:not_the_owner"),
+        ({"EVENT": "secret-text"}, "event:malformed"),
+        ({"EVENT": event(from_id=43)}, "event:not_the_owner"),
+        ({"EVENT": None}, "event:missing"),
+        ({"GITHUB_EVENT_PATH": None}, "event:missing"),
+        ({"GITHUB_EVENT_PATH": "pyproject.toml"}, "event:missing"),
         ({"FA_DATABASE_URL": "postgresql://a:throwaway@127.0.0.1:1/none"}, "store:connection"),
     ],
 )

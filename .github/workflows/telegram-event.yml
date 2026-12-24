@@ -1,0 +1,152 @@
+name: telegram-event
+
+# Carries out one tap or message of the owner. Only the relay in worker/ may start it: the
+# decide job stops when anybody else did. A bid is placed only while AGENT_ENABLED and
+# SUBMIT_ENABLED are "true" and DRY_RUN is "false"; all three are repository variables.
+#
+# The log of a run is public. So the event is read from the file GitHub writes for the run,
+# and never put into a variable, a command or a name, since those are printed.
+on:
+  workflow_dispatch:
+    inputs:
+      event:
+        description: What the relay passes on, as JSON
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  # No concurrency group: of several that wait GitHub keeps only the newest, and each of
+  # them is something the owner did. The database puts them in order.
+  decide:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: approver
+    # Above the limits of all steps together, so that the last ones can still run.
+    timeout-minutes: 20
+    permissions:
+      contents: read # Starting submits after /resume needs more; that comes with their workflow.
+    outputs:
+      draft_id: ${{ steps.run.outputs.draft_id }}
+    env:
+      PYTHONPATH: src
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        timeout-minutes: 3
+        with:
+          version: "0.13.17" # With its checksum, since it runs next to the secrets.
+          checksum: aed32e5d7f83da8d91dc5cd266791282eb2c4d0393ae825d26786d1cf72ac55c
+          enable-cache: false # A cache could be filled by another workflow.
+      - name: Install
+        id: install
+        timeout-minutes: 5
+        # Only prebuilt packages with the hashes of the lock file: a build would fetch
+        # tools that no lock file pins and run them next to the secrets.
+        run: uv sync --frozen --no-dev --no-install-project --no-build
+      - name: Run
+        id: run
+        timeout-minutes: 5
+        env:
+          AGENT_ENABLED: ${{ vars.AGENT_ENABLED }}
+          SUBMIT_ENABLED: ${{ vars.SUBMIT_ENABLED }}
+          DRY_RUN: ${{ vars.DRY_RUN }}
+          RELAY_ACTOR: ${{ vars.RELAY_ACTOR }}
+          # A secret only because the log prints variables, and the log is public.
+          FA_OWNER_CHAT_ID: ${{ secrets.FA_OWNER_CHAT_ID }}
+          FA_TELEGRAM_BOT_TOKEN: ${{ secrets.FA_TELEGRAM_BOT_TOKEN }}
+          FA_DATABASE_URL: ${{ secrets.FA_DATABASE_URL }}
+          FA_GITHUB_TOKEN: ${{ github.token }}
+        run: .venv/bin/python -m freelancer_agent.runner telegram_event
+      - name: Tell the owner
+        if: (failure() || cancelled()) && steps.install.outcome == 'success' && steps.run.outputs.alerted != 'true'
+        timeout-minutes: 2
+        env:
+          FAILED_COMMAND: telegram_event
+          FA_OWNER_CHAT_ID: ${{ secrets.FA_OWNER_CHAT_ID }}
+          FA_TELEGRAM_BOT_TOKEN: ${{ secrets.FA_TELEGRAM_BOT_TOKEN }}
+        run: .venv/bin/python -m freelancer_agent.runner failed
+      - name: Tell the owner without the package
+        # Nothing of ours is there when the setup failed, so this needs only curl.
+        if: (failure() || cancelled()) && steps.install.outcome != 'success'
+        timeout-minutes: 2
+        env:
+          FA_OWNER_CHAT_ID: ${{ secrets.FA_OWNER_CHAT_ID }}
+          FA_TELEGRAM_BOT_TOKEN: ${{ secrets.FA_TELEGRAM_BOT_TOKEN }}
+        run: |
+          link="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          printf '{"chat_id":%s,"text":"Your tap or message was not carried out: setup. Please send it again.\\nRun: %s"}' "$FA_OWNER_CHAT_ID" "$link" |
+            curl -fsS --max-time 20 --retry 2 -o /dev/null -H 'Content-Type: application/json' -d @- \
+              "https://api.telegram.org/bot$FA_TELEGRAM_BOT_TOKEN/sendMessage"
+
+  submit:
+    needs: decide
+    # Also when the decide job failed after the approval was saved, for example because the
+    # card could not be changed: the bid is approved.
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && vars.AGENT_ENABLED == 'true' &&
+      needs.decide.outputs.draft_id != ''
+    runs-on: ubuntu-latest
+    environment: runner
+    # The same group in every workflow that submits, so that two jobs for one draft wait
+    # for each other. The claim in the database is what allows only one bid.
+    concurrency:
+      group: submit-${{ needs.decide.outputs.draft_id }}
+      cancel-in-progress: false
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      PYTHONPATH: src
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        timeout-minutes: 3
+        with:
+          version: "0.13.17"
+          checksum: aed32e5d7f83da8d91dc5cd266791282eb2c4d0393ae825d26786d1cf72ac55c
+          enable-cache: false
+      - name: Install
+        id: install
+        timeout-minutes: 5
+        run: uv sync --frozen --no-dev --no-install-project --no-build
+      - name: Run
+        id: run
+        # Half of the 10 minutes after which another job may claim the draft.
+        timeout-minutes: 5
+        env:
+          AGENT_ENABLED: ${{ vars.AGENT_ENABLED }}
+          SUBMIT_ENABLED: ${{ vars.SUBMIT_ENABLED }}
+          DRY_RUN: ${{ vars.DRY_RUN }}
+          DRAFT_ID: ${{ needs.decide.outputs.draft_id }}
+          FA_OWNER_CHAT_ID: ${{ secrets.FA_OWNER_CHAT_ID }}
+          FA_TELEGRAM_BOT_TOKEN: ${{ secrets.FA_TELEGRAM_BOT_TOKEN }}
+          FA_DATABASE_URL: ${{ secrets.FA_DATABASE_URL }}
+          FA_FREELANCER_TOKEN: ${{ secrets.FA_FREELANCER_TOKEN }}
+        run: .venv/bin/python -m freelancer_agent.runner submit
+      - name: Tell the owner
+        if: (failure() || cancelled()) && steps.install.outcome == 'success' && steps.run.outputs.alerted != 'true'
+        timeout-minutes: 2
+        env:
+          FAILED_COMMAND: submit
+          FA_OWNER_CHAT_ID: ${{ secrets.FA_OWNER_CHAT_ID }}
+          FA_TELEGRAM_BOT_TOKEN: ${{ secrets.FA_TELEGRAM_BOT_TOKEN }}
+        run: .venv/bin/python -m freelancer_agent.runner failed
+      - name: Tell the owner without the package
+        if: (failure() || cancelled()) && steps.install.outcome != 'success'
+        timeout-minutes: 2
+        env:
+          FA_OWNER_CHAT_ID: ${{ secrets.FA_OWNER_CHAT_ID }}
+          FA_TELEGRAM_BOT_TOKEN: ${{ secrets.FA_TELEGRAM_BOT_TOKEN }}
+        run: |
+          link="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          printf '{"chat_id":%s,"text":"An approved bid was not sent yet: setup. It is tried again soon.\\nRun: %s"}' "$FA_OWNER_CHAT_ID" "$link" |
+            curl -fsS --max-time 20 --retry 2 -o /dev/null -H 'Content-Type: application/json' -d @- \
+              "https://api.telegram.org/bot$FA_TELEGRAM_BOT_TOKEN/sendMessage"

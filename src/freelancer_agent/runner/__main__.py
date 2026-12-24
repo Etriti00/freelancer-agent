@@ -68,13 +68,14 @@ from freelancer_agent.telegram.alerts import (
 )
 from freelancer_agent.telegram.client import API_BASE_URL as TELEGRAM_URL
 from freelancer_agent.telegram.client import TelegramClient, TelegramError
-from freelancer_agent.telegram.event import EventError, read_event
+from freelancer_agent.telegram.event import EventError, raw_token, read_event
 from freelancer_agent.telegram.render import Card
 
 _LOG: Final = logging.getLogger("freelancer_agent.runner")
 SUCCESS: Final = 0
 FAILURE: Final = 1
 BAD_CONFIG: Final = 2
+_DIED: Final = "run_died"
 _LOCAL_URL: Final = re.compile(r"http://127\.0\.0\.1:[0-9]{1,5}(/[a-z0-9/._-]*)?")
 _NUMBER: Final = re.compile(r"[0-9]{1,19}")
 
@@ -204,11 +205,20 @@ def hourly(env: Mapping[str, str]) -> int:
 def failed(env: Mapping[str, str]) -> int:
     """Tell the owner about a run that could not report itself: killed, or not set up.
 
-    Reads no config file and no other secret, since those may be what is wrong.
+    ``FAILED_COMMAND`` says which one it was. Reads no config file and no other secret,
+    since those may be what is wrong.
     """
     contact = Contact.read(env)
-    report = RunReport(outcome="run_died", run_url=contact.run_url)
-    return SUCCESS if _send_alert(env, _telegram(contact), report) else FAILURE
+    match env.get("FAILED_COMMAND"):
+        case "hourly":
+            alert = run_alert(RunReport(outcome=_DIED, run_url=contact.run_url))
+        case "telegram_event":
+            alert = event_alert(_DIED, contact.run_url)
+        case "submit":
+            alert = submit_failed_alert(_DIED, contact.run_url)
+        case _:
+            raise ConfigError("FAILED_COMMAND must name the command that failed")
+    return SUCCESS if alert is None or _send(env, _telegram(contact), alert) else FAILURE
 
 
 def telegram_event(env: Mapping[str, str]) -> int:
@@ -261,7 +271,12 @@ def _decide(
     run_id: int,
     start_submit: Callable[[str], str | None] | None,
 ) -> Decided:
-    event = read_event(env.get("EVENT_JSON", ""), contact.owner_chat_id)
+    sent = _sent_event(env)
+    token = raw_token(sent)
+    if token is not None:
+        # Nothing prints it. Should that ever change, GitHub shows *** instead.
+        print(f"::add-mask::{token}", flush=True)
+    event = read_event(sent, contact.owner_chat_id)
     config = load_config(Path(env.get("FA_CONFIG") or "config/config.yaml"))
     links = tuple(AllowedLink.parse(spec) for spec in config.profile.allowed_links)
     with connect(require_secret("database_url")) as connection:
@@ -336,6 +351,19 @@ def _submit(
             config,
             clock=lambda: datetime.now(UTC),
         ).submit(draft_id)
+
+
+def _sent_event(env: Mapping[str, str]) -> str:
+    """The input of the workflow, from the file GitHub writes for each run. As a variable
+    it would be printed in the log, which anybody can read."""
+    try:
+        run = json.loads(Path(env.get("GITHUB_EVENT_PATH", "")).read_text(encoding="utf-8"))
+        event = run["inputs"]["event"]
+    except (OSError, ValueError, KeyError, TypeError):
+        event = None
+    if not isinstance(event, str):
+        raise EventError("missing")
+    return event
 
 
 def _reject_actor(env: Mapping[str, str], contact: Contact, name: str, actor: str) -> int:

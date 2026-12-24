@@ -104,6 +104,14 @@ def read_event(raw: str, owner_id: int) -> Event:
         return OtherEvent(wire.update_id)
 
 
+def raw_token(raw: str) -> str | None:
+    """The token in ``raw``, only for hiding it in the log. Whoever sent it."""
+    wire = _parse(raw)
+    if wire is None or wire.token is None or not RAW_TOKEN.fullmatch(wire.token):
+        return None
+    return wire.token
+
+
 def _parse(raw: str) -> _Wire | None:
     """None instead of an error, whose message and context would quote the event."""
     try:

@@ -75,6 +75,7 @@ jobs:
         if: (failure() || cancelled()) && steps.install.outcome == 'success' && steps.run.outputs.alerted != 'true'
         timeout-minutes: 2
         env:
+          FAILED_COMMAND: hourly
           FA_OWNER_CHAT_ID: ${{ secrets.FA_OWNER_CHAT_ID }}
           FA_TELEGRAM_BOT_TOKEN: ${{ secrets.FA_TELEGRAM_BOT_TOKEN }}
         run: .venv/bin/python -m freelancer_agent.runner failed
