@@ -52,7 +52,7 @@ ignore = ["TRY003", "PLR2004"]
 "tests/**" = ["S101", "PLR2004", "S311"]
 
 [tool.pyright]
-include = ["src", "tests"]
+include = ["src", "tests", "evals"]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
 venvPath = "."
