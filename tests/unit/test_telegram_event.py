@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -21,6 +22,10 @@ from freelancer_agent.telegram.event import (
 from freelancer_agent.telegram.tokens import mint_token_set, token_hash
 
 OWNER = 42
+# The tests of the Worker check that it writes exactly these events.
+RELAY = json.loads(
+    (Path(__file__).parents[1] / "fixtures" / "relay_events.json").read_text(encoding="utf-8")
+)
 TOKEN = next(iter(mint_token_set().raw.values()))
 
 
@@ -38,6 +43,16 @@ def test_a_tap_carries_only_the_hash_of_its_token() -> None:
 @pytest.mark.parametrize("token", [None, "test", "", TOKEN + "=", TOKEN + "\n", "t:" + TOKEN])
 def test_a_button_without_a_real_token_means_nothing(token: str | None) -> None:
     assert read_event(event(kind="callback", token=token), OWNER) == OtherEvent(7)
+
+
+@pytest.mark.parametrize("case", RELAY["cases"], ids=lambda case: case["name"])
+def test_what_the_worker_writes_is_understood(case: dict[str, Any]) -> None:
+    found = read_event(json.dumps(case["event"]), RELAY["owner_id"])
+    assert type(found).__name__ == case["read_as"]
+
+
+def test_the_worker_cuts_a_text_where_the_limit_is() -> None:
+    assert RELAY["max_text"] == MAX_TEXT
 
 
 def test_a_reply_keeps_its_text_as_it_is() -> None:

@@ -55,14 +55,16 @@ export function relayed(update: unknown, ownerId: number): Relayed | null {
     const { id, data } = tap;
     if (typeof id !== "string") return null;
     if (typeof data === "string" && data.startsWith(TOKEN_PREFIX)) {
-      event.token = data.slice(TOKEN_PREFIX.length);
+      event.token = data.slice(TOKEN_PREFIX.length).toWellFormed();
     }
     return { event, callbackQueryId: id };
   }
   const repliedTo = fields(message["reply_to_message"])["message_id"];
   if (isId(repliedTo)) event.reply_to_message_id = repliedTo;
   const text = message["text"];
-  // Array.from keeps an emoji whole; half of one would make the event invalid.
-  if (typeof text === "string") event.text = Array.from(text).slice(0, MAX_TEXT).join("");
+  // Half an emoji would make the event invalid, whether it came like that or was cut.
+  if (typeof text === "string") {
+    event.text = Array.from(text.toWellFormed()).slice(0, MAX_TEXT).join("");
+  }
   return { event };
 }

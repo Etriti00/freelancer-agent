@@ -1,7 +1,9 @@
 import { env, exports } from "cloudflare:workers";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 
+import { MAX_TEXT } from "../src/event";
 import relay, { MAX_BODY_BYTES } from "../src/index";
+import contract from "../../tests/fixtures/relay_events.json";
 
 const OWNER = 1001;
 const URL_OK = "https://relay.example/telegram/path-secret";
@@ -16,7 +18,7 @@ const TOKENS = "https://api.github.com/app/installations/77/access_tokens";
 /** What GitHub was asked, and what it answers: for a token, and to start the workflow. */
 const tokens = vi.fn<typeof fetch>();
 const github = vi.fn<typeof fetch>();
-const logged = vi.spyOn(console, "log");
+let logged: MockInstance<typeof console.log>;
 
 beforeEach(() => {
   github.mockImplementation(() => Promise.resolve(Response.json({ workflow_run_id: 1 })));
@@ -26,11 +28,12 @@ beforeEach(() => {
   vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
     url === TOKENS ? tokens(url, init) : github(url, init),
   );
-  logged.mockImplementation(() => undefined);
+  logged = vi.spyOn(console, "log").mockImplementation(() => undefined);
 });
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   vi.clearAllMocks();
 });
 
@@ -94,6 +97,21 @@ async function expectSilence(response: Response): Promise<void> {
 }
 
 describe("the owner", () => {
+  it("is described by the owner id and text limit the decide job knows", () => {
+    expect([contract.owner_id, contract.max_text]).toEqual([OWNER, MAX_TEXT]);
+  });
+
+  // The tests of telegram/event.py read the same events.
+  it.each(contract.cases)("has $name passed on as the decide job reads it", async (sample) => {
+    await send(sample.update);
+    expect(dispatched()).toEqual(sample.event);
+  });
+
+  it("has a token with half an emoji passed on as valid text", async () => {
+    await send(tap({ data: "t:\ud83d" }));
+    expect(dispatched()).toHaveProperty("token", "\ufffd");
+  });
+
   it("has a tap passed on and acknowledged", async () => {
     const response = await send(tap());
     expect(dispatched()).toEqual({
@@ -141,11 +159,11 @@ describe("the owner", () => {
     expect(dispatched()).not.toHaveProperty("text");
   });
 
-  it("can send any text, cut after 4000 whole characters", async () => {
+  it("can send any text, cut after the last whole character allowed", async () => {
     const text = `it's "quoted" \${{ x }}\n${"😀".repeat(4000)}`;
     await send(message({ text }));
     const kept = (dispatched() as { text: string }).text;
-    expect(kept).toBe(Array.from(text).slice(0, 4000).join(""));
+    expect(kept).toBe(Array.from(text).slice(0, MAX_TEXT).join(""));
     expect(kept.isWellFormed()).toBe(true);
   });
 });
@@ -159,9 +177,15 @@ describe("GitHub", () => {
       repositories: ["freelancer-agent"],
       permissions: { actions: "write" },
     });
-    expect(new Headers(started?.headers).get("Authorization")).toBe("Bearer installation-token");
     for (const init of [asked, started]) {
-      expect(new Headers(init?.headers).get("User-Agent")).toBe("telegram-relay");
+      expect(init?.headers).toEqual({
+        Accept: "application/vnd.github+json",
+        Authorization:
+          init === started ? "Bearer installation-token" : (expect.any(String) as unknown),
+        "Content-Type": "application/json",
+        "User-Agent": "telegram-relay",
+        "X-GitHub-Api-Version": "2026-03-10",
+      });
       expect([init?.method, init?.redirect]).toEqual(["POST", "manual"]);
     }
   });
@@ -215,6 +239,18 @@ describe("GitHub", () => {
     },
   );
 
+  it("has answers that nobody reads closed", async () => {
+    const closed = vi.fn();
+    const unread = (status: number) => (): Promise<Response> =>
+      Promise.resolve(new Response(new ReadableStream({ cancel: closed }), { status }));
+    github.mockImplementation(unread(200));
+    await send(tap());
+    expect(closed).toHaveBeenCalledTimes(1);
+    tokens.mockImplementation(unread(401));
+    await send(tap());
+    expect(closed).toHaveBeenCalledTimes(2);
+  });
+
   it("may confirm with 204 too", async () => {
     github.mockImplementation(() => Promise.resolve(new Response(null, { status: 204 })));
     expect((await send(tap())).status).toBe(200);
@@ -242,24 +278,22 @@ describe("GitHub", () => {
   });
 
   it("is given 8 seconds for both answers together", async () => {
-    const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
-      expect(ms).toBe(8000);
-      return AbortSignal.abort(new DOMException("late", "TimeoutError"));
-    });
+    const timeout = vi
+      .spyOn(AbortSignal, "timeout")
+      .mockImplementation(() => AbortSignal.abort(new DOMException("late", "TimeoutError")));
     github.mockImplementation((_url, init) => {
       init?.signal?.throwIfAborted();
       return Promise.resolve(new Response());
     });
     expect((await send(tap())).status).toBe(500);
-    expect(timeout).toHaveBeenCalledOnce();
+    expect(timeout.mock.calls).toEqual([[8000]]);
     expect(tokens.mock.lastCall?.[1]?.signal).toBe(github.mock.lastCall?.[1]?.signal);
     expect(logged).toHaveBeenLastCalledWith(
       JSON.stringify({ outcome: "dispatch_failed", code: "timeout" }),
     );
-    timeout.mockRestore();
   });
 
-  it("starts nothing twice when a delivery is repeated after a failure", async () => {
+  it("is asked again when Telegram repeats a delivery after a failure", async () => {
     github.mockImplementationOnce(() => Promise.resolve(new Response(null, { status: 500 })));
     expect((await send(tap())).status).toBe(500);
     expect((await send(tap())).status).toBe(200);
@@ -324,6 +358,25 @@ describe("everybody else gets the same empty answer", () => {
   });
 });
 
+describe("the log says why something was ignored", () => {
+  it.each<[string, () => Promise<Response>]>([
+    ["wrong_header", () => send(tap(), { secret: "old-secret" })],
+    ["wrong_header", () => send(tap(), { secret: null })],
+    ["too_large", () => send(null, { body: "a".repeat(MAX_BODY_BYTES + 1) })],
+    ["malformed", () => send(null, { body: "{" })],
+    ["not_from_owner", () => send(null)],
+    ["not_from_owner", () => send(tap({ from: { ...FROM, id: 2 } }))],
+  ])("%s", async (code, sending) => {
+    await expectSilence(await sending());
+    expect(logged.mock.calls).toEqual([[JSON.stringify({ outcome: "ignored", code })]]);
+  });
+
+  it("but nothing about somebody who does not know the path", async () => {
+    await send(tap(), { url: "https://relay.example/telegram/other", secret: null });
+    expect(logged).not.toHaveBeenCalled();
+  });
+});
+
 describe("the size limit", () => {
   function padded(bytes: number): string {
     const start = JSON.stringify(tap()).slice(0, -1);
@@ -352,7 +405,7 @@ describe("the size limit", () => {
     const escaped = "\\u0451".repeat(4096);
     const body = JSON.stringify(message({ text: "TEXT" })).replace("TEXT", escaped);
     await send(null, { body });
-    expect((dispatched() as { text: string }).text).toBe("ё".repeat(4000));
+    expect((dispatched() as { text: string }).text).toBe("ё".repeat(MAX_TEXT));
   });
 });
 
@@ -386,7 +439,7 @@ it("never logs an update, an address or a secret", async () => {
   expect(lines).toEqual([
     '{"outcome":"dispatched"}',
     '{"outcome":"dispatched"}',
-    '{"outcome":"ignored"}',
+    '{"outcome":"ignored","code":"not_from_owner"}',
     '{"outcome":"dispatch_failed","code":"connection"}',
   ]);
 });

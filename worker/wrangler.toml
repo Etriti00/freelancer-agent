@@ -2,6 +2,7 @@
 name = "telegram-relay"
 main = "src/index.ts"
 compatibility_date = "2026-12-17"
+compatibility_flags = ["no_nodejs_compat"] # Nothing of Node.js is used.
 workers_dev = true
 preview_urls = false
 

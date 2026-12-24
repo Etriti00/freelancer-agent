@@ -26,13 +26,16 @@ export default {
       log("not_configured");
       return new Response(null, { status: 500 });
     }
-    if (request.method !== "POST" || !(await isTelegram(request, env))) return nothing();
+    if (request.method !== "POST") return nothing();
+    const [pathOk, headerOk] = await secretsMatch(request, env);
+    if (!pathOk) return nothing();
+    if (!headerOk) return ignored("wrong_header"); // Changed here but not at Telegram?
     const body = await readCapped(request);
-    const found = body === null ? null : relayed(parsed(body), ownerId);
-    if (found === null) {
-      log("ignored");
-      return nothing();
-    }
+    if (body === null) return ignored("too_large");
+    const update = parsed(body);
+    if (update === undefined) return ignored("malformed");
+    const found = relayed(update, ownerId);
+    if (found === null) return ignored("not_from_owner");
     const problem = await startWorkflow(found.event, env);
     if (problem !== null) {
       log("dispatch_failed", problem);
@@ -54,17 +57,22 @@ function nothing(): Response {
   return new Response(null, { status: 200 });
 }
 
+function ignored(code: string): Response {
+  log("ignored", code);
+  return nothing();
+}
+
 function log(outcome: string, code?: string): void {
   console.log(JSON.stringify({ outcome, code }));
 }
 
-async function isTelegram(request: Request, env: Env): Promise<boolean> {
+/** Whether the path and the header are right. */
+async function secretsMatch(request: Request, env: Env): Promise<[boolean, boolean]> {
   const path = new URL(request.url).pathname;
-  const [pathOk, headerOk] = await Promise.all([
+  return Promise.all([
     same(path, `/telegram/${env.WEBHOOK_PATH_SECRET}`),
     same(request.headers.get(SECRET_HEADER) ?? "", env.WEBHOOK_SECRET),
   ]);
-  return pathOk && headerOk;
 }
 
 /** Compares in constant time; the hashes also hide the length. */
@@ -91,10 +99,11 @@ async function readCapped(request: Request): Promise<string | null> {
   return text + decoder.decode();
 }
 
+/** Undefined if it is no JSON. */
 function parsed(body: string): unknown {
   try {
     return JSON.parse(body);
   } catch {
-    return null;
+    return undefined;
   }
 }

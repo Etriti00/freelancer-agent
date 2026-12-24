@@ -51,7 +51,7 @@ jobs:
         run: |
           pnpm install --frozen-lockfile --ignore-scripts
           pnpm run format
-          pnpm run typecheck # Also writes the types that the linter reads.
+          pnpm run typecheck
           pnpm run lint
           pnpm run test
           pnpm run build
