@@ -13,6 +13,7 @@ from freelancer_agent.domain.content_hash import ApprovedContent
 from freelancer_agent.domain.money import from_minor
 from freelancer_agent.pipeline import cards
 from freelancer_agent.pipeline.cards import CardOutcome, CardResult, CardsService
+from freelancer_agent.runner.hourly import card_faults
 from freelancer_agent.store.repository import MAX_CARDS_PER_PASS, CardSource, Repository
 from freelancer_agent.telegram import delivery
 from freelancer_agent.telegram.client import TelegramClient
@@ -639,6 +640,79 @@ class TestTwoJobsDrawOneCard:
         assert hourly().result in {CardResult.SENT, CardResult.RERENDERED}
         assert button_hashes(telegram_stub.calls[-1].body) == usable_hashes(db, draft_id)
         assert repo.drafts_needing_cards(5) == []
+
+    def test_a_pass_draws_a_card_again_that_another_job_overtook(
+        self,
+        repo: Repository,
+        db: Conn,
+        telegram_stub: StubTelegram,
+        sleeps: Sleeps,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cards, draft_id = service(repo, telegram_stub, sleeps), new_draft(repo)
+        rivals: list[CardOutcome] = []
+        self.overlap(repo, db, monkeypatch, lambda: rivals.append(cards.show(draft_id)))
+        assert [one.result for one in cards.show_pending()] == [CardResult.RERENDERED]
+        assert [one.result for one in rivals] == [CardResult.SENT]
+        # The card of the other job is the one that works in the end.
+        methods = [call.method for call in telegram_stub.calls]
+        assert methods == ["sendMessage", "sendMessage", "editMessageText"]
+        assert button_hashes(telegram_stub.calls[-1].body) == usable_hashes(db, draft_id) != set()
+        assert repo.drafts_needing_cards(5) == []
+
+    @pytest.mark.parametrize(
+        ("ticks", "result", "drawn"),
+        [
+            ([0.0, 0.0, cards.PASS_BUDGET_S], CardResult.RERENDERED, 3),
+            ([0.0, 0.0, cards.PASS_BUDGET_S + 1], CardResult.STALE, 2),
+        ],
+    )
+    def test_a_late_pass_leaves_an_overtaken_card_to_the_next_one(  # noqa: PLR0913, PLR0917
+        self,
+        repo: Repository,
+        db: Conn,
+        telegram_stub: StubTelegram,
+        sleeps: Sleeps,
+        monkeypatch: pytest.MonkeyPatch,
+        ticks: list[float],
+        result: CardResult,
+        drawn: int,
+    ) -> None:
+        draft_id = new_draft(repo)
+        times = iter(ticks)
+        client = TelegramClient(BOT_TOKEN, OWNER_CHAT_ID, base_url=telegram_stub.base_url)
+        svc = CardsService(repo, client, (), sleep=sleeps, clock=lambda: next(times))
+        self.overlap(repo, db, monkeypatch, lambda: svc.show(draft_id))
+        assert svc.show_pending() == [CardOutcome(draft_id, result)]
+        assert len(telegram_stub.calls) == drawn
+        assert (repo.drafts_needing_cards(5) == [draft_id]) is (result is CardResult.STALE)
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            "UPDATE drafts SET status = 'rejected' WHERE id = %s",
+            "UPDATE drafts SET expires_at = now() - interval '1 second' WHERE id = %s",
+        ],
+    )
+    def test_a_draft_that_ended_while_its_card_was_sent_raises_no_alarm(  # noqa: PLR0913, PLR0917
+        self,
+        repo: Repository,
+        db: Conn,
+        telegram_stub: StubTelegram,
+        sleeps: Sleeps,
+        monkeypatch: pytest.MonkeyPatch,
+        change: LiteralString,
+    ) -> None:
+        draft_id = new_draft(repo)
+
+        def end() -> None:
+            as_owner(db, change, (draft_id,))
+
+        self.overlap(repo, db, monkeypatch, end)
+        outcomes = service(repo, telegram_stub, sleeps).show_pending()
+        assert outcomes == [CardOutcome(draft_id, CardResult.NOT_WAITING)]
+        assert not card_faults(outcomes)
+        assert len(telegram_stub.calls) == 1
 
     def test_a_run_that_fails_to_send_leaves_no_card_recorded(
         self,

@@ -43,7 +43,12 @@ _NOT_ALLOWED: Final = "drafting_not_allowed"
 # Good runs that never find anything can mean that the search itself went stale.
 STALLED_AFTER: Final = timedelta(hours=48)
 _NOT_SHOWN: Final = frozenset(
-    {CardResult.SEND_FAILED, CardResult.SEND_UNKNOWN, CardResult.STORE_FAILED}
+    {
+        CardResult.SEND_FAILED,
+        CardResult.SEND_UNKNOWN,
+        CardResult.STORE_FAILED,
+        CardResult.STALE,
+    }
 )
 _PACKAGE: Final = Path(__file__).parents[1]
 
@@ -77,11 +82,14 @@ class _Progress:
     no_drafts: bool = False
     allowance_unknown: bool = False
     token_refused: bool = False
-    # What the other steps left for the next run.
+    # The cards of the drafts of this run.
+    cards: list[CardOutcome] = field(default_factory=list[CardOutcome])
+    # What went wrong in the other steps.
     faults: Counter[str] = field(default_factory=Counter[str])
 
     def all_faults(self) -> Counter[str]:
-        return self.faults + Counter(self.settled.faults) + self.proposed.faults
+        shown = card_faults([*self.settled.cards, *self.cards])
+        return self.faults + shown + Counter(self.settled.faults) + self.proposed.faults
 
 
 def gate_closed(repo: Repository, config: AppConfig, now: datetime) -> str | None:
@@ -160,7 +168,6 @@ def _steps(
         submits_allowed=submits_allowed and not parts.cards.dry_run,
         done=progress.settled,
     )
-    _note_cards(progress, progress.settled.cards)
 
     progress.stage = "allowance"
     allowance = _allowance(parts, progress, now)
@@ -201,7 +208,7 @@ def _steps(
 
     progress.stage = "cards"
     if progress.proposed.created:
-        _note_cards(progress, parts.cards.show_pending())
+        parts.cards.show_pending(done=progress.cards)
 
     # After the cards, which must not wait for what is only looked up for an alert.
     progress.stage = "look_back"
@@ -267,12 +274,15 @@ def _allowance(parts: HourlyParts, progress: _Progress, now: datetime) -> BidAll
     return BidAllowance(0, frozenset())
 
 
-def _note_cards(progress: _Progress, outcomes: Iterable[CardOutcome]) -> None:
+def card_faults(outcomes: Iterable[CardOutcome]) -> Counter[str]:
+    """What went wrong with the cards, as codes with how often each came."""
+    faults: Counter[str] = Counter()
     for outcome in outcomes:
         if outcome.result in _NOT_SHOWN:
-            progress.faults[f"card:{outcome.result}:{outcome.detail or 'unknown'}"] += 1
+            faults[f"card:{outcome.result}:{outcome.detail or 'unknown'}"] += 1
         if outcome.notice_error is not None:
-            progress.faults[f"notice:{outcome.notice_error}"] += 1
+            faults[f"notice:{outcome.notice_error}"] += 1
+    return faults
 
 
 def _code(error: Exception, progress: _Progress) -> str:

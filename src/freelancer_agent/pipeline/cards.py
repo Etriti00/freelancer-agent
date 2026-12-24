@@ -1,7 +1,7 @@
 """The cards service: show a waiting bid draft to the owner (spec 4.5 step 11, 4.6).
 
-A card is rebuilt from the database alone, so the hourly run, ``mcp_task
-send_cards`` and reconcile all use this one path. For each draft it:
+A card is rebuilt from the database alone, so the hourly run, the command
+``send_cards`` and reconcile all use this one path. For each draft it:
 
 1. reads the card source and, before any token exists, refuses a draft that is
    not waiting, and cancels one whose card cannot be shown honestly: a stored
@@ -18,8 +18,8 @@ send_cards`` and reconcile all use this one path. For each draft it:
    here on leaves the draft for reconcile;
 3. edits that card in place, or sends a new one when there was none or
    Telegram can no longer edit it, and records the message for the revision,
-   unless another job drew the card meanwhile: then every button ends, and the
-   next reconcile draws it again.
+   unless another job drew the card meanwhile: then every button ends, and a pass
+   with time left draws it once more. Otherwise the next pass has to.
 
 ``redraw`` is the same for decide, after the owner's edit: it only edits the card
 the draft has, and it leaves a draft that cannot be shown to the next pass.
@@ -286,6 +286,7 @@ class CardsService:
         limit: int = MAX_CARDS_PER_PASS,
         *,
         endings: Sequence[tuple[str, StatusNote]] = (),
+        done: list[CardOutcome] | None = None,
     ) -> list[CardOutcome]:
         """Close the cards of the drafts in ``endings``, then send or re render every
         waiting draft that needs a card: those never shown first, then the runner's, then
@@ -296,12 +297,19 @@ class CardsService:
         front of the queue. When Telegram cannot be reached for an ending, nothing
         more is tried: each call would wait for its own retries to run out. A draft
         whose row the database will not give up is reported and the rest go on.
+
+        ``done`` is filled as the pass goes, so it survives a pass that breaks off: a
+        notice that was not delivered is told by nobody else.
         """
         started = self._clock()
-        outcomes: list[CardOutcome] = []
+
+        def late() -> bool:
+            return self._clock() - started > PASS_BUDGET_S
+
+        outcomes: list[CardOutcome] = [] if done is None else done
         down = False
         for draft_id, note in endings:
-            if down or self._clock() - started > PASS_BUDGET_S:
+            if down or late():
                 outcomes.append(CardOutcome(draft_id, CardResult.SKIPPED))
                 continue
             outcomes.append(self._alone(draft_id, partial(self.close, draft_id, note)))
@@ -309,10 +317,18 @@ class CardsService:
         if down:
             return outcomes
         for draft_id in self._repo.drafts_needing_cards(limit):
-            if self._clock() - started > PASS_BUDGET_S:
+            if late():
                 break
-            outcomes.append(self._alone(draft_id, partial(self.show, draft_id)))
+            outcomes.append(self._alone(draft_id, partial(self._show_again, draft_id, late)))
         return outcomes
+
+    def _show_again(self, draft_id: str, late: Callable[[], bool]) -> CardOutcome:
+        """``show``, and once more if another job drew the card meanwhile, which leaves
+        neither card with a working button, unless the time of the pass is up."""
+        outcome = self.show(draft_id)
+        if outcome.result is not CardResult.STALE or late():
+            return outcome
+        return self.show(draft_id)
 
     @staticmethod
     def _alone(draft_id: str, step: Callable[[], CardOutcome]) -> CardOutcome:

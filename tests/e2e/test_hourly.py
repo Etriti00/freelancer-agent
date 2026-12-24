@@ -13,7 +13,7 @@ import pytest
 
 from freelancer_agent.runner.hourly import gate_closed
 from freelancer_agent.store.connection import connect
-from freelancer_agent.store.repository import Repository
+from freelancer_agent.store.repository import CardSource, Repository
 from freelancer_agent.telegram.render import TEST_NOTICE
 from tests.e2e.test_pipeline_propose import TRIAGE, path, rating
 from tests.fixtures.config_factory import make_config
@@ -450,6 +450,29 @@ class TestReport:
         report = world.run()
         assert report.outcome.startswith("reconcile:ValueError:")
         assert report.unconfirmed_projects == (7,)
+
+    @pytest.mark.parametrize("stage", ["cards", "reconcile"])
+    def test_a_card_problem_is_told_even_if_the_database_is_lost_after_it(
+        self, world: World, monkeypatch: pytest.MonkeyPatch, stage: str
+    ) -> None:
+        world.post(1, 2)
+        if stage == "reconcile":  # Both cards are still missing from the run before.
+            refused = TelegramReply(status=400, body={"ok": False})
+            world.telegram.queue("sendMessage", refused, refused)
+            world.run()
+        world.telegram.queue("sendMessage", TelegramReply(raw=b"<html>"))
+        source, asked = Repository.card_source, list[str]()
+
+        def cut_at_the_second(repo: Repository, draft_id: str) -> CardSource | None:
+            asked.append(draft_id)
+            if len(asked) == 2:
+                world.cut_connection()
+            return source(repo, draft_id)
+
+        monkeypatch.setattr(Repository, "card_source", cut_at_the_second)
+        report = world.run()
+        assert report.outcome.startswith(f"{stage}:store:")
+        assert dict(report.faults) == {"card:send_unknown:http_200": 1}
 
     def test_the_first_failure_is_the_one_reported(self, world: World) -> None:
         world.post(1)
