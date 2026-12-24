@@ -163,6 +163,15 @@ def submit_failed_alert(code: str, run_url: str | None) -> Card:
     )
 
 
+def no_such_submit_alert(run_url: str | None) -> Card:
+    """Somebody started a submit that names no draft. No bid is involved."""
+    return _with_link(
+        "A submit was started without a valid draft id, so nothing was sent.\n"
+        "Your approved bids are not affected.",
+        run_url,
+    )
+
+
 def rejected_actor_alert(actor: str, run_url: str | None) -> Card:
     """Somebody else than the Worker started the decide job. Nothing was done."""
     known = actor if ACTOR.fullmatch(actor) else "an unknown account"

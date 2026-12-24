@@ -61,6 +61,7 @@ from freelancer_agent.telegram.alerts import (
     ACTOR,
     RunReport,
     event_alert,
+    no_such_submit_alert,
     rejected_actor_alert,
     run_alert,
     submit_alert,
@@ -300,6 +301,9 @@ def submit(env: Mapping[str, str]) -> int:
     """
     draft_id = env.get("DRAFT_ID", "")
     if not DRAFT_ID_PATTERN.fullmatch(draft_id):
+        # Otherwise the workflow would say that a bid may or may not have been sent.
+        contact = Contact.read(env)
+        _send(env, _telegram(contact), no_such_submit_alert(contact.run_url))
         raise ConfigError("DRAFT_ID must be a lowercase UUID with dashes")
     if not _switch(env, "AGENT_ENABLED", default=False):
         log(_LOG, "nothing_to_do", reason="agent_disabled")
