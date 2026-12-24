@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import gzip
+import threading
 import time
 import tracemalloc
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import httpx2
@@ -101,6 +104,45 @@ def test_a_long_error_keeps_its_status(
     assert post(openai_stub).status_code == 429
 
 
-def test_an_answer_that_names_no_packing_is_read(openai_stub: StubLLM) -> None:
-    openai_stub.reply(MODEL, Reply(raw=b"{}", headers={"Content-Encoding": "Identity"}))
+@pytest.mark.parametrize("named", ["", "Identity"])
+def test_an_answer_that_names_no_packing_is_read(openai_stub: StubLLM, named: str) -> None:
+    openai_stub.reply(MODEL, Reply(raw=b"{}", headers={"Content-Encoding": named}))
     assert post(openai_stub).content == b"{}"
+
+
+class _KeptOpen(BaseHTTPRequestHandler):
+    """Answers with 100 bytes, or 101 for /long, and names the caller's connection."""
+
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self) -> None:
+        body = b"x" * (101 if self.path == "/long" else 100)
+        self.send_response(200)
+        self.send_header("Connection-Id", str(self.client_address[1]))
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+
+@pytest.fixture
+def kept_open() -> Iterator[str]:
+    with ThreadingHTTPServer(("127.0.0.1", 0), _KeptOpen) as server:
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield f"http://127.0.0.1:{server.server_port}"
+        server.shutdown()
+
+
+def test_a_connection_is_used_again_unless_its_answer_was_refused(
+    kept_open: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(transport, "MAX_ANSWER_BYTES", 100)
+    with httpx2.Client(transport=isolated_transport()) as client:
+        first, second = (client.get(kept_open).headers["Connection-Id"] for _ in range(2))
+        with pytest.raises(httpx2.DecodingError):
+            client.get(f"{kept_open}/long")
+        third = client.get(kept_open).headers["Connection-Id"]
+    assert first == second != third

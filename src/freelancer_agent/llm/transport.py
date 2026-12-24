@@ -117,7 +117,7 @@ class _BoundedTransport(httpx2.HTTPTransport):
         timeout = cast(dict[str, float | None], request.extensions.get("timeout", {})).get("read")
         deadline = math.inf if timeout is None else time.monotonic() + timeout
         response = super().handle_request(request)
-        packing = response.headers.get("Content-Encoding", "identity").strip().lower()
+        packing = response.headers.get("Content-Encoding", "identity").lower()
         packed = packing not in ("", "identity")
         error = response.status_code != HTTPStatus.OK
         if packed and error:
