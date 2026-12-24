@@ -39,9 +39,9 @@ from freelancer_agent.llm.service import BASE_URLS, LLMService, build_role_model
 from freelancer_agent.llm.types import Role
 from freelancer_agent.pipeline.cards import CardsService
 from freelancer_agent.pipeline.decide import Decided, Decider
-from freelancer_agent.pipeline.submit import Submitted, Submitter, submit_text
+from freelancer_agent.pipeline.submit import Submitted, Submitter, submit_news
 from freelancer_agent.runner.dispatch import API_BASE_URL as GITHUB_URL
-from freelancer_agent.runner.dispatch import DRAFT_ID, DispatchError, WorkflowDispatcher
+from freelancer_agent.runner.dispatch import DRAFT_ID_PATTERN, DispatchError, WorkflowDispatcher
 from freelancer_agent.runner.heartbeat import Heartbeat
 from freelancer_agent.runner.hourly import (
     OK,
@@ -284,7 +284,7 @@ def submit(env: Mapping[str, str]) -> int:
     approved, and one approval is good for one bid.
     """
     draft_id = env.get("DRAFT_ID", "")
-    if not DRAFT_ID.fullmatch(draft_id):
+    if not DRAFT_ID_PATTERN.fullmatch(draft_id):
         raise ConfigError("DRAFT_ID must be a lowercase UUID with dashes")
     if not _switch(env, "AGENT_ENABLED", default=False):
         log(_LOG, "nothing_to_do", reason="agent_disabled")
@@ -310,10 +310,11 @@ def submit(env: Mapping[str, str]) -> int:
         log(_LOG, "submit_fault", code=code)
     if done.card_problem is not None:
         log(_LOG, "card_not_updated", code=done.card_problem)
-    text = submit_text(done)
-    if done.project_id is None or text is None:
+    news = submit_news(done)
+    if done.project_id is None or news is None:
         return SUCCESS
-    told = _send(env, telegram, submit_alert(done.project_id, text, contact.run_url))
+    alert = submit_alert(done.project_id, news, contact.run_url, answer=done.answer or "unknown")
+    told = _send(env, telegram, alert)
     return SUCCESS if told and not done.not_saved else FAILURE
 
 

@@ -28,7 +28,7 @@ from freelancer_agent.freelancer.bids import (
     SendResult,
     Unknown,
 )
-from freelancer_agent.freelancer.client import FreelancerApiError
+from freelancer_agent.freelancer.client import TOKEN_REFUSED, FreelancerApiError
 from freelancer_agent.freelancer.mapping import UnusableProjectError, pricing_context
 from freelancer_agent.freelancer.schemas import Bid, BidPage, Project
 from freelancer_agent.pipeline.cards import CardResult, CardsService
@@ -46,6 +46,7 @@ from freelancer_agent.pipeline.reconcile import (
 )
 from freelancer_agent.store.repository import StoreError
 from freelancer_agent.store.submits import Claim, ClaimRefusal, SubmitRepository
+from freelancer_agent.telegram.alerts import SubmitNews
 from freelancer_agent.telegram.render import StatusNote
 
 _SETTLE: Final = "settle:store:"
@@ -78,40 +79,23 @@ class Submitted:
         )
 
 
-_TEXTS: Final[Mapping[Reason, str]] = {
-    Reason.API_REJECTED: "Freelancer refused it ({answer}). It is not tried again.",
-    Reason.APPROVAL_MISMATCH: (
-        "cancelled and not sent, because the text or price in the database is not what you"
-        " approved. Check who can write to the database."
-    ),
-    Reason.PRICE_POLICY: (
-        "cancelled and not sent, because the project changed and your price is not allowed now."
-    ),
-    Reason.OUTCOME_UNKNOWN: (
-        "Freelancer did not confirm it, so it may or may not have arrived."
-        " It is checked again soon. Do not bid by hand."
-    ),
+_NEWS: Final[Mapping[Reason, SubmitNews]] = {
+    Reason.API_REJECTED: SubmitNews.REFUSED,
+    Reason.APPROVAL_MISMATCH: SubmitNews.MISMATCH,
+    Reason.PRICE_POLICY: SubmitNews.PRICE,
+    Reason.OUTCOME_UNKNOWN: SubmitNews.UNCLEAR,
 }
+_TOKEN_FAULTS: Final = frozenset(f"preflight:{code}" for code in TOKEN_REFUSED)
 
 
-def submit_text(done: Submitted) -> str | None:
+def submit_news(done: Submitted) -> SubmitNews | StatusNote | None:
     """What the owner must be told in a message of its own; None if the card says it all."""
     if done.not_saved:
-        return (
-            "not sure if it was sent, and the result was not saved."
-            " It is checked again soon. Do not bid by hand."
-        )
-    if "preflight:401" in done.faults:
-        return (
-            "not sent, because Freelancer rejected the token. Rotate it, then it is tried"
-            " again. The approval may expire."
-        )
-    text = _TEXTS.get(done.outcome) if isinstance(done.outcome, Reason) else None
-    if text is not None:
-        return text.format(answer=done.answer)
-    if done.unshown is not None:
-        return f"{done.unshown.value}. The card could not be changed."
-    return None
+        return SubmitNews.NOT_SAVED
+    if not _TOKEN_FAULTS.isdisjoint(done.faults):
+        return SubmitNews.NO_ACCESS
+    news = _NEWS.get(done.outcome) if isinstance(done.outcome, Reason) else None
+    return news or done.unshown
 
 
 @dataclass(frozen=True, slots=True)

@@ -58,6 +58,8 @@ ALLOWED_ENDPOINTS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
 )
 _UNSAFE_PATH_CHARS: Final = ("%", "?", "#", "\\", "//", "\n", "\r")
 
+# Codes of ``FreelancerApiError`` that mean the token itself is not accepted.
+TOKEN_REFUSED: Final = frozenset({"401", "403"})
 _RETRYABLE_STATUS: Final = frozenset({429, 500, 502, 503, 504})
 # Raw body reads bypass requests' error translation, so urllib3's own read
 # timeouts and broken or truncated bodies are listed too.

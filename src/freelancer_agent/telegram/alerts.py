@@ -9,10 +9,11 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from enum import StrEnum
 from types import MappingProxyType
 from typing import Final
 
-from freelancer_agent.telegram.render import Card
+from freelancer_agent.telegram.render import Card, StatusNote
 
 # With these the longest possible alert still fits one message.
 MAX_PROJECTS: Final = 20
@@ -25,6 +26,29 @@ _RUN_URL = re.compile(
 ACTOR: Final = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,98})(?:\[bot\])?")
 _MAX_ID: Final = 2**63 - 1
 _MAX_COUNT: Final = 99_999
+
+
+class SubmitNews(StrEnum):
+    """What became of an approved bid, when the owner needs a message of its own."""
+
+    REFUSED = "Freelancer refused it ({answer}). It is not tried again."
+    MISMATCH = (
+        "cancelled and not sent, because the text or price in the database is not what you"
+        " approved. Check who can write to the database."
+    )
+    PRICE = "cancelled and not sent, because the project changed and your price is not allowed now."
+    UNCLEAR = (
+        "Freelancer did not confirm it, so it may or may not have arrived."
+        " It is checked again soon. Do not bid by hand."
+    )
+    NOT_SAVED = (
+        "not sure if it was sent, and the result was not saved."
+        " It is checked again soon. Do not bid by hand."
+    )
+    NO_ACCESS = (
+        "not sent, because Freelancer rejected the token. Rotate it, then it is tried again."
+        " The approval may expire."
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,10 +123,21 @@ def event_alert(code: str, run_url: str | None) -> Card:
     )
 
 
-def submit_alert(project_id: int, text: str, run_url: str | None) -> Card:
-    """What became of an approved bid. ``text`` is ours, with codes only."""
+def submit_alert(
+    project_id: int, news: SubmitNews | StatusNote, run_url: str | None, *, answer: str = "unknown"
+) -> Card:
+    """What became of an approved bid: ``news``, or the note its card could not show.
+
+    ``answer`` is the code with which Freelancer refused the bid.
+    """
     if type(project_id) is not int or not 0 < project_id <= _MAX_ID:
         raise ValueError("a project id must be a positive bigint")
+    if not _CODE.fullmatch(answer):
+        raise ValueError("an answer must be a short code")
+    if isinstance(news, StatusNote):
+        text = f"{news.value}. The card may not show this."
+    else:
+        text = news.value.format(answer=answer)
     return _with_link(f"Bid for #{project_id}: {text}", run_url)
 
 

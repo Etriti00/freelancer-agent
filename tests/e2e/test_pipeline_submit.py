@@ -15,9 +15,10 @@ from freelancer_agent.freelancer.bids import BidSender
 from freelancer_agent.freelancer.client import FreelancerClient
 from freelancer_agent.freelancer.schemas import Project
 from freelancer_agent.pipeline.cards import CardsService
-from freelancer_agent.pipeline.submit import Lost, Submitted, Submitter, submit_text
+from freelancer_agent.pipeline.submit import Lost, Submitted, Submitter, submit_news
 from freelancer_agent.store import submits
 from freelancer_agent.store.submits import ClaimRefusal, SubmitRepository
+from freelancer_agent.telegram.alerts import SubmitNews
 from freelancer_agent.telegram.client import TelegramClient
 from freelancer_agent.telegram.render import StatusNote
 from tests.e2e.test_pipeline_reconcile import BIDS, SELF, bid, give_card, project_path, status
@@ -216,6 +217,7 @@ def test_a_bid_that_is_not_what_was_approved_is_cancelled(
     done = submitter.submit(forged)
     says = StatusNote.APPROVAL_MISMATCH
     assert done == Submitted(R.APPROVAL_MISMATCH, 1, card_problem="no_card", unshown=says)
+    assert submit_news(done) is SubmitNews.MISMATCH
     assert status(db, forged) == "cancelled"
     assert freelancer_stub.requests == []
 
@@ -484,7 +486,7 @@ def test_a_job_that_lost_its_claim_does_nothing_more(  # noqa: PLR0913, PLR0917
     done = submitter.submit(draft)
     assert done == Submitted(Lost.CLAIM_LOST, 1, faults=("not_sent",))
     assert done.not_saved
-    assert "the result was not saved" in (submit_text(done) or "")
+    assert submit_news(done) is SubmitNews.NOT_SAVED
     assert (status(db, draft), posts(freelancer_stub)) == ("submit_unknown", 0)
     assert telegram_stub.calls == []
 
