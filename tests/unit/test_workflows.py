@@ -104,6 +104,9 @@ def test_the_event_is_put_nowhere_that_is_printed() -> None:
     assert "${{" not in allowed.sub("", text_of(EVENT))
     for one in jobs(EVENT).values():
         assert all("${{" not in s.get("run", "") + s.get("name", "") for s in one["steps"])
+        # A condition needs no such marks. Those of the jobs and of the last two steps are
+        # compared word by word in other tests.
+        assert not [s for s in one["steps"][:-2] if "if" in s]
 
 
 def test_only_main_reaches_the_secrets_and_only_the_switch_starts_a_submit() -> None:
