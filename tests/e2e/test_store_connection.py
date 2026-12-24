@@ -62,6 +62,18 @@ def new_draft(repo: Repository, project_id: int) -> str:
     return repo.create_bid_draft(bid_draft(stored, PROPOSAL)).draft_id
 
 
+def test_a_schema_named_like_the_login_hides_no_table(urls: tuple[str, SecretStr]) -> None:
+    with psycopg.connect(urls[0], autocommit=True) as admin:
+        admin.execute("CREATE SCHEMA runner")
+        admin.execute("CREATE VIEW runner.runtime_state AS SELECT true AS paused, 'forged' AS by")
+        admin.execute("GRANT USAGE ON SCHEMA runner TO PUBLIC")
+        admin.execute("GRANT SELECT ON runner.runtime_state TO PUBLIC")
+        real = admin.execute("SELECT 'public.runtime_state'::regclass::oid").fetchone()
+    with connect(urls[1]) as connection:
+        found = connection.execute("SELECT 'runtime_state'::regclass::oid").fetchone()
+    assert found == real
+
+
 def test_every_wait_is_bounded(urls: tuple[str, SecretStr]) -> None:
     with connect(urls[1]) as connection:
         shown = [

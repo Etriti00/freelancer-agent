@@ -1,0 +1,25 @@
+"""``python -m freelancer_agent.mcp_server``: talks to Claude Code over stdin and stdout."""
+
+from __future__ import annotations
+
+import sys
+
+from freelancer_agent.config import ConfigError, require_secret
+from freelancer_agent.mcp_server.tools import build_server
+from freelancer_agent.store.connection import connection_string
+from freelancer_agent.store.reading import laptop_reader
+
+
+def main() -> int:
+    try:
+        url = require_secret("database_url")
+        connection_string(url.get_secret_value())  # A wrong one is told now, not at a call.
+    except ConfigError as error:
+        print(f"configuration: {error}", file=sys.stderr)
+        return 2
+    build_server(lambda: laptop_reader(url)).run("stdio")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

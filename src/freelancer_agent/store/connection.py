@@ -99,6 +99,9 @@ def connect(url: SecretStr, *, lock_timeout_s: float = LOCK_TIMEOUT_S) -> Connec
         connection = psycopg.connect(target, autocommit=True)
         for name, seconds in limits.items():
             connection.execute(_SET, (name, f"{round(seconds * 1000)}ms"))
+        # By default a schema with the name of the login comes first, and whoever may
+        # create one could put tables of their own in front of ours.
+        connection.execute(_SET, ("search_path", "public"))
     except psycopg.Error as error:
         if connection is not None:
             connection.close()
