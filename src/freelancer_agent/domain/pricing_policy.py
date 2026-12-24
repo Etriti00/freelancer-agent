@@ -198,13 +198,13 @@ def may_still_send(  # noqa: PLR0913
     """Whether an approved price may be sent, judged by the project as it is now.
 
     The limits stored with the draft may come from the laptop, so they can only narrow
-    what the project and the configuration allow.
+    what the project and the configuration allow. Hours that are no number allow nothing.
     """
     if currency != ctx.currency:
         return False
     try:
         now = price_bounds(ctx, pricing, est_hours_low)
-    except FloorAboveCeilingError:
+    except ValueError:
         return False
     return max(floor, now.floor) <= amount <= min(ceiling, now.ceiling)
 

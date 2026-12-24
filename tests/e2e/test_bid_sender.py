@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import subprocess
 import sys
 import threading
 import time
+import tracemalloc
 from typing import Any
 
 import pytest
@@ -118,6 +120,22 @@ def test_a_success_that_cannot_be_read_proves_nothing(
 ) -> None:
     freelancer_stub.reply(BIDS_PATH, reply)
     assert send(freelancer_stub) == Unknown(200)
+    assert len(freelancer_stub.requests) == 1
+
+
+def test_a_redirect_that_unpacks_to_a_flood_is_never_read(
+    freelancer_stub: StubFreelancer,
+) -> None:
+    flood = gzip.compress(bytes(30_000_000))
+    headers = {"Location": freelancer_stub.base_url + BIDS_PATH, "Content-Encoding": "gzip"}
+    freelancer_stub.reply(BIDS_PATH, Reply(status=307, body=flood, headers=headers))
+    tracemalloc.start()
+    try:
+        assert send(freelancer_stub) == Unknown(307)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 5_000_000
     assert len(freelancer_stub.requests) == 1
 
 

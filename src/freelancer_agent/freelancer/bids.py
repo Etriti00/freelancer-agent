@@ -13,12 +13,15 @@ import os
 import re
 import threading
 from collections.abc import Callable, Mapping
+from contextlib import closing
 from dataclasses import dataclass
 from typing import Any, Final, cast
 
 import requests
 import urllib3.exceptions
 from pydantic import SecretStr, ValidationError
+from requests.adapters import HTTPAdapter
+from requests.utils import default_user_agent
 
 from freelancer_agent.domain.money import from_minor
 from freelancer_agent.domain.owner_edits import BidRevision
@@ -106,31 +109,34 @@ class BidSender:
             watchdog.cancel()
 
     def _post(self, bid: BidRevision, bidder_id: int) -> SendResult:
+        request = requests.Request(
+            "POST",
+            self._url,
+            json={
+                "project_id": bid.project_id,
+                "bidder_id": bidder_id,
+                # Exact: whole cents up to ten million survive a float.
+                "amount": float(from_minor(bid.amount_minor)),
+                "period": bid.period_days,
+                "description": bid.text,
+                "milestone_percentage": MILESTONE_PERCENTAGE,
+            },
+            headers={
+                AUTH_HEADER: self._token.get_secret_value(),
+                "Accept-Encoding": "identity",
+                "User-Agent": default_user_agent(),
+            },
+        ).prepare()
         try:
-            # A new session, so no kept alive connection can make the library try again.
-            with requests.Session() as session:
-                # Never take proxies, CA bundles or .netrc credentials from the environment.
-                session.trust_env = False
-                with session.post(
-                    self._url,
-                    json={
-                        "project_id": bid.project_id,
-                        "bidder_id": bidder_id,
-                        # Exact: whole cents up to ten million survive a float.
-                        "amount": float(from_minor(bid.amount_minor)),
-                        "period": bid.period_days,
-                        "description": bid.text,
-                        "milestone_percentage": MILESTONE_PERCENTAGE,
-                    },
-                    headers={
-                        AUTH_HEADER: self._token.get_secret_value(),
-                        "Accept-Encoding": "identity",
-                    },
-                    timeout=self._deadline_s,
-                    allow_redirects=False,
-                    stream=True,
-                ) as response:
-                    return _judge(response, bid.project_id, bidder_id)
+            # The adapter without a session: a session reads and unpacks the whole body of
+            # a redirect, even one it does not follow, and takes proxies, CA bundles and
+            # .netrc credentials from the environment. A new adapter for each call, so no
+            # kept alive connection can make the library try again.
+            with (
+                closing(HTTPAdapter(max_retries=0)) as adapter,
+                closing(adapter.send(request, stream=True, timeout=self._deadline_s)) as response,
+            ):
+                return _judge(response, bid.project_id, bidder_id)
         except (requests.RequestException, urllib3.exceptions.HTTPError):
             return Unknown(None)
 

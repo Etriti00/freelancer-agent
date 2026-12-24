@@ -179,6 +179,11 @@ class TestMayStillSend:
         assert not self.judge("59.99", ctx=weaker)
         assert self.judge("60", ctx=weaker)
 
+    @pytest.mark.parametrize("hours", ["NaN", "sNaN", "Infinity"])
+    def test_stored_hours_that_are_no_number_stop_the_bid(self, hours: str) -> None:
+        # The database takes these from the laptop.
+        assert not self.judge("100", hours=hours)
+
     def test_an_hourly_rate_is_judged_as_a_rate(self) -> None:
         assert self.judge("25", ctx=hourly_usd("20", "40"), floor="25", ceiling="60", hours="40")
         assert not self.judge("24.99", ctx=hourly_usd("20", "40"), floor="1", ceiling="60")
