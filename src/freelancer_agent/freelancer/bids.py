@@ -15,7 +15,7 @@ import threading
 from collections.abc import Callable, Mapping
 from contextlib import closing
 from dataclasses import dataclass
-from typing import Any, Final, cast
+from typing import Final, cast
 
 import requests
 import urllib3.exceptions
@@ -27,6 +27,7 @@ from freelancer_agent.domain.money import from_minor
 from freelancer_agent.domain.owner_edits import BidRevision
 from freelancer_agent.freelancer.client import AUTH_HEADER, require_https
 from freelancer_agent.freelancer.schemas import PlacedBid
+from freelancer_agent.llm.transport import checked_key
 
 BIDS_PATH: Final = "projects/0.1/bids/"
 SEND_DEADLINE_S: Final = 30.0
@@ -87,7 +88,8 @@ class BidSender:
         if not 0 < deadline_s <= SEND_DEADLINE_S:
             raise ValueError(f"the deadline must be positive and at most {SEND_DEADLINE_S} s")
         self._url = base_url + BIDS_PATH
-        self._token = token
+        # The library quotes a header it cannot send, so a broken token must not get there.
+        self._token = SecretStr(checked_key("freelancer_token", token.get_secret_value()))
         self._deadline_s = deadline_s
         self._too_long = too_long
 
@@ -123,7 +125,6 @@ class BidSender:
             },
             headers={
                 AUTH_HEADER: self._token.get_secret_value(),
-                "Accept-Encoding": "identity",
                 "User-Agent": default_user_agent(),
             },
         ).prepare()
@@ -137,7 +138,7 @@ class BidSender:
                 closing(adapter.send(request, stream=True, timeout=self._deadline_s)) as response,
             ):
                 return _judge(response, bid.project_id, bidder_id)
-        except (requests.RequestException, urllib3.exceptions.HTTPError):
+        except requests.RequestException:
             return Unknown(None)
 
 
@@ -145,8 +146,9 @@ def _judge(response: requests.Response, project_id: int, bidder_id: int) -> Send
     status = response.status_code
     if 400 <= status < 500 and status not in _UNPROVEN:
         code = _answer(response).get("error_code")
-        known = isinstance(code, str) and _ERROR_CODE.fullmatch(code)
-        return Refused(status, code if known else None)
+        if not isinstance(code, str) or not _ERROR_CODE.fullmatch(code):
+            code = None
+        return Refused(status, code)
     if status not in (200, 201):
         return Unknown(status)
     answer = _answer(response)
@@ -158,11 +160,11 @@ def _judge(response: requests.Response, project_id: int, bidder_id: int) -> Send
     return Placed(placed.id) if ours and answer.get("status") == "success" else Unknown(status)
 
 
-def _answer(response: requests.Response) -> Mapping[str, Any]:
+def _answer(response: requests.Response) -> Mapping[str, object]:
     """The JSON object of the answer; empty if it is anything else."""
     try:
         raw = response.raw.read(_MAX_ANSWER + 1, decode_content=False)
         answer: object = json.loads(raw) if len(raw) <= _MAX_ANSWER else None
     except (urllib3.exceptions.HTTPError, OSError, ValueError, RecursionError):
         return {}
-    return cast("Mapping[str, Any]", answer) if isinstance(answer, dict) else {}
+    return cast("Mapping[str, object]", answer) if isinstance(answer, dict) else {}

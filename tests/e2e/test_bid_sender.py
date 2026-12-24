@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from pydantic import SecretStr
 
+from freelancer_agent.config import ConfigError
 from freelancer_agent.domain.owner_edits import BidRevision
 from freelancer_agent.freelancer.bids import (
     BIDS_PATH,
@@ -49,6 +50,9 @@ def test_the_approved_content_is_sent_to_the_letter(freelancer_stub: StubFreelan
     (request,) = freelancer_stub.requests
     assert (request.method, request.path, request.query) == ("POST", BIDS_PATH, [])
     assert request.headers[AUTH_HEADER] == TOKEN
+    # Nothing packed is asked for, and the name is the one the read calls use.
+    assert request.headers["Accept-Encoding"] == "identity"
+    assert request.headers["User-Agent"].startswith("python-requests/")
     assert json.loads(request.body) == {
         "project_id": 7,
         "bidder_id": OWNER,
@@ -77,6 +81,8 @@ def test_nothing_is_sent_without_the_fence(freelancer_stub: StubFreelancer) -> N
         ({"status": "error", "error_code": "Codes.OUT_OF_BIDS"}, "Codes.OUT_OF_BIDS"),
         ({"status": "error", "error_code": "free text of a stranger"}, None),
         ({"status": "error", "error_code": 7}, None),
+        ({"status": "error", "error_code": "C" * 100}, "C" * 100),
+        ({"status": "error", "error_code": "C" * 101}, None),
         ("<html>", None),
         ([], None),
     ],
@@ -109,11 +115,25 @@ def test_an_unclear_answer_proves_nothing_and_is_never_repeated(
         Reply(body=placed(project_id=8)),
         Reply(body=placed(bidder_id=8)),
         Reply(body="<html>"),
+        Reply(
+            body=gzip.compress(json.dumps(placed()).encode()), headers={"Content-Encoding": "gzip"}
+        ),
         Reply(body="[" * 100_000),
         Reply(body=json.dumps(placed()) + " " * 1_000_000),
         Reply(body=json.dumps(placed())[:-9], declared_length=5_000),
     ],
-    ids=["error", "empty", "no id", "project", "bidder", "html", "nested", "huge", "cut off"],
+    ids=[
+        "error",
+        "empty",
+        "no id",
+        "project",
+        "bidder",
+        "html",
+        "packed",
+        "nested",
+        "huge",
+        "cut off",
+    ],
 )
 def test_a_success_that_cannot_be_read_proves_nothing(
     freelancer_stub: StubFreelancer, reply: Reply
@@ -137,6 +157,17 @@ def test_a_redirect_that_unpacks_to_a_flood_is_never_read(
         tracemalloc.stop()
     assert peak < 5_000_000
     assert len(freelancer_stub.requests) == 1
+
+
+def test_created_is_a_success_too(freelancer_stub: StubFreelancer) -> None:
+    freelancer_stub.reply(BIDS_PATH, Reply(status=201, body=placed()))
+    assert send(freelancer_stub) == Placed(991)
+
+
+def test_a_refusal_stands_when_its_reason_never_arrives(freelancer_stub: StubFreelancer) -> None:
+    freelancer_stub.reply(BIDS_PATH, Reply(status=400, body="{", declared_length=99, stall_s=1.5))
+    late = threading.Event()
+    assert send(freelancer_stub, deadline_s=0.3, too_long=late.set) == Refused(400, None)
 
 
 def test_an_answer_in_small_pieces_is_read_whole(freelancer_stub: StubFreelancer) -> None:
@@ -200,6 +231,10 @@ def test_a_wrong_setup_is_refused(freelancer_stub: StubFreelancer) -> None:
     for deadline in (0, 31):
         with pytest.raises(ValueError, match="deadline"):
             BidSender(freelancer_stub.base_url, SecretStr(TOKEN), deadline_s=deadline)
+    for bad in ("", "to\nken-value", "tökén-value"):
+        with pytest.raises(ConfigError, match="malformed") as caught:
+            BidSender(freelancer_stub.base_url, SecretStr(bad))
+        assert not bad or bad not in str(caught.value)
     assert TOKEN not in repr(BidSender(freelancer_stub.base_url, SecretStr(TOKEN)))
 
 
