@@ -1,19 +1,30 @@
 """Create a database login for one part of the system, without anybody seeing its password.
 
-    uv run python -m freelancer_agent.store.login <group> <name> | gh secret set ...
+    uv run python -m freelancer_agent.store.login <group> <name> -- <command> ...
 
 The group is one of the roles of the migrations, such as ``fa_drafter``; the login can do
-what that role may and nothing else. Its address goes to the standard output, which must
-be a pipe to the place where it is kept. Runs as the owner of the database, like the
-migrations (secret ``database_owner_url``). To change a password, create a login with
-another name, use it, and then remove the old one with ``DROP ROLE``.
+what that role may and nothing else. The command is what keeps the address of the login,
+such as ``gh secret set FA_DATABASE_URL --env runner``. It gets the address on its input,
+so that no window, file or history has it. If it fails, the login is removed again.
+
+Runs as the owner of the database, like the migrations (secret ``database_owner_url``). To
+change a password, create a login with another name, use it, and then remove the old one
+with ``DROP ROLE``.
+
+The server gets the password itself and not a hash of it, since Neon refuses a hash. It
+can keep the statement in its log or in ``pg_stat_statements``, where the owner and roles
+made in the console of Neon can read it; each of these can do more than the login anyway.
 """
 
 from __future__ import annotations
 
+import os
 import re
 import secrets
+import shutil
+import subprocess
 import sys
+from collections.abc import Sequence
 from typing import Final
 from urllib.parse import urlsplit, urlunsplit
 
@@ -21,51 +32,87 @@ import psycopg
 from psycopg import sql
 from pydantic import SecretStr
 
-from freelancer_agent.config import ConfigError, require_secret
-from freelancer_agent.store.connection import connect
+from freelancer_agent.config import ConfigError, require_secret, secret_env_var
+from freelancer_agent.store.connection import Connection, connect
 from freelancer_agent.store.repository import StoreError, store_failure
 
 GROUPS: Final = ("fa_drafter", "fa_approver", "fa_mcp", "fa_maintenance")
 # None may look like a group, and ``pg_`` is refused by the server.
 _NAME: Final = re.compile(r"(?!fa_|pg_)[a-z][a-z0-9_]{2,40}")
+_KEEP_TIMEOUT_S: Final = 60
 
 
-def create_login(owner: SecretStr, group: str, name: str) -> SecretStr:
-    """The address of the new login, once it has been used to connect."""
+class NotKeptError(Exception):
+    """The command did not take the address, so there is no login."""
+
+    def __init__(self, why: str) -> None:
+        super().__init__(f"{why}. No login was kept.")
+
+
+def create_login(owner: SecretStr, group: str, name: str, keep: Sequence[str]) -> None:
+    """A login that works and whose address ``keep`` has taken, or no login."""
+    program = shutil.which(keep[0])
+    if program is None:
+        raise NotKeptError(f"there is no program {keep[0]}")
     password = secrets.token_urlsafe(32)
-    with connect(owner) as connection:
-        try:
-            connection.execute(
-                sql.SQL("CREATE ROLE {} LOGIN PASSWORD {} IN ROLE {}").format(
-                    sql.Identifier(name), sql.Literal(password), sql.Identifier(group)
-                )
-            )
-        except psycopg.Error as error:
-            failure = store_failure(error)
-        else:
-            failure = None
-    if failure is not None:  # Outside, so that no error quotes the statement.
-        raise StoreError("create login", failure)
     parts = urlsplit(owner.get_secret_value())
     host = parts.netloc.rpartition("@")[2]
     address = SecretStr(urlunsplit(parts._replace(netloc=f"{name}:{password}@{host}")))
-    connect(address).close()
-    return address
+    with connect(owner) as connection:
+        create = sql.SQL("CREATE ROLE {} LOGIN PASSWORD {} IN ROLE {}")
+        _run(
+            connection,
+            "create login",
+            create.format(sql.Identifier(name), sql.Literal(password), sql.Identifier(group)),
+        )
+        kept = False
+        try:
+            connect(address).close()
+            _hand_over(address, [program, *keep[1:]])
+            kept = True
+        finally:
+            if not kept:
+                drop = sql.SQL("DROP ROLE {}").format(sql.Identifier(name))
+                _run(connection, f"could not remove the unused login {name}", drop)
+
+
+def _run(connection: Connection, operation: str, statement: sql.Composed) -> None:
+    try:
+        connection.execute(statement)
+    except psycopg.Error as error:
+        failure = store_failure(error)
+    else:
+        return
+    raise StoreError(operation, failure)  # Outside, so that no error quotes the statement.
+
+
+def _hand_over(address: SecretStr, command: Sequence[str]) -> None:
+    owner = secret_env_var("database_owner_url")
+    try:
+        done = subprocess.run(  # noqa: S603 (what the owner typed)
+            command,
+            input=address.get_secret_value().encode(),
+            env={name: value for name, value in os.environ.items() if name != owner},
+            timeout=_KEEP_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise NotKeptError(f"the command failed: {type(error).__name__}") from None
+    if done.returncode != 0:
+        raise NotKeptError(f"the command ended with {done.returncode}")
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 2 or argv[0] not in GROUPS or not _NAME.fullmatch(argv[1]):
+    group, name, dashes, *keep = argv if len(argv) >= 4 else ("", "", "", "")
+    if group not in GROUPS or not _NAME.fullmatch(name) or dashes != "--":
         sys.stderr.write(f"{__doc__}\nGroups: {', '.join(GROUPS)}\n")
         return 2
-    if sys.stdout.isatty():
-        sys.stderr.write("error: send the output to where the address is kept, with a pipe\n")
-        return 2
     try:
-        address = create_login(require_secret("database_owner_url"), *argv)
-    except (ConfigError, StoreError) as error:
+        create_login(require_secret("database_owner_url"), group, name, keep)
+    except (ConfigError, StoreError, NotKeptError) as error:
         sys.stderr.write(f"error: {error}\n")
         return 1
-    sys.stdout.write(address.get_secret_value())
+    sys.stderr.write(f"The login {name} works and its address is kept.\n")
     return 0
 
 
