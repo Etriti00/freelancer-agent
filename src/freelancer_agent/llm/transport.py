@@ -73,8 +73,9 @@ class _Bounded(httpx2.SyncByteStream):
     """A body as it came, up to ``MAX_ANSWER_BYTES`` and until ``deadline``.
 
     One that is packed, larger or later is refused. That of an error is cut off instead,
-    also where it breaks off, so that its status still decides what happens next. The deadline is checked when a
-    part arrives, so a body that stalls ends at the timeout of that read.
+    also where it breaks off, so that its status still decides what happens next. The
+    deadline is checked when a part arrives, so a body that stalls ends at the timeout
+    of that read.
     """
 
     def __init__(
