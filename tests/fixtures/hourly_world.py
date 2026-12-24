@@ -181,7 +181,11 @@ class World:
             return report
 
     def settings(self, config: Path, **changes: str | None) -> dict[str, str]:
-        """The environment of a job, with ``changes``; None leaves a variable out."""
+        """The environment of a job, with ``changes``; None leaves a variable out.
+        ``EVENT`` is the input of the event workflow, which comes in a file."""
+        run = {"inputs": {"event": changes.pop("EVENT", None)}}
+        event_file = config.with_name("github_event.json")
+        event_file.write_text(json.dumps(run), encoding="utf-8")
         urls = {
             "freelancer": self.api.base_url,
             "telegram": self.telegram.base_url,
@@ -205,6 +209,7 @@ class World:
             "FA_HEARTBEAT_URL": f"{self.http.base_url}/ping/secret-heartbeat",
             "GITHUB_REPOSITORY": "owner/repo",
             "GITHUB_RUN_ID": "77",
+            "GITHUB_EVENT_PATH": str(event_file),
             "GITHUB_OUTPUT": str(config.with_name("github_output")),
             # The credential store of this computer must not fill a gap in a test.
             "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring",

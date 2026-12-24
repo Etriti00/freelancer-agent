@@ -30,7 +30,7 @@ def event(**changes: Any) -> str:
 
 def settings(world: World, sent: str, **changes: str | None) -> dict[str, str | None]:
     return {
-        "EVENT_JSON": sent,
+        "EVENT": sent,
         "GITHUB_ACTOR": RELAY,
         "GITHUB_TRIGGERING_ACTOR": RELAY,
         "RELAY_ACTOR": RELAY,
@@ -192,8 +192,11 @@ def test_resume_starts_the_submits_that_wait(world: World, inside: Inside) -> No
 @pytest.mark.parametrize(
     ("changes", "code"),
     [
-        ({"EVENT_JSON": "secret-text"}, "event:malformed"),
-        ({"EVENT_JSON": event(from_id=43)}, "event:not_the_owner"),
+        ({"EVENT": "secret-text"}, "event:malformed"),
+        ({"EVENT": event(from_id=43)}, "event:not_the_owner"),
+        ({"EVENT": None}, "event:missing"),
+        ({"GITHUB_EVENT_PATH": None}, "event:missing"),
+        ({"GITHUB_EVENT_PATH": "pyproject.toml"}, "event:missing"),
         ({"FA_DATABASE_URL": "postgresql://a:throwaway@127.0.0.1:1/none"}, "store:connection"),
     ],
 )
