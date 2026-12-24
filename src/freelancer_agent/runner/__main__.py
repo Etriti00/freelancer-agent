@@ -224,7 +224,7 @@ def failed(env: Mapping[str, str]) -> int:
         case "submit":
             alert = submit_failed_alert(_DIED, contact.run_url)
         case "send_cards":
-            alert = cards_failed_alert(_DIED, contact.run_url)
+            alert = cards_failed_alert([_DIED], contact.run_url)
         case _:
             raise ConfigError("FAILED_COMMAND must name the command that failed")
     return SUCCESS if alert is None or _send(env, _telegram(contact), alert) else FAILURE
@@ -399,8 +399,8 @@ def send_cards(env: Mapping[str, str]) -> int:
         log(_LOG, "left_for_next_run", code=code, times=times)
     if not faults:
         return SUCCESS
-    # One message is enough: the log has the rest, and the next run tries all of them.
-    _send(env, telegram, cards_failed_alert(next(iter(faults)), contact.run_url))
+    # One message is enough: the log has the other codes.
+    _send(env, telegram, cards_failed_alert(faults, contact.run_url))
     return FAILURE
 
 

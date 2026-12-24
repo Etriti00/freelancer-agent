@@ -157,6 +157,14 @@ def test_no_event_of_the_owner_and_no_submit_is_ever_replaced_by_a_newer_one() -
     }
 
 
+def test_two_runs_never_draw_the_same_card() -> None:
+    """Both would end the buttons of the other. One that still waits may be replaced."""
+    assert jobs(LATER)["send_cards"]["concurrency"] == {
+        "group": "cards",
+        "cancel-in-progress": False,
+    }
+
+
 def test_a_submit_ends_long_before_its_draft_can_be_claimed_again() -> None:
     assert step(jobs(EVENT)["submit"], "submit")["timeout-minutes"] == 5
 
@@ -210,7 +218,8 @@ def test_the_owner_can_still_be_told_after_any_step_was_killed(
         (
             LATER,
             "send_cards",
-            "The card of a new draft may be missing: setup. The next hourly run sends it.",
+            "The card of a new draft may be missing: setup."
+            " The next hourly run in your active hours sends it.",
         ),
     ],
     ids=["hourly", "decide", "submit", "send_cards"],

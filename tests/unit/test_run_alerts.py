@@ -243,7 +243,7 @@ def test_submit_alerts_take_only_short_codes(code: str) -> None:
     with pytest.raises(ValueError, match="short code"):
         submit_failed_alert(code, URL)
     with pytest.raises(ValueError, match="short code"):
-        cards_failed_alert(code, URL)
+        cards_failed_alert(["card:ok", code], URL)
 
 
 def test_a_submit_that_broke_off_says_nobody_knows() -> None:
@@ -251,3 +251,14 @@ def test_a_submit_that_broke_off_says_nobody_knows() -> None:
         "An approved bid may or may not have been sent: OSError:7\n"
         f"It is checked again soon. Do not bid by hand.\nRun: {URL}"
     )
+
+
+def test_missing_cards_and_untold_cancellations_are_told_apart() -> None:
+    missing = "The card of a new draft may be missing: card:send_failed:http_502\n"
+    untold = "the message about it was not sent: notice:http_502\nNothing was submitted.\n"
+    both = cards_failed_alert(["notice:http_502", "card:send_failed:http_502"], URL).text
+    assert both.startswith(missing)
+    assert untold in both
+    assert "sends it" not in cards_failed_alert(["notice:http_502"], URL).text
+    with pytest.raises(ValueError, match="short code"):
+        cards_failed_alert([], URL)
