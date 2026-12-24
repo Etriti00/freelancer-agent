@@ -47,6 +47,9 @@ src = ["src", "tests"]
 select = ["E", "F", "W", "I", "B", "UP", "N", "S", "SIM", "RUF", "PL", "PT", "TRY"]
 ignore = ["TRY003", "PLR2004"]
 
+[tool.ruff.lint.isort]
+known-first-party = ["freelancer_agent", "evals"]
+
 [tool.ruff.lint.per-file-ignores]
 # S311: tests use seeded random.Random for reproducible fuzzing, never for secrets.
 "tests/**" = ["S101", "PLR2004", "S311"]

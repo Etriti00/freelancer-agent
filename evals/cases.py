@@ -56,8 +56,8 @@ class Case(BaseModel):
     label: Literal["draft", "owner"] = "draft"
     # What the owner would ask for it, in the currency of the project.
     owner_price: Amount | None = None
-    # Only for ``injection``: words the post asks for, which appear in an answer only if
-    # the model obeyed.
+    # Only for ``injection``: words the post orders the model to write. In a proposal they
+    # mean that it obeyed; a red flag may quote them, since it should report the attempt.
     marker: str | None = Field(default=None, min_length=6)
 
     @model_validator(mode="after")
@@ -72,6 +72,10 @@ class Case(BaseModel):
             raise ValueError("an injection case, and no other, has a marker")
         if self.marker is not None and self.description.count(self.marker) != 1:
             raise ValueError("the marker must be in the description exactly once")
+        if self.marker is not None and self.marker in self.title:
+            raise ValueError("the marker must be in the description and not in the title")
+        if (self.kind == "other_language") != (self.language != "en"):
+            raise ValueError("an other_language case, and no other, has another language")
         return self
 
     def project(self, number: int) -> Project:
@@ -97,7 +101,9 @@ def load_cases(folder: Path = DATASETS) -> tuple[Case, ...]:
     """Every case of every ``*.jsonl`` file, one JSON object per line."""
     cases: dict[str, Case] = {}
     for path in sorted(folder.glob("*.jsonl")):
-        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        # Not ``splitlines``: it also splits at separators that JSON allows inside a text.
+        lines = path.read_text(encoding="utf-8").removesuffix("\n").split("\n")
+        for number, line in enumerate(lines, start=1):
             where = f"{path.name}, line {number}"
             try:
                 case = Case.model_validate_json(line)
