@@ -51,7 +51,7 @@ def checked_bid(  # noqa: PLR0913
         raise RefusedError("the project is not open for bids")
     if currency != project["currency"]:
         raise RefusedError(f"the project is priced in {project['currency']}")
-    bounds = _bounds(project, config)
+    bounds = price_limits(project, config)
     if check_owner_price(from_minor(amount_minor), bounds.floor, bounds.ceiling) is not (
         OwnerPriceVerdict.ACCEPT
     ):
@@ -82,7 +82,7 @@ def checked_bid(  # noqa: PLR0913
     return bid, tuple(warning.value for warning in report.warnings)
 
 
-def _bounds(project: Row, config: AppConfig) -> PriceBounds:
+def price_limits(project: Row, config: AppConfig) -> PriceBounds:
     """Without an estimate of the hours only the owner's minimum counts (design, section 5)."""
     if project["budget_max_minor"] is None:
         raise RefusedError("the project has no maximum budget, so its price limits are unknown")

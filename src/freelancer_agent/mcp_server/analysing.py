@@ -1,0 +1,86 @@
+"""The rating and the value analysis of the hourly run, for a project Claude Code asks about.
+
+The same models, prompts and price rules. What the owner's computer has is the stored
+project, so the names of its skills are missing and only their numbers can be told.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Final
+
+from freelancer_agent.config import AppConfig
+from freelancer_agent.domain.money import from_minor
+from freelancer_agent.freelancer.mapping import UnusableProjectError
+from freelancer_agent.freelancer.schemas import Project
+from freelancer_agent.llm.service import Allowance, LLMService
+from freelancer_agent.llm.types import (
+    AllowanceUsedUpError,
+    BudgetExceededError,
+    LLMUnavailableError,
+    Role,
+)
+from freelancer_agent.mcp_server.proposing import OPEN, RefusedError, price_limits
+from freelancer_agent.pipeline.analysis import Analysed, Skipped, Triaged, analyse, triage
+from freelancer_agent.store.reading import Row
+
+ROLES: Final = (Role.TRIAGE, Role.ANALYST, Role.FALLBACK)
+MICROS: Final = 1_000_000
+
+
+@dataclass(frozen=True, slots=True)
+class Rated:
+    triaged: Triaged
+    analysed: Analysed
+
+
+def rate(llm: LLMService, row: Row | None, config: AppConfig, *, trace_id: str) -> Rated:
+    """Raises ``RefusedError`` with the reason when there is no analysis."""
+    project = _open_project(row, config)
+    allowance = Allowance(int(config.caps.run_llm_budget_usd * MICROS))
+    llm = llm.within(allowance)
+    try:
+        triaged = triage(llm, project, config, trace_id=trace_id)
+        analysed = analyse(llm, project, triaged, config, trace_id=trace_id)
+    except UnusableProjectError:
+        raise RefusedError("the budget of the project cannot be used") from None
+    except BudgetExceededError:
+        raise RefusedError(
+            "the budget for models is used up until midnight UTC, also for the hourly run"
+        ) from None
+    except AllowanceUsedUpError:
+        raise RefusedError("the models cost more than one run may") from None
+    except LLMUnavailableError as error:
+        raise RefusedError(f"the models gave no usable answer: {error.code}") from None
+    if isinstance(analysed, Skipped):
+        raise RefusedError("the budget of the project is below the owner's minimum")
+    return Rated(triaged, analysed)
+
+
+def _open_project(row: Row | None, config: AppConfig) -> Project:
+    if row is None:
+        raise RefusedError("no such project is stored")
+    if row["status"] != OPEN:
+        raise RefusedError("the project is not open for bids")
+    price_limits(row, config)  # Refuses a budget nobody can bid on, before it costs anything.
+    average, maximum = row["bid_avg_minor"], row["budget_max_minor"]
+    return Project.model_validate(
+        {
+            "id": row["id"],
+            "title": row["title"],
+            "description": row["description"],
+            "status": row["status"],
+            "type": row["type"],
+            "currency": {"code": row["currency"], "exchange_rate": row["exchange_rate"]},
+            "budget": {
+                "minimum": from_minor(row["budget_min_minor"]),
+                "maximum": None if maximum is None else from_minor(maximum),
+            },
+            "bid_stats": {
+                "bid_count": row["bid_count"],
+                "bid_avg": None if average is None else from_minor(average),
+            },
+            "jobs": [{"id": number, "name": f"skill {number}"} for number in row["skill_ids"]],
+            "time_submitted": int(row["submitted_at"].timestamp()),
+        }
+    )

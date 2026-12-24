@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import os
-import re
 import sys
 from pathlib import Path
-from typing import Final
 
-from freelancer_agent.config import ConfigError, load_config, require_secret
-from freelancer_agent.dispatch import API_BASE_URL, WorkflowDispatcher
+from freelancer_agent.config import AppConfig, ConfigError, load_config, require_secret
+from freelancer_agent.dispatch import WorkflowDispatcher
+from freelancer_agent.endpoints import Endpoints
+from freelancer_agent.llm.service import LLMService, build_role_models
+from freelancer_agent.llm.types import CallRecorder
+from freelancer_agent.mcp_server.analysing import MICROS, ROLES
 from freelancer_agent.mcp_server.tools import build_server
 from freelancer_agent.store.connection import connection_string
 from freelancer_agent.store.proposing import laptop_writer
 from freelancer_agent.store.reading import laptop_reader
 
-_LOCAL_URL: Final = re.compile(r"http://127\.0\.0\.1:[0-9]{1,5}")
+
+def endpoints() -> Endpoints:
+    return Endpoints.read(os.environ.get("FA_LOCAL_ENDPOINTS"))
 
 
 def github() -> WorkflowDispatcher:
@@ -23,12 +27,18 @@ def github() -> WorkflowDispatcher:
     repository = os.environ.get("FA_GITHUB_REPOSITORY")
     if not repository:
         raise ConfigError("FA_GITHUB_REPOSITORY must name the repository as owner/name")
-    # For tests. Only this very machine, so the setting cannot send the token anywhere.
-    url = os.environ.get("FA_LOCAL_GITHUB") or None
-    if url is not None and not _LOCAL_URL.fullmatch(url):
-        raise ConfigError("FA_LOCAL_GITHUB must be http://127.0.0.1:<port>")
-    token = require_secret("github_token")
-    return WorkflowDispatcher(repository, token, base_url=url or API_BASE_URL)
+    url = endpoints().github
+    return WorkflowDispatcher(repository, require_secret("github_token"), base_url=url)
+
+
+def models(config: AppConfig, recorder: CallRecorder) -> LLMService:
+    """The models of the hourly run, within the budget of the day that both share."""
+    used = [role for role in ROLES if getattr(config.llm, role.value) is not None]
+    return LLMService(
+        build_role_models(config.llm, used, base_urls=endpoints().models),
+        recorder,
+        daily_budget_usd_micros=int(config.caps.daily_llm_budget_usd * MICROS),
+    )
 
 
 def main() -> int:
@@ -45,6 +55,7 @@ def main() -> int:
         # Read at each call, so a changed limit counts without a restart.
         lambda: load_config(path),
         github,
+        models,
     ).run("stdio")
     return 0
 

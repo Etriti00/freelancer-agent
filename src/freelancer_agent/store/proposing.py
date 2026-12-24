@@ -21,9 +21,10 @@ from pydantic import SecretStr
 from freelancer_agent.domain.content_hash import ApprovedContent
 from freelancer_agent.domain.money import exact_minor, from_minor
 from freelancer_agent.domain.pricing_policy import PriceBounds
+from freelancer_agent.llm.types import CallRecorder
 from freelancer_agent.store.connection import Connection, connect
 from freelancer_agent.store.reading import LaptopReader, Row
-from freelancer_agent.store.repository import in_transaction
+from freelancer_agent.store.repository import AnalysisRecord, Repository, in_transaction
 
 # The database refuses less than 2 hours, counted a moment later than here.
 MIN_TTL: Final = timedelta(hours=2, minutes=1)
@@ -66,13 +67,52 @@ class LaptopWriter:
         def read() -> Row | None:
             with self._db.cursor(row_factory=dict_row) as cursor:
                 return cursor.execute(
-                    "SELECT type, currency, exchange_rate, budget_min_minor, budget_max_minor,"
-                    " status, title, description, fetched_at"
+                    "SELECT id, type, currency, exchange_rate, budget_min_minor, budget_max_minor,"
+                    " status, title, description, fetched_at, skill_ids, bid_count,"
+                    " bid_avg_minor, submitted_at"
                     " FROM projects WHERE id = %s AND purged_at IS NULL",
                     (project_id,),
                 ).fetchone()
 
         return in_transaction(self._db, "read_project", read)
+
+    @property
+    def calls(self) -> CallRecorder:
+        """Where the cost of a model call is written, and read for the budget of the day."""
+        return Repository(self._db)
+
+    def store_analysis(self, project_id: int, record: AnalysisRecord, *, trace_id: str) -> None:
+        """Without the reason for the price, a column this login may not write.
+        ``ProjectChangedError`` if the project was purged since it was read: what the
+        models wrote about it must not outlive it."""
+
+        def work() -> None:
+            stored = self._db.execute(
+                "INSERT INTO project_analyses (project_id, fit_score, skill_overlap,"
+                " est_hours_low, est_hours_high, complexity, worth_low_minor, worth_high_minor,"
+                " budget_realism, competition_summary, red_flags, prompt_versions, trace_id)"
+                " SELECT id, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s FROM projects"
+                " WHERE id = %s AND purged_at IS NULL",
+                (
+                    record.fit_score,
+                    record.skill_overlap,
+                    record.est_hours_low,
+                    record.est_hours_high,
+                    record.complexity,
+                    record.worth_low_minor,
+                    record.worth_high_minor,
+                    record.budget_realism,
+                    record.competition_summary,
+                    list(record.red_flags),
+                    record.prompt_versions,
+                    trace_id,
+                    project_id,
+                ),
+            )
+            if stored.rowcount != 1:
+                raise ProjectChangedError
+
+        in_transaction(self._db, "store_analysis", work)
 
     def store(self, bid: LaptopBid) -> tuple[str, datetime]:
         """The id of the new draft and when it expires. ``DraftConflictError`` if the

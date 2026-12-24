@@ -25,7 +25,7 @@ def github(stub: StubHttp) -> dict[str, str]:
     return {
         "FA_GITHUB_REPOSITORY": "owner/repo",
         "FA_GITHUB_TOKEN": TOKEN,
-        "FA_LOCAL_GITHUB": stub.base_url,
+        "FA_LOCAL_ENDPOINTS": json.dumps({"github": stub.base_url}),
     }
 
 
@@ -100,7 +100,10 @@ def test_nothing_else_is_handed_over(
         ({"FA_GITHUB_REPOSITORY": ""}, "FA_GITHUB_REPOSITORY"),
         ({"FA_GITHUB_REPOSITORY": "no name"}, "owner/name"),
         ({"FA_GITHUB_TOKEN": ""}, "github_token"),
-        ({"FA_LOCAL_GITHUB": "https://evil.example"}, "FA_LOCAL_GITHUB"),
+        (
+            {"FA_LOCAL_ENDPOINTS": json.dumps({"github": "https://evil.example"})},
+            "FA_LOCAL_ENDPOINTS",
+        ),
         ({}, "http_403"),
     ],
 )

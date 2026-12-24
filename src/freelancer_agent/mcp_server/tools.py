@@ -3,8 +3,9 @@ GitHub to send a bid the owner approved; the job there checks that itself."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import AbstractContextManager
+import uuid
+from collections.abc import Callable, Generator
+from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime
 from typing import Annotated, Any, Final
 
@@ -16,8 +17,12 @@ from pydantic import Field
 from freelancer_agent.config import AppConfig, ConfigError
 from freelancer_agent.dispatch import DispatchError, WorkflowDispatcher
 from freelancer_agent.domain.content_hash import MAX_PROPOSAL_UNITS
+from freelancer_agent.domain.money import exact_minor
 from freelancer_agent.domain.pricing_policy import MAX_PERIOD_DAYS
 from freelancer_agent.domain.transitions import DraftStatus
+from freelancer_agent.llm.service import LLMService
+from freelancer_agent.llm.types import CallRecorder
+from freelancer_agent.mcp_server.analysing import Rated, rate
 from freelancer_agent.mcp_server.envelope import NOTICE, third_party
 from freelancer_agent.mcp_server.proposing import RefusedError, checked_bid
 from freelancer_agent.store.proposing import LaptopWriter, ProjectChangedError
@@ -26,6 +31,7 @@ from freelancer_agent.store.repository import DraftConflictError, StoreError
 
 type Open = Callable[[], AbstractContextManager[LaptopReader]]
 type OpenToWrite = Callable[[], AbstractContextManager[LaptopWriter]]
+type Models = Callable[[AppConfig, CallRecorder], LLMService]
 # No ``type`` statement: the SDK looks at the type itself and would wrap this one.
 Answer = dict[str, Any]
 
@@ -59,6 +65,7 @@ def build_server(
     writer: OpenToWrite,
     settings: Callable[[], AppConfig],
     github: Callable[[], WorkflowDispatcher],
+    models: Models,
 ) -> MCPServer:
     server = MCPServer(
         "freelancer-agent",
@@ -130,6 +137,18 @@ def build_server(
         return _found(found, "no such draft")
 
     @server.tool(annotations=_ADDS)
+    def analyse_project(project_id: ProjectId) -> Answer:
+        """Have the models of the hourly run rate a stored project and estimate its hours, worth
+        and price. It takes up to some minutes, costs money from the budget of the day, and
+        stores the analysis. The price is a suggestion within the owner's limits."""
+        trace_id = uuid.uuid4().hex
+        with _writing(writer, settings, "the analysis was not stored") as (db, config):
+            row = db.project_to_price(project_id)
+            rated = rate(models(config, db.calls), row, config, trace_id=trace_id)
+            db.store_analysis(project_id, rated.analysed.record, trace_id=trace_id)
+        return _rated(rated)
+
+    @server.tool(annotations=_ADDS)
     def propose_bid(
         project_id: ProjectId,
         text: Annotated[str, Field(min_length=1, max_length=MAX_PROPOSAL_UNITS)],
@@ -140,15 +159,17 @@ def build_server(
         """Store a bid you wrote as a draft. No bid is sent: the owner gets a card in Telegram
         and decides there. Amounts are whole cents, for an hourly project per hour. A price
         outside the owner's limits is refused."""
-        draft_id, expires_at, warnings = _check_and_store(
-            writer,
-            settings,
-            project_id,
-            text=text,
-            amount_minor=amount_minor,
-            currency=currency,
-            period_days=period_days,
-        )
+        with _writing(writer, settings, "the draft was not stored") as (db, config):
+            bid, warnings = checked_bid(
+                project_id,
+                db.project_to_price(project_id),
+                config,
+                text=text,
+                amount_minor=amount_minor,
+                currency=currency,
+                period_days=period_days,
+            )
+            draft_id, expires_at = db.store(bid)
         return {
             "draft_id": draft_id,
             "status": DraftStatus.AWAITING_APPROVAL.value,
@@ -208,29 +229,15 @@ def _read[T](reader: Open, work: Callable[[LaptopReader], T]) -> T:
         raise ToolError(f"configuration: {error}") from None
 
 
-def _check_and_store(  # noqa: PLR0913 (what a bid consists of)
-    writer: OpenToWrite,
-    settings: Callable[[], AppConfig],
-    project_id: int,
-    *,
-    text: str,
-    amount_minor: int,
-    currency: str,
-    period_days: int,
-) -> tuple[str, datetime, tuple[str, ...]]:
+@contextmanager
+def _writing(
+    writer: OpenToWrite, settings: Callable[[], AppConfig], not_stored: str
+) -> Generator[tuple[LaptopWriter, AppConfig]]:
+    """The database and the settings for one call; what goes wrong becomes its answer."""
     try:
         config = settings()
         with writer() as db:
-            bid, warnings = checked_bid(
-                project_id,
-                db.project_to_price(project_id),
-                config,
-                text=text,
-                amount_minor=amount_minor,
-                currency=currency,
-                period_days=period_days,
-            )
-            return (*db.store(bid), warnings)
+            yield db, config
     except RefusedError as refused:
         raise ToolError(f"refused: {refused}") from None
     except DraftConflictError:
@@ -240,10 +247,37 @@ def _check_and_store(  # noqa: PLR0913 (what a bid consists of)
     except StoreError as error:
         limit = _LIMITS.get(error.constraint or "")
         raise ToolError(
-            f"the draft was not stored: {error}" if limit is None else f"refused: {limit}"
+            f"{not_stored}: {error}" if limit is None else f"refused: {limit}"
         ) from None
     except ConfigError as error:
         raise ToolError(f"configuration: {error}") from None
+
+
+def _rated(rated: Rated) -> Answer:
+    """The words come from models that read the project, so they are no facts either."""
+    record, policy = rated.analysed.record, rated.analysed.policy
+    return {
+        "fit_score": record.fit_score,
+        "est_hours_low": str(record.est_hours_low),
+        "est_hours_high": str(record.est_hours_high),
+        "worth_low_minor": record.worth_low_minor,
+        "worth_high_minor": record.worth_high_minor,
+        "price": {
+            "amount_minor": exact_minor(policy.amount),
+            "currency": policy.currency,
+            "period_days": rated.analysed.period_days,
+            "lowest_minor": exact_minor(policy.bounds.floor),
+            "highest_minor": exact_minor(policy.bounds.ceiling),
+        },
+        "notice": NOTICE,
+    } | third_party(
+        complexity=record.complexity,
+        budget_realism=record.budget_realism,
+        competition_summary=record.competition_summary,
+        reasons="; ".join(rated.triaged.reasons),
+        red_flags="; ".join(record.red_flags),
+        price_rationale=record.price_rationale,
+    )
 
 
 def _ask_for_card(github: Callable[[], WorkflowDispatcher]) -> str:
