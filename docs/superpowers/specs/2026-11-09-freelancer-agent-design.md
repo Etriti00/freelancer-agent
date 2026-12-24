@@ -488,7 +488,7 @@ Every tool has a typed input schema, a size limited output, and returns untruste
 
 | Tool | Input | Output | Effect |
 |---|---|---|---|
-| `search_projects` | `query?`, `skill_ids?`, `min_budget?`, `currency?`, `limit<=25`, `cursor?` | `{data:[summary], nextCursor}` | read (live or stored) |
+| `search_projects` | `query?`, `skill_ids?`, `min_budget_minor?` (needs a currency), `currency?`, `limit<=25`, `cursor?` | `{data:[summary], nextCursor}` | read (live or stored) |
 | `get_project` | `project_id` | detail, client, bid stats | read |
 | `get_profile` | none | owner profile, skills, reputation | read |
 | `list_my_bids` | `status?`, `limit<=50`, `cursor?` | `{data:[bid], nextCursor}` | read |
@@ -500,6 +500,8 @@ Every tool has a typed input schema, a size limited output, and returns untruste
 | `propose_reply` | `thread_id`, `text` | draft id | creates reply draft (project may be unknown) with no tokens, card minted and sent as above |
 | `get_draft` / `list_drafts` | `draft_id` / `status?`, `limit`, `cursor` | draft with status (never tokens) | read |
 | `submit_approved_draft` | `draft_id` | `{dispatched: true}` or refusal | does **not** call Freelancer. Checks locally that the status is `approved` (convenience only), then dispatches `mcp-dispatch.yml` `task=submit` with the draft id. The `submit` job re verifies everything and refuses otherwise |
+
+The server opens a database connection for each call, since a database that sleeps when idle would drop one that is kept. Each connection is read only for the reading tools and is refused when its login is not the one of `fa_mcp` or may do more. The SDK is installed only on the owner's computer (dependency group `mcp`), never in the jobs that hold secrets.
 
 There is no tool that accepts text or a price together with a submit instruction, and none that sets a status. The `fa_mcp` database role cannot insert approvals or approval tokens, cannot claim drafts, and cannot read tokens (ADR 0004). It has no UPDATE on `drafts`, so it cannot cancel one either. Its drafts last at least 2 hours, at most 5 may wait and at most 20 may be created in 24 hours.
 
