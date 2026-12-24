@@ -145,6 +145,15 @@ def test_a_wrong_setup_stops_before_the_claim(
     assert (world.drafts(), world.api.requests) == ([(1, "approved")], [])
 
 
+def test_a_submit_that_names_no_draft_says_so(world: World, config: Path) -> None:
+    """And the workflow is told not to add that a bid may have been sent."""
+    done = submit(world, config, "1; rm x")
+    (alert,) = world.cards()
+    assert alert["text"].startswith("A submit was started without a valid draft id")
+    assert "rm x" not in alert["text"] + done.printed
+    assert (done.code, "alerted=true" in done.github_output) == (2, True)
+
+
 def test_a_paused_agent_sends_nothing(world: World, config: Path, approved: str) -> None:
     world.admin.execute("UPDATE runtime_state SET paused = true")
     done = submit(world, config, approved)
