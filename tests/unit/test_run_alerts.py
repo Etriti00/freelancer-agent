@@ -11,11 +11,14 @@ from freelancer_agent.telegram.alerts import (
     MAX_FAULTS,
     MAX_PROJECTS,
     RunReport,
+    SubmitNews,
     event_alert,
     rejected_actor_alert,
     run_alert,
+    submit_alert,
+    submit_failed_alert,
 )
-from freelancer_agent.telegram.render import MAX_MESSAGE_UNITS
+from freelancer_agent.telegram.render import MAX_MESSAGE_UNITS, StatusNote
 
 URL = "https://github.com/owner/repo/actions/runs/1"
 
@@ -198,3 +201,50 @@ def test_only_the_link_of_a_run_is_shown(url: str) -> None:
         event_alert("a:1", url)
     with pytest.raises(ValueError, match="link of an Actions run"):
         rejected_actor_alert("some-user", url)
+
+
+@pytest.mark.parametrize("news", [*SubmitNews, *StatusNote])
+def test_a_submit_alert_names_the_bid_and_fits(news: SubmitNews | StatusNote) -> None:
+    card = submit_alert(5, news, URL, answer="A" * 100)
+    assert card.text.startswith("Bid for #5: ")
+    assert card.text.endswith(f"\nRun: {URL}")
+    assert "{" not in card.text
+    assert utf16_length(card.text) <= 400
+
+
+def test_a_refused_bid_is_shown_with_the_answer() -> None:
+    text = submit_alert(5, SubmitNews.REFUSED, None, answer="ProjectExceptionCodes.X").text
+    assert text == (
+        "Bid for #5: Freelancer refused it (ProjectExceptionCodes.X). It is not tried again."
+    )
+
+
+def test_a_refusal_without_an_answer_is_shown_as_unknown() -> None:
+    text = submit_alert(5, SubmitNews.REFUSED, None).text
+    assert text == "Bid for #5: Freelancer refused it (unknown). It is not tried again."
+
+
+def test_a_note_its_card_could_not_show_is_told_as_it_is() -> None:
+    text = submit_alert(5, StatusNote.REFUSED, None).text
+    assert text == f"Bid for #5: {StatusNote.REFUSED.value}. The card may not show this."
+
+
+@pytest.mark.parametrize("project_id", [0, -1, 2**63, True])
+def test_a_submit_alert_needs_a_project_id(project_id: int) -> None:
+    with pytest.raises(ValueError, match="positive bigint"):
+        submit_alert(project_id, SubmitNews.PRICE, URL)
+
+
+@pytest.mark.parametrize("code", ["", "free text", "a\nb", "a" * 129])
+def test_submit_alerts_take_only_short_codes(code: str) -> None:
+    with pytest.raises(ValueError, match="short code"):
+        submit_alert(5, SubmitNews.REFUSED, URL, answer=code)
+    with pytest.raises(ValueError, match="short code"):
+        submit_failed_alert(code, URL)
+
+
+def test_a_submit_that_broke_off_says_nobody_knows() -> None:
+    assert submit_failed_alert("OSError:7", URL).text == (
+        "An approved bid may or may not have been sent: OSError:7\n"
+        f"It is checked again soon. Do not bid by hand.\nRun: {URL}"
+    )

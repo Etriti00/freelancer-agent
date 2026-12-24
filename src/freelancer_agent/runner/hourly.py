@@ -18,7 +18,7 @@ from typing import Final, Protocol
 from freelancer_agent.config import AppConfig
 from freelancer_agent.domain.schedule import budget_day_start, local_day_start, within_active_hours
 from freelancer_agent.domain.selection import BidBudget, drafting_slots
-from freelancer_agent.freelancer.client import FreelancerApiError
+from freelancer_agent.freelancer.client import TOKEN_REFUSED, FreelancerApiError
 from freelancer_agent.llm.service import LLMService
 from freelancer_agent.pipeline.cards import CardOutcome, CardResult, CardsService
 from freelancer_agent.pipeline.discover import (
@@ -42,7 +42,6 @@ _NO_DRAFTS: Final = "no_drafts"
 _NOT_ALLOWED: Final = "drafting_not_allowed"
 # Good runs that never find anything can mean that the search itself went stale.
 STALLED_AFTER: Final = timedelta(hours=48)
-_TOKEN_REFUSED: Final = frozenset({"401", "403"})
 _NOT_SHOWN: Final = frozenset(
     {CardResult.SEND_FAILED, CardResult.SEND_UNKNOWN, CardResult.STORE_FAILED}
 )
@@ -250,7 +249,7 @@ def _check_token(reader: HourlyReader) -> None:
     try:
         reader.get_self()
     except FreelancerApiError as error:
-        if error.code in _TOKEN_REFUSED:
+        if error.code in TOKEN_REFUSED:
             raise
 
 
@@ -261,7 +260,7 @@ def _allowance(parts: HourlyParts, progress: _Progress, now: datetime) -> BidAll
     except AllowanceUnknownError:
         pass
     except FreelancerApiError as error:
-        if error.code in _TOKEN_REFUSED:
+        if error.code in TOKEN_REFUSED:
             raise
         progress.faults[f"allowance:{error.code}"] += 1
     progress.allowance_unknown = True
@@ -277,7 +276,7 @@ def _note_cards(progress: _Progress, outcomes: Iterable[CardOutcome]) -> None:
 
 
 def _code(error: Exception, progress: _Progress) -> str:
-    if isinstance(error, FreelancerApiError) and error.code in _TOKEN_REFUSED:
+    if isinstance(error, FreelancerApiError) and error.code in TOKEN_REFUSED:
         progress.token_refused = True
     return error_code(error)
 

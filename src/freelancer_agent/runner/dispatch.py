@@ -20,7 +20,7 @@ TIMEOUT_S = 15.0
 WORKFLOW = "mcp-dispatch.yml"
 # Plain http is for local test servers only: the token travels in a header.
 _BASE_URL = re.compile(r"https://[A-Za-z0-9.-]+|http://127\.0\.0\.1:[0-9]{1,5}")
-_DRAFT_ID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+DRAFT_ID_PATTERN = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 
@@ -51,7 +51,7 @@ class WorkflowDispatcher:
 
     def submit(self, draft_id: str) -> None:
         """Ask for one submit run of ``draft_id``; ``DispatchError`` if not confirmed."""
-        if not _DRAFT_ID.fullmatch(draft_id):
+        if not DRAFT_ID_PATTERN.fullmatch(draft_id):
             raise ValueError("a draft id is a lowercase UUID with dashes")
         code = send_once(
             "POST",

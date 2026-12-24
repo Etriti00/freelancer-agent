@@ -366,5 +366,5 @@ def test_an_unknown_command_is_refused(world: World, inside: Inside) -> None:
     code, printed = inside("submit_everything")
     assert (code, printed.strip()) == (
         2,
-        "usage: python -m freelancer_agent.runner {hourly,failed,telegram_event}",
+        "usage: python -m freelancer_agent.runner {hourly,failed,telegram_event,submit}",
     )
