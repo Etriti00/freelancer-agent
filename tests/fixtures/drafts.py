@@ -29,13 +29,14 @@ def insert_open_draft(  # noqa: PLR0913
     honest: bool = False,
     limits: tuple[int, int] = (3000, 37500),
     hours: int | None = None,
+    source: str = "runner",
 ) -> str:
     """A draft of a new project with one revision; leaves the connection as the owner.
 
     Its hash belongs to its content only if ``honest``.
     """
     reset_role(db)
-    draft_id = insert_draft(db, insert_project(db, project_id))
+    draft_id = insert_draft(db, insert_project(db, project_id), source=source)
     bid = BidRevision(project_id, draft_id, 1, 12000, "USD", 3, "A proposal.", *limits)
     content_hash = bid.content_hash() if honest else HASH
     db.execute("UPDATE projects SET disposition = 'drafted' WHERE id = %s", (project_id,))

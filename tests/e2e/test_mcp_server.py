@@ -118,18 +118,19 @@ def environment(url: str | None) -> dict[str, str]:
     return given if url is None else given | {"FA_DATABASE_URL": url}
 
 
-def client_of(url: str) -> Client:
+def client_of(url: str, config: Path | None = None) -> Client:
     command, *args = SERVER
-    server = StdioServerParameters(command=command, args=args, env=environment(url))
+    env = environment(url) | ({} if config is None else {"FA_CONFIG": str(config)})
+    server = StdioServerParameters(command=command, args=args, env=env)
     return Client(server, read_timeout_seconds=30)
 
 
-def ask(url: str, *calls: Call) -> list[tuple[bool, Any]]:
+def ask(url: str, *calls: Call, config: Path | None = None) -> list[tuple[bool, Any]]:
     """Whether each call failed, and its answer."""
 
     async def session() -> list[tuple[bool, Any]]:
         answers: list[tuple[bool, Any]] = []
-        async with client_of(url) as client:
+        async with client_of(url, config) as client:
             for name, arguments in calls:
                 result = await client.call_tool(name, arguments)
                 (content,) = result.content
@@ -147,7 +148,7 @@ def ids(answer: tuple[bool, Any]) -> list[int]:
     return [row["id"] for row in found["data"]]
 
 
-def test_the_only_tools_are_ones_that_read(laptop: str) -> None:
+def test_only_one_tool_does_more_than_read(laptop: str) -> None:
     async def tools() -> dict[str, tuple[bool | None, bool | None]]:
         async with client_of(laptop) as client:
             listed = (await client.list_tools()).tools
@@ -155,7 +156,7 @@ def test_the_only_tools_are_ones_that_read(laptop: str) -> None:
         return {name: (h.read_only_hint, h.open_world_hint) for name, h in hints.items() if h}
 
     names = ["get_draft", "get_project", "list_drafts", "search_projects"]
-    assert anyio.run(tools) == dict.fromkeys(names, (True, False))
+    assert anyio.run(tools) == dict.fromkeys(names, (True, False)) | {"propose_bid": (False, False)}
 
 
 def test_projects_are_found_by_every_filter(laptop: str) -> None:
