@@ -13,12 +13,14 @@ const pair = (await crypto.subtle.generateKey(
   ["sign", "verify"],
 )) as CryptoKeyPair;
 
-async function exported(format: "pkcs8" | "spki", key: CryptoKey): Promise<string> {
-  const bytes = new Uint8Array((await crypto.subtle.exportKey(format, key)) as ArrayBuffer);
+async function exported(format: "pkcs8" | "spki", key: CryptoKey, skip = 0): Promise<string> {
+  const whole = (await crypto.subtle.exportKey(format, key)) as ArrayBuffer;
+  const bytes = new Uint8Array(whole, skip);
   return btoa(String.fromCharCode(...bytes));
 }
 
-const pem = (await exported("pkcs8", pair.privateKey)).replace(/.{64}/g, "$&\n");
+// GitHub hands out PKCS #1, which is what PKCS #8 holds after 26 bytes for this size.
+const pem = (await exported("pkcs8", pair.privateKey, 26)).replace(/.{64}/g, "$&\n");
 
 export default defineConfig({
   plugins: [
@@ -28,7 +30,7 @@ export default defineConfig({
         bindings: {
           GITHUB_APP_CLIENT_ID: "Iv1.test",
           GITHUB_APP_INSTALLATION_ID: "77",
-          GITHUB_APP_PRIVATE_KEY: `-----BEGIN PRIVATE KEY-----\n${pem}\n-----END PRIVATE KEY-----\n`,
+          GITHUB_APP_PRIVATE_KEY: `-----BEGIN RSA PRIVATE KEY-----\n${pem}\n-----END RSA PRIVATE KEY-----\n`,
           TEST_PUBLIC_KEY: await exported("spki", pair.publicKey),
           OWNER_ID: "1001",
           WEBHOOK_PATH_SECRET: "path-secret",

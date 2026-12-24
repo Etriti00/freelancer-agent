@@ -2,12 +2,13 @@
 name = "telegram-relay"
 main = "src/index.ts"
 compatibility_date = "2026-12-17"
-compatibility_flags = ["no_nodejs_compat"] # Nothing of Node.js is used.
+compatibility_flags = ["no_nodejs_compat", "no_nodejs_compat_v2"] # Nothing of Node.js is used.
 workers_dev = true
 preview_urls = false
 
 # Set with `wrangler secret put`, see docs/runbook.md. The two ids are no secrets, but this
-# way everything that belongs to one installation is in one place.
+# way everything that belongs to one installation is in one place. The key goes in as GitHub
+# hands it out: `wrangler secret put GITHUB_APP_PRIVATE_KEY < the-key.pem`.
 [secrets]
 required = [
   "GITHUB_APP_CLIENT_ID",

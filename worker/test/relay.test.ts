@@ -213,8 +213,9 @@ describe("GitHub", () => {
   it.each<[string, () => Response]>([
     ["token_http_401", () => new Response("no", { status: 401 })],
     ["token_http_302", () => new Response(null, { status: 302, headers: { Location: "/" } })],
-    ["token_missing", () => Response.json({ token: 5 }, { status: 201 })],
-    ["connection", () => new Response("<html>", { status: 201 })],
+    ["token_malformed", () => Response.json({ token: 5 }, { status: 201 })],
+    ["token_malformed", () => new Response("<html>", { status: 201 })],
+    ["token_malformed", () => new Response("null", { status: 201 })],
   ])("starting nothing without a token: %s", async (code, answer) => {
     tokens.mockImplementation(() => Promise.resolve(answer()));
     expect((await send(tap())).status).toBe(500);

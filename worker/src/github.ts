@@ -11,6 +11,11 @@ const TIMEOUT_MS = 8_000;
 /** GitHub recommends the first because clocks differ, and allows 10 minutes at most. */
 const ISSUED_BEFORE_S = 60;
 const EXPIRES_AFTER_S = 120;
+const VERSION_0 = [0x02, 0x01, 0x00];
+/** Its object identifier 1.2.840.113549.1.1.1, without parameters. */
+const RSA_ENCRYPTION = [
+  0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
+];
 const HEADERS = {
   Accept: "application/vnd.github+json",
   "Content-Type": "application/json",
@@ -39,8 +44,8 @@ export async function startWorkflow(event: RelayEvent, env: Env): Promise<string
       await granted.body?.cancel();
       return `token_http_${granted.status.toString()}`;
     }
-    const { token } = await granted.json<{ token?: unknown }>();
-    if (typeof token !== "string") return "token_missing";
+    const token = await tokenIn(granted);
+    if (token === null) return "token_malformed";
     const started = await post(
       `/repos/${owner}/${repository}/actions/workflows/${WORKFLOW}/dispatches`,
       token,
@@ -56,6 +61,16 @@ export async function startWorkflow(event: RelayEvent, env: Env): Promise<string
   }
 }
 
+async function tokenIn(granted: Response): Promise<string | null> {
+  const text = await granted.text();
+  try {
+    const { token } = JSON.parse(text) as { token?: unknown };
+    return typeof token === "string" ? token : null;
+  } catch {
+    return null;
+  }
+}
+
 function post(path: string, token: string, body: object, signal: AbortSignal): Promise<Response> {
   return fetch(API + path, {
     method: "POST",
@@ -66,15 +81,18 @@ function post(path: string, token: string, body: object, signal: AbortSignal): P
   });
 }
 
+/** The key as GitHub hands it out (PKCS #1), in the wrapping that importKey wants (PKCS #8). */
 async function privateKey(pem: string): Promise<CryptoKey> {
-  const base64 = pem.replace(/-----(BEGIN|END) PRIVATE KEY-----|\s/g, "");
-  return crypto.subtle.importKey(
-    "pkcs8",
-    Uint8Array.from(atob(base64), (char) => char.charCodeAt(0)),
-    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
+  const base64 = pem.replace(/-----(BEGIN|END) RSA PRIVATE KEY-----|\s/g, "");
+  const key = Array.from(atob(base64), (char) => char.charCodeAt(0));
+  const wrapped = der(0x30, [...VERSION_0, ...RSA_ENCRYPTION, ...der(0x04, key)]);
+  const algorithm = { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" };
+  return crypto.subtle.importKey("pkcs8", Uint8Array.from(wrapped), algorithm, false, ["sign"]);
+}
+
+/** One element of 256 to 65535 bytes, which every RSA key of today is. */
+function der(tag: number, content: number[]): number[] {
+  return [tag, 0x82, content.length >> 8, content.length & 0xff, ...content];
 }
 
 /** The proof that this is the app, which is good for nothing but asking for a token. */
