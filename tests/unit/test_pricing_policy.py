@@ -57,6 +57,10 @@ class TestBounds:
         assert bounds.floor == D("25.00")
         assert bounds.ceiling == D("45.00")
 
+    def test_the_ceiling_never_passes_the_largest_amount_a_bid_can_have(self) -> None:
+        bounds = price_bounds(fixed_usd("50", "9000000"), PRICING, est_hours_low=D(0))
+        assert (bounds.floor, bounds.ceiling) == (D(30), MAX_AMOUNT)  # Not 13,500,000.
+
     def test_floor_above_ceiling_is_an_error_not_a_cheap_bid(self) -> None:
         with pytest.raises(FloorAboveCeilingError):
             price_bounds(fixed_usd("10", "15"), PRICING, est_hours_low=D(0))  # ceiling 22.50

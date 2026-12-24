@@ -122,7 +122,8 @@ def price_bounds(
     """
     if not est_hours_low.is_finite():
         raise ValueError("est_hours_low must be finite")
-    ceiling = _round_down(ctx.budget_max * _ratio(pricing))
+    # Capped, since the ratio can lift a large budget over what any bid may have.
+    ceiling = _round_down(min(ctx.budget_max * _ratio(pricing), MAX_AMOUNT))
     if ctx.project_type is ProjectType.HOURLY:
         base = _round_up(ctx.from_usd(pricing.min_hourly_rate_usd))
         hours = Decimal(0)
