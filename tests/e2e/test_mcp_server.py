@@ -38,12 +38,13 @@ def laptop() -> Iterator[str]:
     try:
         upgrade(database.owner_url)
         with psycopg.connect(database.superuser_url, autocommit=True) as db:
-            for role in ("mcp", "drafter", "approver"):
+            for role in ("mcp", "drafter", "approver", "maintenance"):
                 db.execute(
                     sql.SQL("CREATE ROLE {} LOGIN PASSWORD 'throwaway' IN ROLE {}").format(
                         sql.Identifier(role), sql.Identifier(f"fa_{role}")
                     )
                 )
+            db.execute("CREATE ROLE double LOGIN PASSWORD 'throwaway' IN ROLE fa_mcp, fa_drafter")
             _fill(db)
         yield database.owner_url.replace(f"{OWNER}:{OWNER_PASSWORD}@", "mcp:throwaway@")
     finally:
@@ -221,7 +222,7 @@ def test_a_wrong_request_is_refused(laptop: str) -> None:
     assert not [why for _, why in answers if "the database" in why]
 
 
-@pytest.mark.parametrize("login", ["drafter", "approver", "owner"])
+@pytest.mark.parametrize("login", ["drafter", "approver", "maintenance", "double", "owner"])
 def test_a_login_that_may_do_more_is_refused(laptop: str, login: str) -> None:
     """The laptop is outside the trust boundary, so such a login must not be used there."""
     user = f"{OWNER}:{OWNER_PASSWORD}@" if login == "owner" else f"{login}:throwaway@"

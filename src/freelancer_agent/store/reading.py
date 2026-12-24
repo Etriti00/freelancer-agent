@@ -21,10 +21,9 @@ from freelancer_agent.store.repository import Repository
 
 type Row = dict[str, Any]
 
-# Only fa_mcp can read projects and yet neither approve nor make buttons.
+# The runner, decide and the owner can make buttons; maintenance is no member of fa_mcp.
 _IS_LAPTOP: Final = (
     "SELECT pg_has_role(current_user, 'fa_mcp', 'MEMBER')"
-    " AND NOT has_table_privilege('approvals', 'INSERT')"
     " AND NOT has_table_privilege('approval_tokens', 'INSERT')"
 )
 _PROJECT: Final = (
