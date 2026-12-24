@@ -180,6 +180,34 @@ def test_a_project_that_changed_cancels_the_bid(  # noqa: PLR0913, PLR0917
     assert posts(freelancer_stub) == 0
 
 
+@pytest.mark.parametrize(
+    ("stored", "rate", "allowed"),
+    [
+        # Four hours at 25 USD are 100 of the project's currency, then 125.
+        ({"hours": 4}, 1.0, True),
+        ({"hours": 4}, 0.8, False),
+        ({"limits": (12000, 12000)}, 1.0, True),
+        ({"limits": (12001, 37500)}, 1.0, False),
+        ({"limits": (3000, 11999)}, 1.0, False),
+    ],
+    ids=["hours", "weaker currency", "at the limits", "below the floor", "above the ceiling"],
+)
+def test_the_limits_stored_with_the_draft_still_count(  # noqa: PLR0913, PLR0917
+    db: Conn,
+    submitter: Submitter,
+    freelancer_stub: StubFreelancer,
+    stored: dict[str, Any],
+    rate: float,
+    allowed: bool,
+) -> None:
+    draft_id = insert_open_draft(db, 1, "approved", honest=True, **stored)
+    as_role(db, "fa_drafter")
+    currency = {"id": 1, "code": "USD", "exchange_rate": rate}
+    freelancer_stub.success(project_path(1), project_json(id=1, **{**USD, "currency": currency}))
+    assert submitter.submit(draft_id).outcome is (R.BID_PLACED if allowed else R.PRICE_POLICY)
+    assert posts(freelancer_stub) == allowed
+
+
 def test_a_bid_that_is_not_what_was_approved_is_cancelled(
     db: Conn, submitter: Submitter, freelancer_stub: StubFreelancer
 ) -> None:
@@ -221,6 +249,16 @@ def test_a_bid_that_exists_is_never_followed_by_another(  # noqa: PLR0913, PLR09
         assert (done.outcome, found) == (R.OWN_BID_FOUND, ("submitted", 55))
         assert note(telegram_stub) == says.value
     assert posts(freelancer_stub) == (says is None)
+
+
+def test_the_newest_of_several_bids_is_the_one_recorded(
+    db: Conn, submitter: Submitter, draft: str, freelancer_stub: StubFreelancer
+) -> None:
+    ago = timedelta(minutes=5)
+    bids = [bid(1, id=55, ago=ago), bid(1, id=54, ago=2 * ago, retracted=True)]
+    freelancer_stub.success(BIDS, {"bids": bids})
+    submitter.submit(draft)
+    assert db.execute("SELECT submitted_remote_id FROM drafts").fetchone() == (55,)
 
 
 def released(db: Conn, draft_id: str, stub: StubFreelancer) -> bool:
@@ -392,7 +430,41 @@ def test_a_job_that_is_too_late_puts_the_draft_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(submits, "SEND_WITHIN", timedelta(0))
-    assert submitter.submit(draft) == Submitted(R.PREFLIGHT_TRANSIENT, 1, faults=("too_late",))
+    assert submitter.submit(draft) == Submitted(R.PREFLIGHT_TRANSIENT, 1, faults=("not_sent",))
+    assert released(db, draft, freelancer_stub)
+
+
+def test_a_database_error_before_the_request_puts_the_draft_back(  # noqa: PLR0913, PLR0917
+    db: Conn,
+    submitter: Submitter,
+    draft: str,
+    reader: Reader,
+    freelancer_stub: StubFreelancer,
+    telegram_stub: StubTelegram,
+) -> None:
+    def close_the_switch() -> None:
+        reset_role(db)
+        db.execute("REVOKE SELECT ON runtime_state FROM fa_drafter")
+        as_role(db, "fa_drafter")
+
+    reader.meanwhile = close_the_switch
+    done = submitter.submit(draft)
+    assert done == Submitted(R.PREFLIGHT_TRANSIENT, 1, faults=("preflight:store:42501",))
+    assert note(telegram_stub) == StatusNote.NOT_SENT_YET.value
+    assert released(db, draft, freelancer_stub)
+
+
+def test_a_claim_that_cannot_be_checked_sends_nothing(
+    db: Conn,
+    submitter: Submitter,
+    draft: str,
+    freelancer_stub: StubFreelancer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # PostgreSQL cannot add this much to a time.
+    monkeypatch.setattr(submits, "SEND_WITHIN", timedelta(days=200_000_000))
+    done = submitter.submit(draft)
+    assert done == Submitted(R.PREFLIGHT_TRANSIENT, 1, faults=("fence:store:22008",))
     assert released(db, draft, freelancer_stub)
 
 
@@ -408,7 +480,7 @@ def test_a_job_that_lost_its_claim_does_nothing_more(  # noqa: PLR0913, PLR0917
         db.execute("UPDATE drafts SET status = 'submit_unknown'")
 
     reader.meanwhile = judged_by_the_hourly_run
-    assert submitter.submit(draft).outcome is Lost.CLAIM_LOST
+    assert submitter.submit(draft) == Submitted(Lost.CLAIM_LOST, 1, faults=("not_sent",))
     assert (status(db, draft), posts(freelancer_stub)) == ("submit_unknown", 0)
     assert telegram_stub.calls == []
 

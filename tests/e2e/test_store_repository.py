@@ -187,18 +187,25 @@ class TestDiscovery:
             " WHERE id = 40810453",
         ) == (41, "skipped_filter", "too_many_bids", first_seen)
 
+    @pytest.mark.parametrize(
+        "status", ["awaiting_approval", "approved", "submitting", "submit_unknown"]
+    )
     def test_the_type_stays_what_an_open_draft_was_priced_for(
-        self, repo: Repository, db: Conn
+        self, repo: Repository, db: Conn, status: Any
     ) -> None:
         kind = "SELECT type FROM projects WHERE id = 7"
         hourly = project(id=7, type="hourly")
-        insert_open_draft(db, 7, "approved")
+        insert_open_draft(db, 7, status)
         as_role(db, "fa_drafter")
         repo.upsert_project(hourly)
         assert one(db, kind) == ("fixed",)
-        db.execute("UPDATE drafts SET status = 'cancelled'")
-        repo.upsert_project(hourly)
-        assert one(db, kind) == ("hourly",)
+
+    def test_the_type_is_refreshed_once_the_draft_is_done(self, repo: Repository, db: Conn) -> None:
+        insert_open_draft(db, 7, "submitting")
+        db.execute("UPDATE drafts SET status = 'submitted', submitted_remote_id = 1")
+        as_role(db, "fa_drafter")
+        repo.upsert_project(project(id=7, type="hourly"))
+        assert one(db, "SELECT type FROM projects WHERE id = 7") == ("hourly",)
 
     def test_a_project_links_its_client_and_keeps_it_on_refresh(
         self, repo: Repository, db: Conn

@@ -40,7 +40,7 @@ def submits(db: Conn) -> SubmitRepository:
     return SubmitRepository(db)
 
 
-def approved(db: Conn, *, honest: bool = True, **ages: timedelta) -> str:
+def approved(db: Conn, *, honest: bool = True, **ages: Any) -> str:
     draft_id = insert_open_draft(db, 1, "approved", honest=honest, **ages)
     as_role(db, "fa_drafter")
     return draft_id

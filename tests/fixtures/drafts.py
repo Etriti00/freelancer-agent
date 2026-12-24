@@ -27,6 +27,8 @@ def insert_open_draft(  # noqa: PLR0913
     approved_ago: timedelta = timedelta(0),
     claimed_ago: timedelta | None = None,
     honest: bool = False,
+    limits: tuple[int, int] = (3000, 37500),
+    hours: int | None = None,
 ) -> str:
     """A draft of a new project with one revision; leaves the connection as the owner.
 
@@ -34,14 +36,15 @@ def insert_open_draft(  # noqa: PLR0913
     """
     reset_role(db)
     draft_id = insert_draft(db, insert_project(db, project_id))
-    bid = BidRevision(project_id, draft_id, 1, 12000, "USD", 3, "A proposal.", 3000, 37500)
+    bid = BidRevision(project_id, draft_id, 1, 12000, "USD", 3, "A proposal.", *limits)
     content_hash = bid.content_hash() if honest else HASH
     db.execute("UPDATE projects SET disposition = 'drafted' WHERE id = %s", (project_id,))
     db.execute(
         "INSERT INTO draft_revisions (draft_id, rev, amount_minor, currency, period_days,"
-        " text, content_hash, author, floor_minor, ceiling_minor, exchange_rate)"
-        " VALUES (%s, 1, 12000, 'USD', 3, 'A proposal.', %s, 'llm', 3000, 37500, 1)",
-        (draft_id, content_hash),
+        " text, content_hash, author, floor_minor, ceiling_minor, exchange_rate,"
+        " hours_low_clamped)"
+        " VALUES (%s, 1, 12000, 'USD', 3, 'A proposal.', %s, 'llm', %s, %s, 1, %s)",
+        (draft_id, content_hash, *limits, hours),
     )
     if status == "awaiting_approval":
         return draft_id

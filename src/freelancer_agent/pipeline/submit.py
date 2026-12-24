@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
-from typing import Final, assert_never
+from typing import assert_never
 
 from freelancer_agent.config import AppConfig
 from freelancer_agent.domain.money import from_minor
@@ -82,11 +82,12 @@ def _again(reason: Reason, note: StatusNote, fault: str | None = None) -> _End:
     return _End(DraftStatus.APPROVED, reason, note, fault=fault)
 
 
+def _not_now(fault: str) -> _End:
+    return _again(Reason.PREFLIGHT_TRANSIENT, StatusNote.NOT_SENT_YET, fault)
+
+
 def _never(reason: Reason, note: StatusNote) -> _End:
     return _End(DraftStatus.CANCELLED, reason, note)
-
-
-_NOT_YET: Final = StatusNote.NOT_SENT_YET
 
 
 class Submitter:
@@ -112,23 +113,23 @@ class Submitter:
         claim = self._repo.claim(draft_id, timedelta(hours=self._config.caps.draft_ttl_hours))
         if isinstance(claim, ClaimRefusal):
             return Submitted(claim)
+        return self._finish(claim, self._attempt(claim))
+
+    def _attempt(self, claim: Claim) -> _End:
         if claim.bid.content_hash() != claim.approved_hash:
-            return self._finish(
-                claim, _never(Reason.APPROVAL_MISMATCH, StatusNote.APPROVAL_MISMATCH)
-            )
+            return _never(Reason.APPROVAL_MISMATCH, StatusNote.APPROVAL_MISMATCH)
         try:
             bidder_id, objection = self._preflight(claim)
-        except (FreelancerApiError, AllowanceUnknownError) as error:
-            code = (
-                api_code("preflight", error)
-                if isinstance(error, FreelancerApiError)
-                else "preflight:allowance_unknown"
-            )
-            return self._finish(claim, _again(Reason.PREFLIGHT_TRANSIENT, _NOT_YET, code))
+        except (FreelancerApiError, AllowanceUnknownError, StoreError) as error:
+            return _not_now(_code("preflight", error))
         if objection is not None:
-            return self._finish(claim, objection)
-        sent = self._sender.send(claim.bid, bidder_id, lambda: self._repo.may_send(claim))
-        return self._finish(claim, _judge(sent))
+            return objection
+        try:
+            sent = self._sender.send(claim.bid, bidder_id, lambda: self._repo.may_send(claim))
+        except StoreError as error:
+            # Only the check of the claim asks the database, and it comes before the request.
+            return _not_now(_code("fence", error))
+        return _judge(sent)
 
     def _preflight(self, claim: Claim) -> tuple[int, _End | None]:
         """The owner's Freelancer id, and what speaks against sending now."""
@@ -210,6 +211,16 @@ class Submitter:
         return None if shown.result is CardResult.CLOSED else shown.detail or shown.result.value
 
 
+def _code(step: str, error: FreelancerApiError | AllowanceUnknownError | StoreError) -> str:
+    match error:
+        case FreelancerApiError():
+            return api_code(step, error)
+        case StoreError():
+            return f"{step}:store:{error.sqlstate}"
+        case AllowanceUnknownError():
+            return f"{step}:allowance_unknown"
+
+
 def _already_there(claim: Claim, bids: tuple[Bid, ...]) -> _End | None:
     """A bid of the owner's on the project: never a second one.
 
@@ -240,6 +251,6 @@ def _judge(sent: SendResult) -> _End:
         case Unknown():
             return _End(DraftStatus.SUBMIT_UNKNOWN, Reason.OUTCOME_UNKNOWN, StatusNote.UNCONFIRMED)
         case NotSent():
-            return _again(Reason.PREFLIGHT_TRANSIENT, _NOT_YET, "too_late")
+            return _not_now("not_sent")
         case _:
             assert_never(sent)
