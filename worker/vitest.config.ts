@@ -31,6 +31,7 @@ export default defineConfig({
           GITHUB_APP_CLIENT_ID: "Iv1.test",
           GITHUB_APP_INSTALLATION_ID: "77",
           GITHUB_APP_PRIVATE_KEY: `-----BEGIN RSA PRIVATE KEY-----\n${pem}\n-----END RSA PRIVATE KEY-----\n`,
+          TEST_WRAPPED_KEY: await exported("pkcs8", pair.privateKey),
           TEST_PUBLIC_KEY: await exported("spki", pair.publicKey),
           OWNER_ID: "1001",
           WEBHOOK_PATH_SECRET: "path-secret",

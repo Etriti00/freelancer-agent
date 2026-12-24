@@ -210,6 +210,16 @@ describe("GitHub", () => {
     expect(await crypto.subtle.verify(algorithm, key, bytes(signature), signed)).toBe(true);
   });
 
+  it("has the key of the app wrapped as the documentation asks", async () => {
+    // The local runtime happens to read the bare key too, so signing alone proves nothing.
+    const imported = vi.spyOn(crypto.subtle, "importKey");
+    await send(tap());
+    const { TEST_WRAPPED_KEY } = env as Env & { TEST_WRAPPED_KEY: string };
+    expect(imported.mock.calls.map(([format, key]) => [format, key])).toEqual([
+      ["pkcs8", bytes(TEST_WRAPPED_KEY)],
+    ]);
+  });
+
   it.each<[string, () => Response]>([
     ["token_http_401", () => new Response("no", { status: 401 })],
     ["token_http_302", () => new Response(null, { status: 302, headers: { Location: "/" } })],
