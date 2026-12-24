@@ -27,10 +27,12 @@ def post(stub: StubLLM) -> httpx2.Response:
         return client.post(f"{stub.base_url}/v1/responses", json={"model": MODEL})
 
 
-@pytest.mark.parametrize("status", [200, 302, 500])
+@pytest.mark.parametrize(
+    ("status", "code"), [(200, "bad_response"), (302, "http_302"), (500, "http_500")]
+)
 @pytest.mark.parametrize("provider", ["openai", "anthropic", "gemini"])
 def test_a_packed_answer_is_never_unpacked(
-    request: pytest.FixtureRequest, provider: Any, status: int
+    request: pytest.FixtureRequest, provider: Any, status: int, code: str
 ) -> None:
     stub: StubLLM = request.getfixturevalue(f"{provider}_stub")
     stub.reply(MODEL, Reply(status, raw=FLOOD.raw, headers=FLOOD.headers))
@@ -39,12 +41,13 @@ def test_a_packed_answer_is_never_unpacked(
     adapter = make[provider](model_config(provider, MODEL), api_key="test-key", base_url=url)
     tracemalloc.start()
     try:
-        with pytest.raises(LLMError):
+        with pytest.raises(LLMError) as failure:
             adapter.complete(system="s", user="u", json_schema={"type": "object"})
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
     assert peak < 20_000_000
+    assert failure.value.code == code
     (sent,) = stub.requests
     assert sent.headers["accept-encoding"] == "identity"
 
@@ -57,6 +60,14 @@ def test_an_endless_answer_is_cut_off(
     assert post(openai_stub).content == b"x" * 100
     with pytest.raises(httpx2.DecodingError, match="larger"):
         post(openai_stub)
+
+
+def test_a_long_error_keeps_its_status(
+    openai_stub: StubLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(transport, "MAX_ANSWER_BYTES", 100)
+    openai_stub.reply(MODEL, Reply(429, raw=b"x" * 101))
+    assert post(openai_stub).status_code == 429
 
 
 def test_an_answer_that_names_no_packing_is_read(openai_stub: StubLLM) -> None:

@@ -14,6 +14,8 @@ import os
 import re
 import socket
 from collections.abc import Collection, Iterator, Mapping
+from http import HTTPStatus
+from typing import cast
 
 import httpx2
 
@@ -68,24 +70,33 @@ def keepalive_options() -> list[tuple[int, int, int | bool]]:
 
 
 class _Bounded(httpx2.SyncByteStream):
-    """A body as it came, up to ``MAX_ANSWER_BYTES``; a packed one is refused.
+    """A body as it came, up to ``MAX_ANSWER_BYTES``.
 
-    It fails on reading, not before, so a client that only needs the status gets it.
+    A packed or larger one is refused. That of an error is cut off instead, so that
+    its status still decides what happens next.
     """
 
-    def __init__(self, body: httpx2.SyncByteStream, *, packed: bool) -> None:
+    def __init__(self, body: httpx2.SyncByteStream, *, packed: bool, error: bool) -> None:
         self._body = body
         self._packed = packed
+        self._error = error
 
     def __iter__(self) -> Iterator[bytes]:
         if self._packed:
-            raise httpx2.DecodingError("a packed answer, although none was asked for")
+            yield from self._stop("a packed answer, although none was asked for")
+            return
         size = 0
         for chunk in self._body:
             size += len(chunk)
             if size > MAX_ANSWER_BYTES:
-                raise httpx2.DecodingError(f"an answer larger than {MAX_ANSWER_BYTES} bytes")
+                yield from self._stop(f"an answer larger than {MAX_ANSWER_BYTES} bytes")
+                return
             yield chunk
+
+    def _stop(self, why: str) -> tuple[bytes, ...]:
+        if self._error:
+            return ()
+        raise httpx2.DecodingError(why)
 
     def close(self) -> None:
         self._body.close()
@@ -97,9 +108,11 @@ class _BoundedTransport(httpx2.HTTPTransport):
         request.headers["Accept-Encoding"] = "identity"
         response = super().handle_request(request)
         packing = response.headers.get("Content-Encoding", "identity").strip().lower()
-        body = response.stream
-        assert isinstance(body, httpx2.SyncByteStream)  # noqa: S101 (narrows the type)
-        response.stream = _Bounded(body, packed=packing not in ("", "identity"))
+        response.stream = _Bounded(
+            cast(httpx2.SyncByteStream, response.stream),
+            packed=packing not in ("", "identity"),
+            error=response.status_code != HTTPStatus.OK,
+        )
         return response
 
 
@@ -113,14 +126,17 @@ def isolated_transport() -> httpx2.HTTPTransport:
     return _BoundedTransport(trust_env=False, socket_options=keepalive_options())
 
 
-def transport_failure(cause: BaseException | None, *, timed_out: bool) -> TransientLLMError:
-    """The failure for an exception raised while sending, before any response.
+def transport_failure(cause: BaseException | None, *, timed_out: bool) -> LLMError:
+    """The failure for an exception raised before a whole answer arrived.
 
     A connection that never opened sent nothing, so it is not charged; anything
     later may have reached the provider and been billed.
     """
     if isinstance(cause, httpx2.ConnectError | httpx2.ConnectTimeout):
         return TransientLLMError("connect")
+    if isinstance(cause, httpx2.DecodingError):
+        # A 200 whose body is packed or too large; another try would bring the same.
+        return PermanentLLMError("bad_response", maybe_billed=True)
     return TransientLLMError("timeout" if timed_out else "connection", maybe_billed=True)
 
 
