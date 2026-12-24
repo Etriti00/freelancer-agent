@@ -336,12 +336,19 @@ class TestGrants:
 
     def test_no_role_can_pass_a_right_on(self, db: Conn) -> None:
         rows = db.execute(
-            "SELECT c.relname, x.grantee::regrole::text, x.privilege_type"
-            " FROM pg_class AS c LEFT JOIN pg_attribute AS a ON a.attrelid = c.oid"
-            " CROSS JOIN LATERAL (SELECT * FROM aclexplode(c.relacl)"
-            "   UNION ALL SELECT * FROM aclexplode(a.attacl)) AS x"
-            " WHERE c.relnamespace = 'public'::regnamespace"
-            " AND x.is_grantable AND x.grantee <> c.relowner"
+            "WITH own AS (SELECT 'public'::regnamespace AS oid), acl AS ("
+            " SELECT nspname::text AS name, nspowner AS owner, nspacl AS acl"
+            "   FROM pg_namespace JOIN own USING (oid)"
+            " UNION ALL SELECT proname, proowner, proacl"
+            "   FROM pg_proc JOIN own ON pronamespace = own.oid"
+            " UNION ALL SELECT relname, relowner, relacl"
+            "   FROM pg_class JOIN own ON relnamespace = own.oid"
+            " UNION ALL SELECT relname || '.' || attname, relowner, attacl"
+            "   FROM pg_attribute JOIN pg_class c ON c.oid = attrelid"
+            "   JOIN own ON relnamespace = own.oid)"
+            " SELECT name, x.grantee::regrole::text, x.privilege_type"
+            " FROM acl CROSS JOIN LATERAL aclexplode(acl) AS x"
+            " WHERE x.is_grantable AND x.grantee <> owner"
         ).fetchall()
         assert rows == []
 

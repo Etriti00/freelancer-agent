@@ -339,9 +339,14 @@ def test_the_laptop_may_count_its_calls_from_0005_and_going_back_keeps_them() ->
             upgrade(server.owner_url, "0005")
             after = set(db.execute(RIGHTS))
             assert before < after
-            assert {(table, *rest) for table, _, *rest in after - before} == {
-                ("llm_calls", "fa_mcp", "SELECT", False),
-                ("llm_calls", "fa_mcp", "INSERT", False),
+            columns = {
+                *("trace_id", "draft_id", "project_id", "role", "provider", "model"),
+                *("prompt_version", "input_tokens", "output_tokens", "latency_ms"),
+                *("cost_usd_micros", "outcome", "error"),
+            }
+            assert after - before == {
+                ("llm_calls", None, "fa_mcp", "SELECT", False),
+                *(("llm_calls", column, "fa_mcp", "INSERT", False) for column in columns),
             }
             with db.transaction():
                 as_role(db, "fa_mcp")
