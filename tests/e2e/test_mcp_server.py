@@ -156,7 +156,7 @@ def test_only_two_tools_do_more_than_read(laptop: str) -> None:
 
     names = ["get_draft", "get_project", "list_drafts", "search_projects"]
     assert anyio.run(tools) == dict.fromkeys(names, (True, False)) | {
-        "propose_bid": (False, False),
+        "propose_bid": (False, True),
         "submit_approved_draft": (False, True),
     }
 

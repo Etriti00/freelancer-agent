@@ -32,7 +32,7 @@ Answer = dict[str, Any]
 SOURCE: Final = "What the hourly run stored, not a live search. 'fetched_at' says how old it is."
 _READS: Final = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 _ADDS: Final = ToolAnnotations(
-    read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False
+    read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True
 )
 # A bid on Freelancer cannot be taken back, so Claude Code should ask first.
 _SUBMITS: Final = ToolAnnotations(
@@ -171,7 +171,9 @@ def build_server(
         try:
             github().submit(draft_id)
         except DispatchError as error:
-            raise ToolError(f"GitHub did not start the job: {error.code}") from None
+            raise ToolError(
+                f"GitHub did not confirm the job, which may still run: {error.code}"
+            ) from None
         except ConfigError as error:
             raise ToolError(f"configuration: {error}") from None
         return {"dispatched": True}
@@ -250,12 +252,12 @@ def _ask_for_card(github: Callable[[], WorkflowDispatcher]) -> str:
     try:
         github().send_cards()
     except DispatchError as error:
-        why = f"GitHub did not start the job: {error.code}"
+        why = f"GitHub did not confirm the job: {error.code}"
     except ConfigError as error:
         why = str(error)
     else:
-        return "is on its way"
-    return f"comes with the next hourly run in the active hours ({why})"
+        return "asked for; it comes in some minutes, unless the agent is off or paused"
+    return f"comes with the next hourly run, unless the agent is off or paused ({why})"
 
 
 def _page(rows: list[Row], limit: int, show: Callable[[Row], Answer]) -> Answer:

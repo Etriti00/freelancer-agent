@@ -1373,6 +1373,32 @@ class Repository:
             for row in rows
         ]
 
+    def cancel_replies(self) -> int:
+        """Cancel every waiting reply draft; how many there were.
+
+        Nothing in this program makes one, but the laptop's login could. It would never
+        be shown or expire, and five of them would keep every bid of the laptop out.
+        """
+
+        def work() -> int:
+            return self._db.execute(
+                "WITH ended AS (UPDATE drafts SET status = 'cancelled'"
+                "   WHERE kind = 'reply' AND status = 'awaiting_approval' RETURNING id)"
+                " INSERT INTO audit_log (actor, event, draft_id, details)"
+                " SELECT 'runner', 'draft_moved', id, %s FROM ended",
+                (
+                    json.dumps(
+                        {
+                            "from": DraftStatus.AWAITING_APPROVAL.value,
+                            "to": DraftStatus.CANCELLED.value,
+                            "reason": Reason.CARD_REFUSED.value,
+                        }
+                    ),
+                ),
+            ).rowcount
+
+        return self._run("cancel replies", work)
+
     def move_draft(
         self,
         draft: OpenDraft,

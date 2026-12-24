@@ -38,7 +38,10 @@ def test_the_card_of_a_new_draft_is_asked_for_at_once(
 ) -> None:
     http_stub.status = 204
     ((failed, made),) = ask(laptop, bid(project(db, 301)), **github(http_stub))
-    assert (failed, made["card"]) == (False, "is on its way")
+    assert (failed, made["card"]) == (
+        False,
+        "asked for; it comes in some minutes, unless the agent is off or paused",
+    )
     assert inputs(http_stub) == [{"task": "send_cards"}]
     (request,) = http_stub.requests
     assert request.path == "/repos/owner/repo/actions/workflows/mcp-dispatch.yml/dispatches"
