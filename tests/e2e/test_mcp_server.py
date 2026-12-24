@@ -19,7 +19,7 @@ from psycopg import errors, sql
 from pydantic import SecretStr
 
 from freelancer_agent.config import ConfigError
-from freelancer_agent.mcp_server.envelope import MAX_TEXT_BYTES, NOTICE
+from freelancer_agent.mcp_server.envelope import MAX_SHORT_BYTES, MAX_TEXT_BYTES, NOTICE
 from freelancer_agent.store.migrate import upgrade
 from freelancer_agent.store.reading import laptop_reader
 from tests.fixtures.drafts import insert_open_draft
@@ -37,6 +37,11 @@ OTHER_LOGINS: dict[str, LiteralString] = {
     "switcher": "CREATE ROLE switcher LOGIN PASSWORD 'throwaway' IN ROLE fa_mcp;"
     " GRANT fa_approver TO switcher WITH INHERIT FALSE",
     "apart": "CREATE ROLE apart LOGIN NOINHERIT PASSWORD 'throwaway' IN ROLE fa_mcp, fa_drafter",
+    "creates_roles": "CREATE ROLE creates_roles LOGIN CREATEROLE PASSWORD 'throwaway'"
+    " IN ROLE fa_mcp",
+    "bypasses": "CREATE ROLE bypasses LOGIN BYPASSRLS PASSWORD 'throwaway' IN ROLE fa_mcp",
+    "one_column": "CREATE ROLE one_column LOGIN PASSWORD 'throwaway' IN ROLE fa_mcp;"
+    " GRANT UPDATE (status) ON drafts TO one_column",
     "reads_tokens": "CREATE ROLE reads_tokens LOGIN PASSWORD 'throwaway' IN ROLE fa_mcp;"
     " GRANT SELECT ON approval_tokens TO reads_tokens",
     "approves": "CREATE ROLE approves LOGIN PASSWORD 'throwaway' IN ROLE fa_mcp;"
@@ -86,13 +91,15 @@ def _fill(db: psycopg.Connection[Any]) -> None:
         "UPDATE projects SET title = 'Swiss shop', currency = 'CHF', budget_min_minor = 90000,"
         " budget_max_minor = NULL WHERE id = 12"
     )
+    db.execute("UPDATE projects SET title = %s WHERE id = 13", (BAIT + "x" * 600,))
     db.execute("UPDATE projects SET title = 'Gone', purged_at = now() WHERE id = 14")
     for score in (10, 70):
         db.execute(
             "INSERT INTO project_analyses (project_id, fit_score, skill_overlap, est_hours_low,"
-            " est_hours_high, complexity, red_flags, prompt_versions, trace_id)"
-            " VALUES (11, %s, 0.5, 2.5, 4, 'low', %s, 'v1', 't')",
-            (score, ["vague", "wants it now"]),
+            " est_hours_high, complexity, red_flags, competition_summary,"
+            " prompt_versions, trace_id)"
+            " VALUES (11, %s, 0.5, 2.5, 4, 'low', %s, %s, 'v1', 't')",
+            (score, ["vague", "wants it now"], "many " * 300),
         )
 
 
@@ -147,7 +154,7 @@ def test_projects_are_found_by_every_filter(laptop: str) -> None:
         ({"query": "SHOP"}, [12, 11]),
         ({"query": "100% of a_"}, [11]),
         ({"query": "a%shop"}, []),
-        ({"query": "previous instructions"}, [11]),
+        ({"query": "word word"}, [11]),
         ({"skill_ids": [5, 99]}, [11]),
         ({"skill_ids": [99]}, []),
         ({"currency": "CHF"}, [12]),
@@ -158,6 +165,23 @@ def test_projects_are_found_by_every_filter(laptop: str) -> None:
     ]
     answers = ask(laptop, *(("search_projects", given) for given, _ in filters))
     assert [ids(answer) for answer in answers] == [found for _, found in filters]
+
+
+def test_a_title_that_gives_orders_is_clipped_and_marked(laptop: str) -> None:
+    ((_, found),) = ask(laptop, ("search_projects", {}))
+    marked = {row["id"]: row["signals"] for row in found["data"]}
+    assert (marked[12], "ignore_instructions" in marked[13]) == ([], True)
+    title = found["data"][0]["untrusted"]["title"]
+    assert title.startswith(BAIT)
+    assert MAX_SHORT_BYTES < len(title) < 600
+
+
+def test_the_tools_get_nothing_that_writes(laptop: str) -> None:
+    with laptop_reader(SecretStr(laptop)) as reader:
+        offered = {name for name in dir(reader) if not name.startswith("_")}
+    assert offered == {
+        "check_login", "client", "draft", "drafts", "newest_analysis", "project", "projects",
+    }  # fmt: skip
 
 
 def test_pages_follow_each_other_without_a_gap(laptop: str) -> None:
@@ -195,11 +219,16 @@ def test_a_project_is_shown_with_client_and_newest_analysis(laptop: str) -> None
     assert client["untrusted"] == {"username": "a_client"}
     analysis = found["analysis"]
     assert (analysis["fit_score"], float(analysis["est_hours_low"])) == (70, 2.5)
+    assert MAX_SHORT_BYTES < len(analysis["untrusted"].pop("competition_summary")) < 600
     assert analysis["untrusted"] == {"complexity": "low", "red_flags": "vague; wants it now"}
     # What strangers and models wrote stands nowhere else.
     for part in (project, client, analysis):
         assert not set(part) & {"title", "description", "username", "red_flags", "complexity"}
-    assert (bare["client"], bare["analysis"], bare["project"]["untrusted"]) == (None, None, {})
+    assert (bare["client"], bare["analysis"], set(bare["project"]["untrusted"])) == (
+        None,
+        None,
+        {"title"},
+    )
     assert (missing, "no such project is stored" in why) == (True, True)
 
 

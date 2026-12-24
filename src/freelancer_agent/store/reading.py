@@ -16,19 +16,23 @@ from pydantic import SecretStr
 
 from freelancer_agent.config import ConfigError
 from freelancer_agent.domain.transitions import DraftStatus
-from freelancer_agent.store.connection import connect
-from freelancer_agent.store.repository import Repository
+from freelancer_agent.store.connection import Connection, connect
+from freelancer_agent.store.repository import in_transaction
 
 type Row = dict[str, Any]
 
-# MEMBER also counts a role that the login does not inherit but could switch to. A
-# superuser is a member of every role. The last two find a right given to the login itself.
+# In fa_mcp and nothing more: no attribute (the guards of the database take a CREATEROLE
+# login for the owner), no other role, also none it does not inherit but could switch to
+# (MEMBER counts those), and nothing that it owns or that was given to the login itself.
 _IS_LAPTOP: Final = (
-    "SELECT pg_has_role(current_user, 'fa_mcp', 'MEMBER')"
-    " AND NOT EXISTS (SELECT 1 FROM pg_roles r WHERE r.rolname NOT IN ('fa_mcp', current_user)"
-    "   AND pg_has_role(current_user, r.oid, 'MEMBER'))"
-    " AND NOT has_table_privilege('approval_tokens', 'SELECT, INSERT, UPDATE, DELETE')"
-    " AND NOT has_table_privilege('approvals', 'INSERT, UPDATE, DELETE')"
+    "SELECT pg_has_role(r.oid, 'fa_mcp', 'USAGE')"
+    " AND NOT (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication"
+    "   OR r.rolbypassrls)"
+    " AND NOT EXISTS (SELECT 1 FROM pg_roles o WHERE o.rolname NOT IN ('fa_mcp', r.rolname)"
+    "   AND pg_has_role(r.oid, o.oid, 'MEMBER'))"
+    " AND NOT EXISTS (SELECT 1 FROM pg_shdepend d WHERE d.refclassid = 'pg_authid'::regclass"
+    "   AND d.refobjid = r.oid AND d.classid <> 'pg_database'::regclass)"
+    " AS allowed FROM pg_roles r WHERE r.rolname = current_user"
 )
 _PROJECT: Final = (
     "SELECT p.id, p.title, p.description, p.type, p.budget_min_minor, p.budget_max_minor,"
@@ -54,9 +58,14 @@ def laptop_reader(url: SecretStr) -> Generator[LaptopReader]:
         yield reader
 
 
-class LaptopReader(Repository):
+class LaptopReader:
+    """No ``Repository``, so that the tools are not handed anything that writes."""
+
+    def __init__(self, connection: Connection) -> None:
+        self._db = connection
+
     def check_login(self) -> None:
-        if self._run("check_login", lambda: self._first(_IS_LAPTOP, ())) is not True:
+        if self._rows("check_login", _IS_LAPTOP, ()) != [{"allowed": True}]:
             raise ConfigError("the database login must be the one of fa_mcp and no other")
 
     def projects(  # noqa: PLR0913
@@ -134,4 +143,4 @@ class LaptopReader(Repository):
             with self._db.cursor(row_factory=dict_row) as cursor:
                 return cursor.execute(query, params).fetchall()
 
-        return self._run(operation, read)
+        return in_transaction(self._db, operation, read)
