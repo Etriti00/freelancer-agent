@@ -1,8 +1,9 @@
 """What every adapter does the same way on the wire.
 
 Credentials are checked without echoing them; TCP keepalive keeps a long reply's
-idle connection open; a provider's environment variables are refused when they
-could redirect requests, add headers or log bodies; HTTP failures and transport
+idle connection open; an answer is never unpacked and has a size limit, whatever
+the SDK above would do with it; a provider's environment variables are refused when
+they could redirect requests, add headers or log bodies; HTTP failures and transport
 exceptions map to the error classes the service acts on.
 """
 
@@ -12,13 +13,15 @@ import math
 import os
 import re
 import socket
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterator, Mapping
 
 import httpx2
 
 from freelancer_agent.config import ConfigError
 from freelancer_agent.llm.types import LLMError, PermanentLLMError, TransientLLMError
 
+# Far above any answer that is asked for.
+MAX_ANSWER_BYTES = 8 * 1024 * 1024
 _RETRYABLE_STATUS = frozenset({408, 409, 429})
 _CODE_PART = re.compile(r"^[a-z0-9_]{1,32}$")
 
@@ -64,13 +67,50 @@ def keepalive_options() -> list[tuple[int, int, int | bool]]:
     return options
 
 
+class _Bounded(httpx2.SyncByteStream):
+    """A body as it came, up to ``MAX_ANSWER_BYTES``; a packed one is refused.
+
+    It fails on reading, not before, so a client that only needs the status gets it.
+    """
+
+    def __init__(self, body: httpx2.SyncByteStream, *, packed: bool) -> None:
+        self._body = body
+        self._packed = packed
+
+    def __iter__(self) -> Iterator[bytes]:
+        if self._packed:
+            raise httpx2.DecodingError("a packed answer, although none was asked for")
+        size = 0
+        for chunk in self._body:
+            size += len(chunk)
+            if size > MAX_ANSWER_BYTES:
+                raise httpx2.DecodingError(f"an answer larger than {MAX_ANSWER_BYTES} bytes")
+            yield chunk
+
+    def close(self) -> None:
+        self._body.close()
+
+
+class _BoundedTransport(httpx2.HTTPTransport):
+    def handle_request(self, request: httpx2.Request) -> httpx2.Response:
+        # A small packed answer can unpack to one that fills the memory.
+        request.headers["Accept-Encoding"] = "identity"
+        response = super().handle_request(request)
+        packing = response.headers.get("Content-Encoding", "identity").strip().lower()
+        body = response.stream
+        assert isinstance(body, httpx2.SyncByteStream)  # noqa: S101 (narrows the type)
+        response.stream = _Bounded(body, packed=packing not in ("", "identity"))
+        return response
+
+
 def isolated_transport() -> httpx2.HTTPTransport:
-    """A transport that ignores proxy and certificate variables of the environment.
+    """A transport with bounded answers that ignores the environment's proxy and
+    certificate variables.
 
     It must be passed explicitly: without one, a client mounts proxy transports
     from the environment's proxy variables, whatever its own trust_env says.
     """
-    return httpx2.HTTPTransport(trust_env=False, socket_options=keepalive_options())
+    return _BoundedTransport(trust_env=False, socket_options=keepalive_options())
 
 
 def transport_failure(cause: BaseException | None, *, timed_out: bool) -> TransientLLMError:
