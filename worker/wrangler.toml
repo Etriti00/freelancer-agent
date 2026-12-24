@@ -5,10 +5,17 @@ compatibility_date = "2026-12-17"
 workers_dev = true
 preview_urls = false
 
-# Secrets, set with `wrangler secret put`: GITHUB_TOKEN, OWNER_ID, WEBHOOK_PATH_SECRET,
-# WEBHOOK_SECRET.
+# Set with `wrangler secret put`, see docs/runbook.md. The two ids are no secrets, but this
+# way everything that belongs to one installation is in one place.
 [secrets]
-required = ["GITHUB_TOKEN", "OWNER_ID", "WEBHOOK_PATH_SECRET", "WEBHOOK_SECRET"]
+required = [
+  "GITHUB_APP_CLIENT_ID",
+  "GITHUB_APP_INSTALLATION_ID",
+  "GITHUB_APP_PRIVATE_KEY",
+  "OWNER_ID",
+  "WEBHOOK_PATH_SECRET",
+  "WEBHOOK_SECRET",
+]
 
 [vars]
 GITHUB_REPOSITORY = "Etriti00/freelancer-agent"

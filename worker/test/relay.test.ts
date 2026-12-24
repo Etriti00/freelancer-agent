@@ -11,13 +11,21 @@ const DISPATCH =
 const CHAT = { id: OWNER, type: "private" };
 const FROM = { id: OWNER, is_bot: false, first_name: "Owner" };
 
-/** What GitHub was asked, and what it answers. */
+const TOKENS = "https://api.github.com/app/installations/77/access_tokens";
+
+/** What GitHub was asked, and what it answers: for a token, and to start the workflow. */
+const tokens = vi.fn<typeof fetch>();
 const github = vi.fn<typeof fetch>();
 const logged = vi.spyOn(console, "log");
 
 beforeEach(() => {
   github.mockImplementation(() => Promise.resolve(Response.json({ workflow_run_id: 1 })));
-  vi.stubGlobal("fetch", github);
+  tokens.mockImplementation(() =>
+    Promise.resolve(Response.json({ token: "installation-token" }, { status: 201 })),
+  );
+  vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
+    url === TOKENS ? tokens(url, init) : github(url, init),
+  );
   logged.mockImplementation(() => undefined);
 });
 
@@ -59,6 +67,11 @@ function send(update: unknown, options: Sending = {}): Promise<Response> {
   return exports.default.fetch(new Request(url, { method, headers, body }));
 }
 
+function bytes(base64: string): Uint8Array<ArrayBuffer> {
+  const plain = atob(base64.replaceAll("-", "+").replaceAll("_", "/"));
+  return Uint8Array.from(plain, (char) => char.charCodeAt(0));
+}
+
 /** The one event GitHub got. */
 function dispatched(): unknown {
   expect(github).toHaveBeenCalledOnce();
@@ -76,6 +89,7 @@ function dispatched(): unknown {
 async function expectSilence(response: Response): Promise<void> {
   expect(response.status).toBe(200);
   expect(await response.text()).toBe("");
+  expect(tokens).not.toHaveBeenCalled();
   expect(github).not.toHaveBeenCalled();
 }
 
@@ -137,14 +151,69 @@ describe("the owner", () => {
 });
 
 describe("GitHub", () => {
-  it("is asked with the relay's own token, and no redirect is followed", async () => {
+  it("gives a token that can only start workflows of this repository", async () => {
     await send(tap());
-    const init = github.mock.lastCall?.[1];
-    const headers = new Headers(init?.headers);
-    expect(headers.get("Authorization")).toBe("Bearer test-token");
-    expect(headers.get("User-Agent")).toBe("telegram-relay");
-    expect([init?.method, init?.redirect]).toEqual(["POST", "manual"]);
+    expect(tokens).toHaveBeenCalledOnce();
+    const [asked, started] = [tokens.mock.lastCall?.[1], github.mock.lastCall?.[1]];
+    expect(JSON.parse(asked?.body as string)).toEqual({
+      repositories: ["freelancer-agent"],
+      permissions: { actions: "write" },
+    });
+    expect(new Headers(started?.headers).get("Authorization")).toBe("Bearer installation-token");
+    for (const init of [asked, started]) {
+      expect(new Headers(init?.headers).get("User-Agent")).toBe("telegram-relay");
+      expect([init?.method, init?.redirect]).toEqual(["POST", "manual"]);
+    }
   });
+
+  it("is shown a proof signed with the key of the app, good for two minutes", async () => {
+    const before = Math.floor(Date.now() / 1000);
+    await send(tap());
+    const sent = new Headers(tokens.mock.lastCall?.[1]?.headers).get("Authorization") ?? "";
+    const [header = "", claims = "", signature = ""] = sent.replace("Bearer ", "").split(".");
+    expect(JSON.parse(atob(header))).toEqual({ alg: "RS256", typ: "JWT" });
+    const { iat, exp, iss } = JSON.parse(atob(claims)) as Record<string, number | string>;
+    expect(iss).toBe("Iv1.test");
+    expect(Number(exp) - Number(iat)).toBe(180);
+    expect(Math.abs(Number(iat) + 60 - before)).toBeLessThanOrEqual(2);
+    const algorithm = { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" };
+    const { TEST_PUBLIC_KEY } = env as Env & { TEST_PUBLIC_KEY: string };
+    const key = await crypto.subtle.importKey("spki", bytes(TEST_PUBLIC_KEY), algorithm, false, [
+      "verify",
+    ]);
+    const signed = new TextEncoder().encode(`${header}.${claims}`);
+    expect(signature).toMatch(/^[\w-]+$/);
+    expect(await crypto.subtle.verify(algorithm, key, bytes(signature), signed)).toBe(true);
+  });
+
+  it.each<[string, () => Response]>([
+    ["token_http_401", () => new Response("no", { status: 401 })],
+    ["token_http_302", () => new Response(null, { status: 302, headers: { Location: "/" } })],
+    ["token_missing", () => Response.json({ token: 5 }, { status: 201 })],
+    ["connection", () => new Response("<html>", { status: 201 })],
+  ])("starting nothing without a token: %s", async (code, answer) => {
+    tokens.mockImplementation(() => Promise.resolve(answer()));
+    expect((await send(tap())).status).toBe(500);
+    expect(github).not.toHaveBeenCalled();
+    expect(logged).toHaveBeenLastCalledWith(JSON.stringify({ outcome: "dispatch_failed", code }));
+  });
+
+  it.each(["no key", "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----"])(
+    "is not asked with a key that cannot be read",
+    async (key) => {
+      const request = new Request<unknown, IncomingRequestCfProperties>(URL_OK, {
+        method: "POST",
+        headers: { [HEADER]: "header-secret" },
+        body: JSON.stringify(tap()),
+      });
+      const response = await relay.fetch(request, { ...env, GITHUB_APP_PRIVATE_KEY: key });
+      expect(response.status).toBe(500);
+      expect(tokens).not.toHaveBeenCalled();
+      expect(logged).toHaveBeenLastCalledWith(
+        JSON.stringify({ outcome: "dispatch_failed", code: "private_key" }),
+      );
+    },
+  );
 
   it("may confirm with 204 too", async () => {
     github.mockImplementation(() => Promise.resolve(new Response(null, { status: 204 })));
@@ -172,7 +241,7 @@ describe("GitHub", () => {
     );
   });
 
-  it("is given 8 seconds", async () => {
+  it("is given 8 seconds for both answers together", async () => {
     const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
       expect(ms).toBe(8000);
       return AbortSignal.abort(new DOMException("late", "TimeoutError"));
@@ -182,6 +251,8 @@ describe("GitHub", () => {
       return Promise.resolve(new Response());
     });
     expect((await send(tap())).status).toBe(500);
+    expect(timeout).toHaveBeenCalledOnce();
+    expect(tokens.mock.lastCall?.[1]?.signal).toBe(github.mock.lastCall?.[1]?.signal);
     expect(logged).toHaveBeenLastCalledWith(
       JSON.stringify({ outcome: "dispatch_failed", code: "timeout" }),
     );
@@ -286,19 +357,23 @@ describe("the size limit", () => {
 });
 
 describe("a relay that is not set up", () => {
-  it.each(["WEBHOOK_SECRET", "WEBHOOK_PATH_SECRET", "GITHUB_TOKEN", "OWNER_ID"])(
-    "refuses everything without %s",
-    async (name) => {
-      for (const value of ["", undefined]) {
-        const response = await relay.fetch(
-          new Request(URL_OK, { method: "POST", headers: { [HEADER]: "undefined" } }),
-          { ...env, [name]: value },
-        );
-        expect(response.status).toBe(500);
-      }
-      expect(github).not.toHaveBeenCalled();
-    },
-  );
+  it.each([
+    "WEBHOOK_SECRET",
+    "WEBHOOK_PATH_SECRET",
+    "GITHUB_APP_CLIENT_ID",
+    "GITHUB_APP_INSTALLATION_ID",
+    "GITHUB_APP_PRIVATE_KEY",
+    "OWNER_ID",
+  ])("refuses everything without %s", async (name) => {
+    for (const value of ["", undefined]) {
+      const response = await relay.fetch(new Request(URL_OK, { method: "GET" }), {
+        ...env,
+        [name]: value,
+      });
+      expect(response.status).toBe(500);
+    }
+    expect(github).not.toHaveBeenCalled();
+  });
 });
 
 it("never logs an update, an address or a secret", async () => {

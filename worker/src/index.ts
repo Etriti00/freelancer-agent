@@ -4,10 +4,9 @@
  *
  * Logs hold codes only, never the update, an address or an error text.
  */
-import { relayed, type RelayEvent } from "./event";
+import { relayed } from "./event";
+import { startWorkflow } from "./github";
 
-const WORKFLOW = "telegram-event.yml";
-const DISPATCH_TIMEOUT_MS = 8_000;
 /** Telegram may escape each letter outside ASCII to 6 bytes. */
 export const MAX_BODY_BYTES = 64 * 1024;
 const SECRET_HEADER = "X-Telegram-Bot-Api-Secret-Token";
@@ -19,7 +18,9 @@ export default {
     if (
       !env.WEBHOOK_SECRET ||
       !env.WEBHOOK_PATH_SECRET ||
-      !env.GITHUB_TOKEN ||
+      !env.GITHUB_APP_CLIENT_ID ||
+      !env.GITHUB_APP_INSTALLATION_ID ||
+      !env.GITHUB_APP_PRIVATE_KEY ||
       !(Number.isSafeInteger(ownerId) && ownerId > 0)
     ) {
       log("not_configured");
@@ -32,7 +33,7 @@ export default {
       log("ignored");
       return nothing();
     }
-    const problem = await dispatch(found.event, env);
+    const problem = await startWorkflow(found.event, env);
     if (problem !== null) {
       log("dispatch_failed", problem);
       // No acknowledgement, so that Telegram delivers it again.
@@ -95,31 +96,5 @@ function parsed(body: string): unknown {
     return JSON.parse(body);
   } catch {
     return null;
-  }
-}
-
-/** Starts the workflow; null if GitHub confirmed it, else a short code. */
-async function dispatch(event: RelayEvent, env: Env): Promise<string | null> {
-  const url = `https://api.github.com/repos/${env.GITHUB_REPOSITORY}/actions/workflows/${WORKFLOW}/dispatches`;
-  try {
-    const response = await fetch(url, {
-      method: "POST",
-      headers: {
-        Accept: "application/vnd.github+json",
-        Authorization: `Bearer ${env.GITHUB_TOKEN}`,
-        "Content-Type": "application/json",
-        "User-Agent": "telegram-relay",
-        "X-GitHub-Api-Version": "2026-03-10",
-      },
-      body: JSON.stringify({ ref: "main", inputs: { event: JSON.stringify(event) } }),
-      redirect: "manual",
-      signal: AbortSignal.timeout(DISPATCH_TIMEOUT_MS),
-    });
-    await response.body?.cancel();
-    return response.ok ? null : `http_${response.status.toString()}`;
-  } catch (error) {
-    return error instanceof DOMException && error.name === "TimeoutError"
-      ? "timeout"
-      : "connection";
   }
 }
