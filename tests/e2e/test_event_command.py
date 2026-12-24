@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from freelancer_agent.runner.dispatch import WORKFLOW
+from freelancer_agent.dispatch import WORKFLOW
 from tests.e2e.test_runner_command import RUN_LINK, Inside, config, inside
 from tests.e2e.test_store_decisions import approver_login
 from tests.fixtures.drafts import insert_open_draft

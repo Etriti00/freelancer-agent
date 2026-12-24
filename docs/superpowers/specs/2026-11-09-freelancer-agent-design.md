@@ -165,8 +165,8 @@ freelancer-agent/
 │   ├── store/             # migrations/ (Alembic), repository.py, connection.py, roles.sql
 │   ├── telegram/          # client.py, render.py, tokens.py (mint and consume; imported only by
 │   │                      #   pipeline/cards.py and the decide handler)
-│   ├── runner/            # hourly.py, dispatch.py, __main__.py
-│   ├── mcp_server/        # server.py, tools.py, envelope.py, dispatch.py
+│   ├── runner/            # hourly.py, __main__.py
+│   ├── mcp_server/        # __main__.py, tools.py, envelope.py, proposing.py
 │   └── config.py          # pydantic-settings + validated YAML, keyring fallback
 ├── worker/                # Cloudflare Worker (TypeScript), wrangler.toml, tests
 ├── config/config.yaml

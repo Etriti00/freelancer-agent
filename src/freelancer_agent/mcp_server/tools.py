@@ -1,4 +1,5 @@
-"""The tools. One stores a draft, which waits for the owner; the others only read."""
+"""The tools. Most only read. One stores a draft, which waits for the owner, and one asks
+GitHub to send a bid the owner approved; the job there checks that itself."""
 
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from freelancer_agent.config import AppConfig, ConfigError
+from freelancer_agent.dispatch import DispatchError, WorkflowDispatcher
 from freelancer_agent.domain.content_hash import MAX_PROPOSAL_UNITS
 from freelancer_agent.domain.pricing_policy import MAX_PERIOD_DAYS
 from freelancer_agent.domain.transitions import DraftStatus
@@ -32,6 +34,10 @@ _READS: Final = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 _ADDS: Final = ToolAnnotations(
     read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False
 )
+# A bid on Freelancer cannot be taken back, so Claude Code should ask first.
+_SUBMITS: Final = ToolAnnotations(
+    read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=True
+)
 # What the triggers of the database refuse, by the name of the rule.
 _LIMITS: Final = {
     "draft_laptop_waiting_limit": "5 drafts of this computer already wait for the owner",
@@ -48,7 +54,12 @@ Limit = Annotated[int, Field(ge=1, le=25)]
 Currency = Annotated[str, Field(pattern=r"^[A-Z]{3}$")]
 
 
-def build_server(reader: Open, writer: OpenToWrite, settings: Callable[[], AppConfig]) -> MCPServer:
+def build_server(
+    reader: Open,
+    writer: OpenToWrite,
+    settings: Callable[[], AppConfig],
+    github: Callable[[], WorkflowDispatcher],
+) -> MCPServer:
     server = MCPServer(
         "freelancer-agent",
         instructions=(
@@ -126,9 +137,9 @@ def build_server(reader: Open, writer: OpenToWrite, settings: Callable[[], AppCo
         currency: Currency,
         period_days: Annotated[int, Field(ge=1, le=MAX_PERIOD_DAYS)],
     ) -> Answer:
-        """Store a bid you wrote as a draft. It sends nothing: the owner gets a card in
-        Telegram with the next hourly run and decides there. Amounts are whole cents, for an
-        hourly project per hour. A price outside the owner's limits is refused."""
+        """Store a bid you wrote as a draft. No bid is sent: the owner gets a card in Telegram
+        and decides there. Amounts are whole cents, for an hourly project per hour. A price
+        outside the owner's limits is refused."""
         try:
             config = settings()
             with writer() as db:
@@ -158,7 +169,27 @@ def build_server(reader: Open, writer: OpenToWrite, settings: Callable[[], AppCo
             "status": DraftStatus.AWAITING_APPROVAL.value,
             "expires_at": expires_at.isoformat(),
             "warnings": list(warnings),
+            "card": _ask_for_card(github),
         }
+
+    @server.tool(annotations=_SUBMITS)
+    def submit_approved_draft(draft_id: DraftId) -> Answer:
+        """Ask GitHub to send a bid now that the owner approved in Telegram. Only for one that
+        still waits: an approved bid is normally sent by itself. Look at the draft again after
+        some minutes to see what became of it."""
+        row = _read(reader, lambda db: db.draft(draft_id))
+        if row is None:
+            raise ToolError("no such draft")
+        # Only to give an answer here. The job looks for the approval itself.
+        if row["status"] != DraftStatus.APPROVED or row["kind"] != "bid":
+            raise ToolError(f"refused: this is a {row['kind']} that is {row['status']}")
+        try:
+            github().submit(draft_id)
+        except DispatchError as error:
+            raise ToolError(f"GitHub did not start the job: {error.code}") from None
+        except ConfigError as error:
+            raise ToolError(f"configuration: {error}") from None
+        return {"dispatched": True}
 
     return server
 
@@ -188,6 +219,18 @@ def _read[T](reader: Open, work: Callable[[LaptopReader], T]) -> T:
         raise ToolError(f"the database could not be read: {error}") from None
     except ConfigError as error:
         raise ToolError(f"configuration: {error}") from None
+
+
+def _ask_for_card(github: Callable[[], WorkflowDispatcher]) -> str:
+    """The draft is stored by now, so a failure here is no error of the tool: Claude would
+    try again and be told that the project has a bid."""
+    try:
+        github().send_cards()
+    except DispatchError as error:
+        return f"comes with the next hourly run, since GitHub did not start the job: {error.code}"
+    except ConfigError as error:
+        return f"comes with the next hourly run: {error}"
+    return "is on its way"
 
 
 def _page(rows: list[Row], limit: int, show: Callable[[Row], Answer]) -> Answer:
