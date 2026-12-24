@@ -87,7 +87,8 @@ def test_a_card_that_was_not_sent_is_told_and_left_for_the_next_run(
     alert = world.cards()[-1]["text"]
     assert alert == (
         f"The card of a new draft may be missing: {left['code']}\n"
-        f"The next hourly run in your active hours sends it.\nRun: {RUN_LINK}"
+        "If the draft still waits, the next hourly run in your active hours sends it.\n"
+        f"Run: {RUN_LINK}"
     )
     assert "alerted=true" in config.with_name("github_output").read_text(encoding="utf-8")
     assert inside("send_cards", DRY_RUN="false")[0] == 0
@@ -124,6 +125,31 @@ def test_a_draft_that_was_cancelled_untold_promises_no_card(
     alert = world.cards()[-1]["text"]
     assert alert.startswith("A new draft was cancelled")
     assert "sends it" not in alert
+
+
+def test_a_cancelled_draft_is_told_even_if_the_database_is_lost_after_it(
+    world: World, inside: Inside, draft: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with world.admin.transaction():
+        mcp_draft(Repository(world.admin), world.admin, project_id=7)
+        reset_role(world.admin)
+    # The first draft cannot be offered any more, and its notice is refused.
+    world.admin.execute("UPDATE projects SET currency = 'EUR' WHERE id <> 7")
+    world.telegram.queue("sendMessage", TelegramReply(status=400, body={"ok": False}))
+    mint = Repository.replace_card_tokens
+
+    def cut_first(repo: Repository, *given: Any) -> None:
+        world.cut_connection()
+        mint(repo, *given)
+
+    monkeypatch.setattr(Repository, "replace_card_tokens", cut_first)
+    assert inside("send_cards", DRY_RUN="false")[0] == 1
+    states = dict(world.rows("SELECT id::text, status FROM drafts"))
+    assert states.pop(draft) == "cancelled"
+    assert list(states.values()) == ["awaiting_approval"]
+    alert = world.cards()[-1]["text"]
+    assert alert.startswith("The card of a new draft may be missing: store:")
+    assert "A new draft was cancelled" in alert
 
 
 def test_an_unreachable_database_is_told(world: World, inside: Inside) -> None:

@@ -286,6 +286,7 @@ class CardsService:
         limit: int = MAX_CARDS_PER_PASS,
         *,
         endings: Sequence[tuple[str, StatusNote]] = (),
+        done: list[CardOutcome] | None = None,
     ) -> list[CardOutcome]:
         """Close the cards of the drafts in ``endings``, then send or re render every
         waiting draft that needs a card: those never shown first, then the runner's, then
@@ -296,13 +297,16 @@ class CardsService:
         front of the queue. When Telegram cannot be reached for an ending, nothing
         more is tried: each call would wait for its own retries to run out. A draft
         whose row the database will not give up is reported and the rest go on.
+
+        ``done`` is filled as the pass goes, so it survives a pass that breaks off: a
+        notice that was not delivered is told by nobody else.
         """
         started = self._clock()
 
         def late() -> bool:
             return self._clock() - started > PASS_BUDGET_S
 
-        outcomes: list[CardOutcome] = []
+        outcomes: list[CardOutcome] = [] if done is None else done
         down = False
         for draft_id, note in endings:
             if down or late():
