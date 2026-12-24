@@ -73,8 +73,9 @@ def keepalive_options() -> list[tuple[int, int, int | bool]]:
 class _Bounded(httpx2.SyncByteStream):
     """A body as it came, up to ``MAX_ANSWER_BYTES`` and until ``deadline``.
 
-    A packed or larger one is refused. That of an error is cut off instead, so that
-    its status still decides what happens next.
+    One that is packed, larger or later is refused. That of an error is cut off instead,
+    so that its status still decides what happens next. The deadline is checked when a
+    part arrives, so a body that stalls ends at the timeout of that read.
     """
 
     def __init__(
@@ -87,22 +88,24 @@ class _Bounded(httpx2.SyncByteStream):
 
     def __iter__(self) -> Iterator[bytes]:
         if self._packed:
-            yield from self._stop("a packed answer, although none was asked for")
+            self._refuse(httpx2.DecodingError("a packed answer, although none was asked for"))
             return
         size = 0
         for chunk in self._body:
             size += len(chunk)
             if size > MAX_ANSWER_BYTES:
-                yield from self._stop(f"an answer larger than {MAX_ANSWER_BYTES} bytes")
+                self._refuse(
+                    httpx2.DecodingError(f"an answer larger than {MAX_ANSWER_BYTES} bytes")
+                )
                 return
             if time.monotonic() > self._deadline:
-                raise httpx2.ReadTimeout("the whole answer took too long")
+                self._refuse(httpx2.ReadTimeout("the whole answer took too long"))
+                return
             yield chunk
 
-    def _stop(self, why: str) -> tuple[bytes, ...]:
-        if self._error:
-            return ()
-        raise httpx2.DecodingError(why)
+    def _refuse(self, problem: httpx2.HTTPError) -> None:
+        if not self._error:
+            raise problem
 
     def close(self) -> None:
         self._body.close()
@@ -112,9 +115,9 @@ class _BoundedTransport(httpx2.HTTPTransport):
     def handle_request(self, request: httpx2.Request) -> httpx2.Response:
         # A small packed answer can unpack to one that fills the memory.
         request.headers["Accept-Encoding"] = "identity"
-        # The client's timeout is for each read, so a body that trickles in could last for
-        # ever. Here it also limits the time from this moment to the last part of the body.
-        # Headers that trickle in are left to the time limit of the job.
+        # The client's timeout is for each step, so a body that trickles in could last for
+        # ever. Here it also limits everything from now, connecting included, to the last
+        # part of the body. Headers that trickle in are left to the time limit of the job.
         timeout = cast(dict[str, float | None], request.extensions.get("timeout", {})).get("read")
         deadline = math.inf if timeout is None else time.monotonic() + timeout
         response = super().handle_request(request)

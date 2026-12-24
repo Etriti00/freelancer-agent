@@ -86,6 +86,19 @@ def test_an_answer_that_trickles_in_ends_at_the_timeout(
     assert (failure.value.code, failure.value.maybe_billed) == ("timeout", True)
 
 
+@pytest.mark.parametrize("provider", ["openai", "anthropic", "gemini"])
+def test_an_error_that_trickles_in_keeps_its_status(
+    request: pytest.FixtureRequest, provider: str
+) -> None:
+    stub: StubLLM = request.getfixturevalue(f"{provider}_stub")
+    stub.reply(MODEL, Reply(400, raw=b" " * 1600, chunk_delay_s=0.05))
+    started = time.monotonic()
+    with pytest.raises(LLMError) as failure:
+        ask(stub, provider, timeout_s=0.5)
+    assert time.monotonic() - started < 2.5
+    assert (failure.value.code, failure.value.maybe_billed) == ("http_400", False)
+
+
 def test_an_endless_answer_is_cut_off(
     openai_stub: StubLLM, monkeypatch: pytest.MonkeyPatch
 ) -> None:
