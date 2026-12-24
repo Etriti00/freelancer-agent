@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 from pydantic import SecretStr
+from requests.utils import default_user_agent
 
 from freelancer_agent.config import ConfigError
 from freelancer_agent.domain.selection import SkipReason, prefilter
@@ -215,6 +216,7 @@ class TestFailures:
         freelancer_stub.reply(SELF, Reply(body=body, headers={"Content-Encoding": "gzip"}))
         assert client(freelancer_stub, Sleeps()).get_self().id == 76352507
         assert "gzip" in freelancer_stub.requests[0].headers["Accept-Encoding"]
+        assert freelancer_stub.requests[0].headers["User-Agent"] == default_user_agent()
 
     def test_a_slow_gzip_header_cannot_outlast_the_deadline(
         self, freelancer_stub: StubFreelancer
