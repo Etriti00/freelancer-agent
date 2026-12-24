@@ -45,6 +45,8 @@ class Reason(StrEnum):
     # The stored draft cannot be shown honestly (a hash, price, currency or text
     # that submit would refuse), so it is never offered for approval.
     CARD_REFUSED = "card_refused"
+    # A draft of a reply, which is never shown to the owner.
+    REPLY_NOT_SUPPORTED = "reply_not_supported"
     PRICE_POLICY = "price_policy"
     # The stored revision no longer hashes to what the owner approved: no POST.
     APPROVAL_MISMATCH = "approval_mismatch"
@@ -69,7 +71,7 @@ ALLOWED: dict[tuple[DraftStatus, DraftStatus], frozenset[Reason]] = {
     (_S.AWAITING_APPROVAL, _S.REJECTED): frozenset({_R.OWNER_REJECTED}),
     (_S.AWAITING_APPROVAL, _S.EXPIRED): frozenset({_R.DRAFT_TTL}),
     (_S.AWAITING_APPROVAL, _S.CANCELLED): frozenset(
-        {_R.PROJECT_CLOSED, _R.BID_EXISTS, _R.CARD_REFUSED}
+        {_R.PROJECT_CLOSED, _R.BID_EXISTS, _R.CARD_REFUSED, _R.REPLY_NOT_SUPPORTED}
     ),
     (_S.APPROVED, _S.SUBMITTING): frozenset({_R.CLAIMED}),
     (_S.APPROVED, _S.CANCELLED): frozenset({_R.PROJECT_CLOSED, _R.APPROVAL_EXPIRED}),
