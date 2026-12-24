@@ -640,6 +640,25 @@ class TestTwoJobsDrawOneCard:
         assert button_hashes(telegram_stub.calls[-1].body) == usable_hashes(db, draft_id)
         assert repo.drafts_needing_cards(5) == []
 
+    def test_a_pass_draws_a_card_again_that_another_job_overtook(
+        self,
+        repo: Repository,
+        db: Conn,
+        telegram_stub: StubTelegram,
+        sleeps: Sleeps,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cards, draft_id = service(repo, telegram_stub, sleeps), new_draft(repo)
+        rivals: list[CardOutcome] = []
+        self.overlap(repo, db, monkeypatch, lambda: rivals.append(cards.show(draft_id)))
+        assert [one.result for one in cards.show_pending()] == [CardResult.RERENDERED]
+        assert [one.result for one in rivals] == [CardResult.SENT]
+        # The card of the other job is the one that works in the end.
+        methods = [call.method for call in telegram_stub.calls]
+        assert methods == ["sendMessage", "sendMessage", "editMessageText"]
+        assert button_hashes(telegram_stub.calls[-1].body) == usable_hashes(db, draft_id) != set()
+        assert repo.drafts_needing_cards(5) == []
+
     def test_a_run_that_fails_to_send_leaves_no_card_recorded(
         self,
         repo: Repository,

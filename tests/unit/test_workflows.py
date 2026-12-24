@@ -197,10 +197,10 @@ def test_the_owner_can_still_be_told_after_any_step_was_killed(
     one = jobs(workflow)[name]
     installed, bare = one["steps"][-2:]
     assert installed is step(one, "failed")
-    assert installed["env"] == {
-        "FAILED_COMMAND": command,
-        **{secret: f"${{{{ secrets.{secret} }}}}" for secret in TELL},
-    }
+    # Nothing else: neither needs it, and no other test looks at these two steps.
+    assert bare["env"] == {secret: f"${{{{ secrets.{secret} }}}}" for secret in TELL}
+    assert installed["env"] == {"FAILED_COMMAND": command, **bare["env"]}
+    assert "env" not in yaml.safe_load(text_of(workflow))  # Every step would inherit it.
     ended = "(failure() || cancelled()) && steps.install.outcome"
     assert installed["if"] == f"{ended} == 'success' && steps.run.outputs.alerted != 'true'"
     assert bare["if"] == f"{ended} != 'success'"

@@ -43,7 +43,12 @@ _NOT_ALLOWED: Final = "drafting_not_allowed"
 # Good runs that never find anything can mean that the search itself went stale.
 STALLED_AFTER: Final = timedelta(hours=48)
 _NOT_SHOWN: Final = frozenset(
-    {CardResult.SEND_FAILED, CardResult.SEND_UNKNOWN, CardResult.STORE_FAILED}
+    {
+        CardResult.SEND_FAILED,
+        CardResult.SEND_UNKNOWN,
+        CardResult.STORE_FAILED,
+        CardResult.STALE,
+    }
 )
 _PACKAGE: Final = Path(__file__).parents[1]
 
