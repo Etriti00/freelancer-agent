@@ -7,7 +7,7 @@ or a model, so an alert cannot carry anything hostile.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
@@ -163,13 +163,25 @@ def submit_failed_alert(code: str, run_url: str | None) -> Card:
     )
 
 
-def cards_failed_alert(code: str, run_url: str | None) -> Card:
-    """The cards of new drafts were not all sent."""
-    if not _CODE.fullmatch(code):
+def cards_failed_alert(codes: Collection[str], run_url: str | None) -> Card:
+    """What went wrong with the cards of new drafts, by the codes of the faults."""
+    if not codes or not all(_CODE.fullmatch(code) for code in codes):
         raise ValueError("a failure must be a short code")
-    return _with_link(
-        f"The card of a new draft may be missing: {code}\nThe next hourly run sends it.", run_url
-    )
+    # Nobody repeats the message about a draft that was cancelled, and no card follows.
+    untold = [code for code in codes if code.startswith("notice:")]
+    missing = [code for code in codes if code not in untold]
+    lines: list[str] = []
+    if missing:
+        lines.append(
+            f"The card of a new draft may be missing: {missing[0]}\n"
+            "The next hourly run in your active hours sends it."
+        )
+    if untold:
+        lines.append(
+            "A new draft was cancelled, since it cannot be offered for approval, and the"
+            f" message about it was not sent: {untold[0]}\nNothing was submitted."
+        )
+    return _with_link("\n".join(lines), run_url)
 
 
 def no_such_submit_alert(run_url: str | None) -> Card:
