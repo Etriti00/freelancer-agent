@@ -26,8 +26,7 @@ jobs:
     # Above the limits of all steps together, so that the last ones can still run.
     timeout-minutes: 20
     permissions:
-      contents: read
-      actions: write # To start the submits that waited, after /resume.
+      contents: read # Starting submits after /resume needs more; that comes with their workflow.
     outputs:
       draft_id: ${{ steps.run.outputs.draft_id }}
     env:

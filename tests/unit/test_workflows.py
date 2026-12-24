@@ -4,6 +4,7 @@ notice a wrong name before the first scheduled run."""
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 from datetime import datetime
@@ -95,8 +96,12 @@ def test_the_event_is_put_nowhere_that_is_printed() -> None:
     assert list(workflow[True]) == ["workflow_dispatch"]  # YAML reads the key "on" as true.
     assert list(workflow[True]["workflow_dispatch"]["inputs"]) == ["event"]
     assert "run-name" not in workflow
-    for reads_it in ("inputs.", "github.event", "toJSON", "fromJSON"):
-        assert reads_it not in text_of(EVENT)
+    # Every expression, since there are many ways to write one that holds the event.
+    allowed = re.compile(
+        r"\$\{\{ (?:(?:secrets|vars)\.[A-Z_]+|github\.token"
+        r"|steps\.run\.outputs\.draft_id|needs\.decide\.outputs\.draft_id) \}\}"
+    )
+    assert "${{" not in allowed.sub("", text_of(EVENT))
     for one in jobs(EVENT).values():
         assert all("${{" not in s.get("run", "") + s.get("name", "") for s in one["steps"])
 
@@ -112,12 +117,8 @@ def test_only_main_reaches_the_secrets_and_only_the_switch_starts_a_submit() -> 
 
 def test_every_job_may_do_only_what_it_needs() -> None:
     assert {yaml.safe_load(text_of(w))["permissions"] == {} for w in ("hourly", EVENT)} == {True}
-    read = {"contents": "read"}
-    assert [jobs(w)[name]["permissions"] for w, name, *_ in SECRET_JOBS] == [
-        read,
-        read | {"actions": "write"},
-        read,
-    ]
+    for workflow, name, *_ in SECRET_JOBS:
+        assert jobs(workflow)[name]["permissions"] == {"contents": "read"}
 
 
 def test_no_event_of_the_owner_and_no_submit_is_ever_replaced_by_a_newer_one() -> None:
