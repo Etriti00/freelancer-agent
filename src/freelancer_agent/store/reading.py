@@ -21,10 +21,14 @@ from freelancer_agent.store.repository import Repository
 
 type Row = dict[str, Any]
 
-# The runner, decide and the owner can make buttons; maintenance is no member of fa_mcp.
+# MEMBER also counts a role that the login does not inherit but could switch to. A
+# superuser is a member of every role. The last two find a right given to the login itself.
 _IS_LAPTOP: Final = (
     "SELECT pg_has_role(current_user, 'fa_mcp', 'MEMBER')"
-    " AND NOT has_table_privilege('approval_tokens', 'INSERT')"
+    " AND NOT EXISTS (SELECT 1 FROM pg_roles r WHERE r.rolname NOT IN ('fa_mcp', current_user)"
+    "   AND pg_has_role(current_user, r.oid, 'MEMBER'))"
+    " AND NOT has_table_privilege('approval_tokens', 'SELECT, INSERT, UPDATE, DELETE')"
+    " AND NOT has_table_privilege('approvals', 'INSERT, UPDATE, DELETE')"
 )
 _PROJECT: Final = (
     "SELECT p.id, p.title, p.description, p.type, p.budget_min_minor, p.budget_max_minor,"
@@ -52,7 +56,7 @@ def laptop_reader(url: SecretStr) -> Generator[LaptopReader]:
 
 class LaptopReader(Repository):
     def check_login(self) -> None:
-        if self._first(_IS_LAPTOP, ()) is not True:
+        if self._run("check_login", lambda: self._first(_IS_LAPTOP, ())) is not True:
             raise ConfigError("the database login must be the one of fa_mcp and no other")
 
     def projects(  # noqa: PLR0913
