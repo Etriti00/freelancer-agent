@@ -40,6 +40,10 @@ OTHER_LOGINS: dict[str, LiteralString] = {
     "creates_roles": "CREATE ROLE creates_roles LOGIN CREATEROLE PASSWORD 'throwaway'"
     " IN ROLE fa_mcp",
     "bypasses": "CREATE ROLE bypasses LOGIN BYPASSRLS PASSWORD 'throwaway' IN ROLE fa_mcp",
+    "passes_on": "CREATE ROLE passes_on LOGIN PASSWORD 'throwaway';"
+    " GRANT fa_mcp TO passes_on WITH ADMIN OPTION",
+    "owns_another": "CREATE ROLE owns_another LOGIN PASSWORD 'throwaway' IN ROLE fa_mcp;"
+    " ALTER DATABASE postgres OWNER TO owns_another",
     "makes_schemas": "CREATE ROLE makes_schemas LOGIN PASSWORD 'throwaway' IN ROLE fa_mcp;"
     " GRANT CREATE ON DATABASE app TO makes_schemas",
     "one_column": "CREATE ROLE one_column LOGIN PASSWORD 'throwaway' IN ROLE fa_mcp;"
