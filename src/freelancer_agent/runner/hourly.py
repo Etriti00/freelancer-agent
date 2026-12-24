@@ -160,7 +160,7 @@ def _steps(
         submits_allowed=submits_allowed and not parts.cards.dry_run,
         done=progress.settled,
     )
-    _note_cards(progress, progress.settled.cards)
+    progress.faults.update(card_faults(progress.settled.cards))
 
     progress.stage = "allowance"
     allowance = _allowance(parts, progress, now)
@@ -201,7 +201,7 @@ def _steps(
 
     progress.stage = "cards"
     if progress.proposed.created:
-        _note_cards(progress, parts.cards.show_pending())
+        progress.faults.update(card_faults(parts.cards.show_pending()))
 
     # After the cards, which must not wait for what is only looked up for an alert.
     progress.stage = "look_back"
@@ -267,12 +267,15 @@ def _allowance(parts: HourlyParts, progress: _Progress, now: datetime) -> BidAll
     return BidAllowance(0, frozenset())
 
 
-def _note_cards(progress: _Progress, outcomes: Iterable[CardOutcome]) -> None:
+def card_faults(outcomes: Iterable[CardOutcome]) -> Counter[str]:
+    """What the cards left for the next run, as codes with how often each came."""
+    faults: Counter[str] = Counter()
     for outcome in outcomes:
         if outcome.result in _NOT_SHOWN:
-            progress.faults[f"card:{outcome.result}:{outcome.detail or 'unknown'}"] += 1
+            faults[f"card:{outcome.result}:{outcome.detail or 'unknown'}"] += 1
         if outcome.notice_error is not None:
-            progress.faults[f"notice:{outcome.notice_error}"] += 1
+            faults[f"notice:{outcome.notice_error}"] += 1
+    return faults
 
 
 def _code(error: Exception, progress: _Progress) -> str:

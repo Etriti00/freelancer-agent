@@ -12,6 +12,7 @@ from freelancer_agent.telegram.alerts import (
     MAX_PROJECTS,
     RunReport,
     SubmitNews,
+    cards_failed_alert,
     event_alert,
     rejected_actor_alert,
     run_alert,
@@ -241,6 +242,8 @@ def test_submit_alerts_take_only_short_codes(code: str) -> None:
         submit_alert(5, SubmitNews.REFUSED, URL, answer=code)
     with pytest.raises(ValueError, match="short code"):
         submit_failed_alert(code, URL)
+    with pytest.raises(ValueError, match="short code"):
+        cards_failed_alert(code, URL)
 
 
 def test_a_submit_that_broke_off_says_nobody_knows() -> None:

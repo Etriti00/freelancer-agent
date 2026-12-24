@@ -281,6 +281,7 @@ def test_the_second_command_fails_when_the_owner_could_not_be_told(
     [
         ("telegram_event", "A tap or message was not finished: run_died\n"),
         ("submit", "An approved bid may or may not have been sent: run_died\n"),
+        ("send_cards", "The card of a new draft may be missing: run_died\n"),
     ],
 )
 def test_the_second_command_says_what_was_broken_off(

@@ -10,6 +10,9 @@ switch off, so that no decision is lost, but it starts no submit then.
 
 ``submit`` places the bid of one approved draft, and only with every switch on.
 
+``send_cards`` shows the owner the drafts that have no working card yet, for example one
+made on the owner's computer, which cannot reach Telegram itself.
+
 Each command is one short process; its end releases the HTTP clients that have no
 ``close`` of their own.
 """
@@ -21,6 +24,7 @@ import logging
 import os
 import re
 import sys
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from datetime import UTC, datetime, timedelta
@@ -46,6 +50,7 @@ from freelancer_agent.runner.heartbeat import Heartbeat
 from freelancer_agent.runner.hourly import (
     OK,
     HourlyParts,
+    card_faults,
     error_code,
     gate_closed,
     note_told,
@@ -60,6 +65,7 @@ from freelancer_agent.store.submits import SubmitRepository
 from freelancer_agent.telegram.alerts import (
     ACTOR,
     RunReport,
+    cards_failed_alert,
     event_alert,
     rejected_actor_alert,
     run_alert,
@@ -216,6 +222,8 @@ def failed(env: Mapping[str, str]) -> int:
             alert = event_alert(_DIED, contact.run_url)
         case "submit":
             alert = submit_failed_alert(_DIED, contact.run_url)
+        case "send_cards":
+            alert = cards_failed_alert(_DIED, contact.run_url)
         case _:
             raise ConfigError("FAILED_COMMAND must name the command that failed")
     return SUCCESS if alert is None or _send(env, _telegram(contact), alert) else FAILURE
@@ -351,6 +359,45 @@ def _submit(
             config,
             clock=lambda: datetime.now(UTC),
         ).submit(draft_id)
+
+
+def send_cards(env: Mapping[str, str]) -> int:
+    """Send the cards that are missing now, and not only with the next hourly run.
+
+    Anybody who can start the workflow may ask for it: a card that works already is left
+    alone, and what is shown comes from the database alone. The active hours do not count,
+    since the owner is there and has just asked for a draft.
+    """
+    if not _switch(env, "AGENT_ENABLED", default=False):
+        log(_LOG, "nothing_to_do", reason="agent_disabled")
+        return SUCCESS
+    contact = Contact.read(env)
+    dry_run = _switch(env, "DRY_RUN", default=True)
+    _check_output(env)
+    telegram = _telegram(contact)
+    config = load_config(Path(env.get("FA_CONFIG") or "config/config.yaml"))
+    links = tuple(AllowedLink.parse(spec) for spec in config.profile.allowed_links)
+    try:
+        with connect(require_secret("database_url")) as connection:
+            repo = Repository(connection)
+            if repo.runtime_state().paused:
+                log(_LOG, "nothing_to_do", reason="paused")
+                return SUCCESS
+            outcomes = CardsService(repo, telegram, links, dry_run=dry_run).show_pending()
+    except ConfigError:
+        raise
+    except Exception as error:
+        faults = Counter([error_code(error)])
+    else:
+        faults = card_faults(outcomes)
+        log(_LOG, "cards_finished", times=len(outcomes))
+    for code, times in faults.items():
+        log(_LOG, "left_for_next_run", code=code, times=times)
+    if not faults:
+        return SUCCESS
+    # One message is enough: the log has the rest, and the next run tries all of them.
+    _send(env, telegram, cards_failed_alert(next(iter(faults)), contact.run_url))
+    return FAILURE
 
 
 def _sent_event(env: Mapping[str, str]) -> str:
@@ -497,6 +544,7 @@ COMMANDS: Final[Mapping[str, Callable[[Mapping[str, str]], int]]] = {
     "failed": failed,
     "telegram_event": telegram_event,
     "submit": submit,
+    "send_cards": send_cards,
 }
 
 

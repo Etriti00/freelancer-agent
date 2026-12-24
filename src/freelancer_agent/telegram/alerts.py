@@ -163,6 +163,15 @@ def submit_failed_alert(code: str, run_url: str | None) -> Card:
     )
 
 
+def cards_failed_alert(code: str, run_url: str | None) -> Card:
+    """The cards of new drafts were not all sent."""
+    if not _CODE.fullmatch(code):
+        raise ValueError("a failure must be a short code")
+    return _with_link(
+        f"The card of a new draft may be missing: {code}\nThe next hourly run sends it.", run_url
+    )
+
+
 def rejected_actor_alert(actor: str, run_url: str | None) -> Card:
     """Somebody else than the Worker started the decide job. Nothing was done."""
     known = actor if ACTOR.fullmatch(actor) else "an unknown account"
