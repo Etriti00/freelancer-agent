@@ -329,6 +329,31 @@ RIGHTS: LiteralString = (
 )
 
 
+def test_the_laptop_may_count_its_calls_from_0005_and_going_back_keeps_them() -> None:
+    # On a server of its own: one that went back before may already lack a right.
+    container, server = start_neon_like()
+    try:
+        upgrade(server.owner_url, "0004")
+        with psycopg.connect(server.superuser_url, autocommit=True) as db:
+            before = set(db.execute(RIGHTS))
+            upgrade(server.owner_url, "0005")
+            after = set(db.execute(RIGHTS))
+            assert before < after
+            assert {(table, *rest) for table, _, *rest in after - before} == {
+                ("llm_calls", "fa_mcp", "SELECT", False),
+                ("llm_calls", "fa_mcp", "INSERT", False),
+            }
+            with db.transaction():
+                as_role(db, "fa_mcp")
+                assert db.execute("SELECT current_user").fetchone() == ("fa_mcp",)
+                Repository(db).record_llm_call(TestModelCosts.call(5))
+            downgrade(server.owner_url, "0004")
+            assert set(db.execute(RIGHTS)) == before
+            assert db.execute("SELECT count(*) FROM llm_calls").fetchone() == (1,)
+    finally:
+        container.stop()
+
+
 class TestMigration:
     @pytest.fixture(autouse=True)
     def _back_at_the_newest(self, server: DatabaseUrls) -> Iterator[None]:
@@ -355,29 +380,6 @@ class TestMigration:
             assert db.execute(GUARDS).fetchone() == before
             upgrade(server.owner_url)
             assert db.execute(GUARDS).fetchone() == after
-
-    def test_the_laptop_may_count_its_calls_from_0005_and_going_back_keeps_them(
-        self, server: DatabaseUrls
-    ) -> None:
-        # From 0003, so that nothing 0005 did before can hide in what is compared.
-        upgrade(server.owner_url)
-        downgrade(server.owner_url, "0003")
-        upgrade(server.owner_url, "0004")
-        with psycopg.connect(server.superuser_url, autocommit=True) as db:
-            before = set(db.execute(RIGHTS))
-            upgrade(server.owner_url, "0005")
-            added = set(db.execute(RIGHTS)) - before
-            assert {(table, *rest) for table, _, *rest in added} == {
-                ("llm_calls", "fa_mcp", "SELECT", False),
-                ("llm_calls", "fa_mcp", "INSERT", False),
-            }
-            with db.transaction():
-                as_role(db, "fa_mcp")
-                assert db.execute("SELECT current_user").fetchone() == ("fa_mcp",)
-                Repository(db).record_llm_call(TestModelCosts.call(5))
-            downgrade(server.owner_url, "0004")
-            assert set(db.execute(RIGHTS)) == before
-            assert db.execute("SELECT count(*) FROM llm_calls").fetchone() == (1,)
 
     def test_it_refuses_a_claimed_draft_without_a_claim_time(self, server: DatabaseUrls) -> None:
         downgrade(server.owner_url, "0003")
