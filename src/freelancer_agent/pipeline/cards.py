@@ -18,8 +18,8 @@ A card is rebuilt from the database alone, so the hourly run, the command
    here on leaves the draft for reconcile;
 3. edits that card in place, or sends a new one when there was none or
    Telegram can no longer edit it, and records the message for the revision,
-   unless another job drew the card meanwhile: then every button ends, and the
-   next reconcile draws it again.
+   unless another job drew the card meanwhile: then every button ends, and a pass
+   draws it once more. If that is overtaken as well, the next pass has to.
 
 ``redraw`` is the same for decide, after the owner's edit: it only edits the card
 the draft has, and it leaves a draft that cannot be shown to the next pass.
@@ -311,8 +311,14 @@ class CardsService:
         for draft_id in self._repo.drafts_needing_cards(limit):
             if self._clock() - started > PASS_BUDGET_S:
                 break
-            outcomes.append(self._alone(draft_id, partial(self.show, draft_id)))
+            outcomes.append(self._alone(draft_id, partial(self._show_again, draft_id)))
         return outcomes
+
+    def _show_again(self, draft_id: str) -> CardOutcome:
+        """``show``, and once more if another job drew the card meanwhile, which leaves
+        neither card with a working button."""
+        outcome = self.show(draft_id)
+        return self.show(draft_id) if outcome.result is CardResult.STALE else outcome
 
     @staticmethod
     def _alone(draft_id: str, step: Callable[[], CardOutcome]) -> CardOutcome:
