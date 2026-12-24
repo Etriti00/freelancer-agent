@@ -116,7 +116,7 @@ class Reconciler:
         if submits_allowed:
             self._dispatch(done)
         endings = [(m.draft_id, _NOTES[m.reason]) for m in done.moved if m.reason in _NOTES]
-        done.cards = self._cards.show_pending(endings=endings)
+        self._cards.show_pending(endings=endings, done=done.cards)
         return done
 
     def _open(self, *statuses: DraftStatus) -> list[OpenDraft]:

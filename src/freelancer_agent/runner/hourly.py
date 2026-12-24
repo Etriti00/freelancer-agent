@@ -82,11 +82,14 @@ class _Progress:
     no_drafts: bool = False
     allowance_unknown: bool = False
     token_refused: bool = False
+    # The cards of the drafts of this run.
+    cards: list[CardOutcome] = field(default_factory=list[CardOutcome])
     # What the other steps left for the next run.
     faults: Counter[str] = field(default_factory=Counter[str])
 
     def all_faults(self) -> Counter[str]:
-        return self.faults + Counter(self.settled.faults) + self.proposed.faults
+        shown = card_faults([*self.settled.cards, *self.cards])
+        return self.faults + shown + Counter(self.settled.faults) + self.proposed.faults
 
 
 def gate_closed(repo: Repository, config: AppConfig, now: datetime) -> str | None:
@@ -165,7 +168,6 @@ def _steps(
         submits_allowed=submits_allowed and not parts.cards.dry_run,
         done=progress.settled,
     )
-    progress.faults.update(card_faults(progress.settled.cards))
 
     progress.stage = "allowance"
     allowance = _allowance(parts, progress, now)
@@ -206,7 +208,7 @@ def _steps(
 
     progress.stage = "cards"
     if progress.proposed.created:
-        progress.faults.update(card_faults(parts.cards.show_pending()))
+        parts.cards.show_pending(done=progress.cards)
 
     # After the cards, which must not wait for what is only looked up for an alert.
     progress.stage = "look_back"

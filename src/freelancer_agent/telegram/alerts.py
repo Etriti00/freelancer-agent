@@ -174,7 +174,7 @@ def cards_failed_alert(codes: Collection[str], run_url: str | None) -> Card:
     if missing:
         lines.append(
             f"The card of a new draft may be missing: {missing[0]}\n"
-            "The next hourly run in your active hours sends it."
+            "If the draft still waits, the next hourly run in your active hours sends it."
         )
     if untold:
         lines.append(

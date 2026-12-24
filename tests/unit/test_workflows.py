@@ -219,7 +219,7 @@ def test_the_owner_can_still_be_told_after_any_step_was_killed(
             LATER,
             "send_cards",
             "The card of a new draft may be missing: setup."
-            " The next hourly run in your active hours sends it.",
+            " If the draft still waits, the next hourly run in your active hours sends it.",
         ),
     ],
     ids=["hourly", "decide", "submit", "send_cards"],
