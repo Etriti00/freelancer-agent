@@ -54,7 +54,7 @@ class StatusNote(StrEnum):
     REFUSED = "Freelancer refused the bid"
     UNCONFIRMED = "Maybe sent, checked again soon. Do not bid again"
     NOT_SENT_YET = "Not sent yet, will try again soon"
-    CAPS_REACHED = "Daily limit reached, will try again tomorrow"
+    CAPS_REACHED = "Daily limit reached, not sent yet, may expire"
     PAUSED = "Paused, not sent yet. Resume to send it"
 
 
