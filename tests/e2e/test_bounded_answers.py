@@ -48,6 +48,8 @@ def test_a_packed_answer_is_never_unpacked(
     request: pytest.FixtureRequest, provider: str, status: int, code: str
 ) -> None:
     stub: StubLLM = request.getfixturevalue(f"{provider}_stub")
+    with pytest.raises(LLMError):
+        ask(stub, provider)  # The first call loads the package, which is no answer.
     stub.reply(MODEL, Reply(status, raw=FLOOD.raw, headers=FLOOD.headers))
     tracemalloc.start()
     try:
@@ -56,9 +58,9 @@ def test_a_packed_answer_is_never_unpacked(
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
-    assert peak < 20_000_000
+    assert peak < 2_000_000
     assert failure.value.code == code
-    (sent,) = stub.requests
+    _, sent = stub.requests
     assert sent.headers["accept-encoding"] == "identity"
 
 
