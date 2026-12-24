@@ -15,9 +15,10 @@ from freelancer_agent.freelancer.bids import BidSender
 from freelancer_agent.freelancer.client import FreelancerClient
 from freelancer_agent.freelancer.schemas import Project
 from freelancer_agent.pipeline.cards import CardsService
-from freelancer_agent.pipeline.submit import Lost, Submitted, Submitter
+from freelancer_agent.pipeline.submit import Lost, Submitted, Submitter, submit_news
 from freelancer_agent.store import submits
 from freelancer_agent.store.submits import ClaimRefusal, SubmitRepository
+from freelancer_agent.telegram.alerts import SubmitNews
 from freelancer_agent.telegram.client import TelegramClient
 from freelancer_agent.telegram.render import StatusNote
 from tests.e2e.test_pipeline_reconcile import BIDS, SELF, bid, give_card, project_path, status
@@ -214,7 +215,9 @@ def test_a_bid_that_is_not_what_was_approved_is_cancelled(
     forged = insert_open_draft(db, 1, "approved", honest=False)
     as_role(db, "fa_drafter")
     done = submitter.submit(forged)
-    assert done == Submitted(R.APPROVAL_MISMATCH, 1, card_problem="no_card")
+    says = StatusNote.APPROVAL_MISMATCH
+    assert done == Submitted(R.APPROVAL_MISMATCH, 1, card_problem="no_card", unshown=says)
+    assert submit_news(done) is SubmitNews.MISMATCH
     assert status(db, forged) == "cancelled"
     assert freelancer_stub.requests == []
 
@@ -372,18 +375,24 @@ def test_the_daily_limit_makes_a_bid_wait(  # noqa: PLR0913, PLR0917
 
 
 @pytest.mark.parametrize(
-    ("path", "reply", "fault"),
+    ("path", "reply", "fault", "news"),
     [
-        (SELF, Reply(401), "preflight:401"),
-        (SELF, Reply(503), "preflight:503"),
+        (SELF, Reply(401), "account:401", SubmitNews.NO_ACCESS),
+        (SELF, Reply(403), "account:403", SubmitNews.NO_ACCESS),
+        (BIDS, Reply(403), "account:403", SubmitNews.NO_ACCESS),
+        (project_path(1), Reply(401), "preflight:401", SubmitNews.NO_ACCESS),
+        # About the project alone: no reason to replace the token.
+        (project_path(1), Reply(403), "preflight:403", SubmitNews.PROJECT_UNREAD),
+        (SELF, Reply(503), "account:503", None),
         (
             SELF,
             Reply(body={"status": "success", "result": {"id": OWNER, "username": "o"}}),
             "preflight:allowance_unknown",
+            None,
         ),
-        (BIDS, Reply(500), "preflight:500"),
-        (project_path(1), Reply(404), "preflight:404"),
-        (project_path(1), Reply(body="<html>"), "preflight:bad_answer"),
+        (BIDS, Reply(500), "account:500", None),
+        (project_path(1), Reply(404), "preflight:404", SubmitNews.PROJECT_UNREAD),
+        (project_path(1), Reply(body="<html>"), "preflight:bad_answer", None),
     ],
 )
 def test_what_cannot_be_checked_is_not_sent(  # noqa: PLR0913, PLR0917
@@ -395,9 +404,12 @@ def test_what_cannot_be_checked_is_not_sent(  # noqa: PLR0913, PLR0917
     path: str,
     reply: Reply,
     fault: str,
+    news: SubmitNews | None,
 ) -> None:
     freelancer_stub.reply(path, reply)
-    assert submitter.submit(draft) == Submitted(R.PREFLIGHT_TRANSIENT, 1, faults=(fault,))
+    done = submitter.submit(draft)
+    assert done == Submitted(R.PREFLIGHT_TRANSIENT, 1, faults=(fault,))
+    assert submit_news(done) is news
     assert note(telegram_stub) == StatusNote.NOT_SENT_YET.value
     assert released(db, draft, freelancer_stub)
 
@@ -480,7 +492,10 @@ def test_a_job_that_lost_its_claim_does_nothing_more(  # noqa: PLR0913, PLR0917
         db.execute("UPDATE drafts SET status = 'submit_unknown'")
 
     reader.meanwhile = judged_by_the_hourly_run
-    assert submitter.submit(draft) == Submitted(Lost.CLAIM_LOST, 1, faults=("not_sent",))
+    done = submitter.submit(draft)
+    assert done == Submitted(Lost.CLAIM_LOST, 1, faults=("not_sent",))
+    assert done.not_saved
+    assert submit_news(done) is SubmitNews.NOT_SAVED
     assert (status(db, draft), posts(freelancer_stub)) == ("submit_unknown", 0)
     assert telegram_stub.calls == []
 
@@ -491,7 +506,7 @@ def test_a_placed_bid_stands_when_its_card_cannot_be_changed(
     telegram_stub.queue("editMessageText", api_error(400, "message to edit not found"))
     done = submitter.submit(draft)
     assert (done.outcome, status(db, draft)) == (R.BID_PLACED, "submitted")
-    assert done.card_problem is not None
+    assert (done.card_problem, done.unshown) == ("api_400", StatusNote.SUBMITTED)
 
 
 def test_a_bid_that_cannot_be_recorded_stays_open_for_the_hourly_run(  # noqa: PLR0913, PLR0917

@@ -12,9 +12,11 @@
 * GET requests retry transient failures (connection errors, timeouts, broken
   chunked bodies, 429, 5xx) with exponential backoff and jitter, honouring a
   finite ``Retry-After``; nothing waits past the deadline.
-* The session ignores the environment (proxies, CA bundles, .netrc), so the token
-  goes only to the configured HTTPS host, only in the ``freelancer-oauth-v1``
-  header, and never into errors, logs or ``repr``.
+* Requests go through the HTTP adapter without a session. A session would read and
+  unpack the whole body of a redirect, even one it does not follow, and take proxies,
+  CA bundles and .netrc credentials from the environment. So the token goes only to
+  the configured HTTPS host, only in the ``freelancer-oauth-v1`` header, and never
+  into errors, logs or ``repr``.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ import threading
 import time
 import zlib
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import closing
 from decimal import Decimal
 from typing import Final, Self
 from urllib.parse import urlsplit
@@ -34,6 +37,8 @@ from urllib.parse import urlsplit
 import requests
 import urllib3.exceptions
 from pydantic import BaseModel, SecretStr, ValidationError
+from requests.adapters import HTTPAdapter
+from requests.utils import default_user_agent
 
 from freelancer_agent.freelancer.schemas import (
     Bid,
@@ -44,6 +49,7 @@ from freelancer_agent.freelancer.schemas import (
     RawProjectPage,
     SelfUser,
 )
+from freelancer_agent.llm.transport import checked_key
 
 AUTH_HEADER: Final = "freelancer-oauth-v1"
 
@@ -58,6 +64,8 @@ ALLOWED_ENDPOINTS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
 )
 _UNSAFE_PATH_CHARS: Final = ("%", "?", "#", "\\", "//", "\n", "\r")
 
+# Codes of ``FreelancerApiError`` that mean the token itself is not accepted.
+TOKEN_REFUSED: Final = frozenset({"401", "403"})
 _RETRYABLE_STATUS: Final = frozenset({429, 500, 502, 503, 504})
 # Raw body reads bypass requests' error translation, so urllib3's own read
 # timeouts and broken or truncated bodies are listed too.
@@ -113,13 +121,13 @@ class FreelancerClient:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         rng: random.Random | None = None,
-        session: requests.Session | None = None,
     ) -> None:
         require_https(base_url)
         if max_get_attempts < 1 or deadline_s <= 0 or timeout_s <= 0 or max_body_bytes < 1:
             raise ValueError("attempts, deadline, timeout and body cap must be positive")
         self._base_url = base_url
-        self._token = token
+        # The library quotes a header it cannot send, so a broken token must not get there.
+        self._token = SecretStr(checked_key("freelancer_token", token.get_secret_value()))
         self._timeout_s = timeout_s
         self._deadline_s = deadline_s
         self._max_body_bytes = max_body_bytes
@@ -128,15 +136,13 @@ class FreelancerClient:
         self._sleep = sleep
         self._clock = clock
         self._rng = rng or random.Random()  # noqa: S311 (jitter, not security)
-        self._session = session or requests.Session()
-        # Never take proxies, CA bundles or .netrc credentials from the environment.
-        self._session.trust_env = False
+        self._http = HTTPAdapter(max_retries=0)
 
     def __repr__(self) -> str:
         return f"FreelancerClient(base_url={self._base_url!r})"
 
     def close(self) -> None:
-        self._session.close()
+        self._http.close()
 
     def __enter__(self) -> Self:
         return self
@@ -280,16 +286,18 @@ class FreelancerClient:
     ) -> Mapping[str, object] | _Retry:
         per_op = min(self._timeout_s, remaining)
         try:
-            with self._session.get(
+            request = requests.Request(
+                "GET",
                 self._base_url + path,
                 params=list(params),
                 headers={
                     AUTH_HEADER: self._token.get_secret_value(),
                     "Accept-Encoding": "gzip, identity",
+                    "User-Agent": default_user_agent(),
                 },
-                timeout=(per_op, per_op),
-                allow_redirects=False,
-                stream=True,
+            ).prepare()
+            with closing(
+                self._http.send(request, stream=True, timeout=(per_op, per_op))
             ) as response:
                 if response.status_code in _RETRYABLE_STATUS:
                     return _Retry(
