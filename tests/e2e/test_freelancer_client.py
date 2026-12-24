@@ -6,13 +6,15 @@ import gzip
 import json
 import random
 import time
+import tracemalloc
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import pytest
-import requests
 from pydantic import SecretStr
 
+from freelancer_agent.config import ConfigError
 from freelancer_agent.domain.selection import SkipReason, prefilter
 from freelancer_agent.freelancer.client import (
     AUTH_HEADER,
@@ -306,6 +308,34 @@ class TestFailures:
         freelancer_stub.success(SELF, self_json())
         assert client(freelancer_stub, Sleeps()).get_self().id == 76352507
 
+    def test_credentials_in_the_environment_are_ignored(
+        self, freelancer_stub: StubFreelancer, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        netrc = tmp_path / "netrc"
+        netrc.write_text("default login somebody password secret\n", encoding="utf-8")
+        monkeypatch.setenv("NETRC", str(netrc))
+        freelancer_stub.success(SELF, self_json())
+        client(freelancer_stub, Sleeps()).get_self()
+        (request,) = freelancer_stub.requests
+        assert "Authorization" not in request.headers
+
+    def test_a_redirect_that_unpacks_to_a_flood_is_never_read(
+        self, freelancer_stub: StubFreelancer
+    ) -> None:
+        headers = {"Location": "/evil", "Content-Encoding": "gzip"}
+        flood = gzip.compress(bytes(30_000_000))
+        freelancer_stub.reply(SELF, Reply(status=302, body=flood, headers=headers))
+        api = client(freelancer_stub, Sleeps())
+        tracemalloc.start()
+        try:
+            with pytest.raises(FreelancerApiError) as caught:
+                api.get_self()
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert (caught.value.status, len(freelancer_stub.requests)) == (302, 1)
+        assert peak < 5_000_000
+
     def test_redirects_are_not_followed(self, freelancer_stub: StubFreelancer) -> None:
         freelancer_stub.reply(SELF, Reply(status=302, body="", headers={"Location": "/evil"}))
         with pytest.raises(FreelancerApiError) as caught:
@@ -416,11 +446,11 @@ class TestConstruction:
         with pytest.raises(ValueError, match="base_url"):
             FreelancerClient(url, SecretStr(TOKEN))
 
-    def test_a_supplied_session_stops_trusting_the_environment(self) -> None:
-        session = requests.Session()
-        assert session.trust_env
-        with FreelancerClient("https://www.freelancer.com/api/", SecretStr(TOKEN), session=session):
-            assert not session.trust_env
+    @pytest.mark.parametrize("bad", ["", "to\nken-value", "tökén-value"])
+    def test_a_token_no_header_can_carry_is_refused_unseen(self, bad: str) -> None:
+        with pytest.raises(ConfigError, match="malformed") as caught:
+            FreelancerClient("https://www.freelancer.com/api/", SecretStr(bad))
+        assert not bad or bad not in str(caught.value)
 
     @pytest.mark.parametrize("bad", [[0], [-1], [True]])
     def test_skill_ids_are_validated_before_sending(
