@@ -7,13 +7,14 @@ from __future__ import annotations
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, LiteralString
 
 import psycopg
 import pytest
 from psycopg import errors, sql
 
+from freelancer_agent.llm.types import LlmCallRecord, Role
 from freelancer_agent.store.migrate import downgrade, upgrade
 from freelancer_agent.store.repository import CLAIM_STALLED_AFTER, Repository
 from tests.e2e.test_store_guards import (
@@ -62,6 +63,66 @@ class TestLocks:
         as_role(db, "fa_mcp")
         query: Any = f"LOCK TABLE drafts IN {mode} MODE"
         assert refusal(db, query) == "InsufficientPrivilege"
+
+
+class TestModelCosts:
+    """Migration 0005: the laptop's model calls count in the budget of the day."""
+
+    START = datetime(2000, 1, 1, tzinfo=UTC)
+
+    @staticmethod
+    def call(cost: int) -> LlmCallRecord:
+        return LlmCallRecord(
+            trace_id="t1",
+            role=Role.ANALYST,
+            provider="anthropic",
+            model="m",
+            prompt_version="analyst@1",
+            input_tokens=1,
+            output_tokens=1,
+            latency_ms=1,
+            cost_usd_micros=cost,
+            outcome="ok",
+            error=None,
+            project_id=None,
+            draft_id=None,
+        )
+
+    def test_both_count_in_one_budget(self, db: Conn) -> None:
+        repo = Repository(db)
+        for role, cost in (("fa_drafter", 5), ("fa_mcp", 7)):
+            as_role(db, role)
+            repo.record_llm_call(self.call(cost))
+            reset_role(db)
+        for role in ("fa_drafter", "fa_mcp"):
+            as_role(db, role)
+            assert repo.llm_cost_since(self.START) == 12
+            reset_role(db)
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "SELECT 1 FROM llm_calls FOR KEY SHARE",
+            "INSERT INTO llm_calls (id, trace_id, role, provider, model, prompt_version, outcome)"
+            " VALUES (uuidv7(), 't', 'r', 'p', 'm', 'v', 'ok')",
+            "INSERT INTO llm_calls (created_at, trace_id, role, provider, model, prompt_version,"
+            " outcome) VALUES (now() + interval '1 day', 't', 'r', 'p', 'm', 'v', 'ok')",
+        ],
+    )
+    def test_the_laptop_locks_no_row_and_chooses_no_id_or_time(
+        self, db: Conn, query: LiteralString
+    ) -> None:
+        as_role(db, "fa_mcp")
+        assert refusal(db, query) == "InsufficientPrivilege"
+
+    def test_forged_costs_use_up_the_budget_but_break_no_run(self, db: Conn) -> None:
+        largest = 2**63 - 1
+        as_role(db, "fa_mcp")
+        for _ in range(2):
+            Repository(db).record_llm_call(self.call(largest))
+        reset_role(db)
+        as_role(db, "fa_drafter")
+        assert Repository(db).llm_cost_since(self.START) == largest
 
 
 class TestNeedsRevision:
@@ -276,6 +337,27 @@ class TestMigration:
             assert db.execute(GUARDS).fetchone() == before
             upgrade(server.owner_url)
             assert db.execute(GUARDS).fetchone() == after
+
+    def test_the_laptop_may_count_its_calls_from_0005_and_going_back_keeps_them(
+        self, server: DatabaseUrls
+    ) -> None:
+        rights: LiteralString = (
+            "SELECT has_table_privilege('fa_mcp', 'llm_calls', 'SELECT'),"
+            " has_any_column_privilege('fa_mcp', 'llm_calls', 'INSERT'),"
+            " (SELECT count(*) FROM llm_calls)"
+        )
+        upgrade(server.owner_url)
+        downgrade(server.owner_url, "0004")
+        with psycopg.connect(server.superuser_url, autocommit=True) as db:
+            assert db.execute(rights).fetchone() == (False, False, 0)
+            upgrade(server.owner_url, "0005")
+            as_role(db, "fa_mcp")
+            Repository(db).record_llm_call(TestModelCosts.call(5))
+            reset_role(db)
+            assert db.execute(rights).fetchone() == (True, True, 1)
+            downgrade(server.owner_url, "0004")
+            assert db.execute(rights).fetchone() == (False, False, 1)
+        upgrade(server.owner_url)
 
     def test_it_refuses_a_claimed_draft_without_a_claim_time(self, server: DatabaseUrls) -> None:
         downgrade(server.owner_url, "0003")
