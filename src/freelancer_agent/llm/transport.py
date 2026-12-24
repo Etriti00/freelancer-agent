@@ -15,7 +15,6 @@ import re
 import socket
 import time
 from collections.abc import Collection, Iterator, Mapping
-from http import HTTPStatus
 from typing import cast
 
 import httpx2
@@ -74,7 +73,7 @@ class _Bounded(httpx2.SyncByteStream):
     """A body as it came, up to ``MAX_ANSWER_BYTES`` and until ``deadline``.
 
     One that is packed, larger or later is refused. That of an error is cut off instead,
-    so that its status still decides what happens next. The deadline is checked when a
+    also where it breaks off, so that its status still decides what happens next. The deadline is checked when a
     part arrives, so a body that stalls ends at the timeout of that read.
     """
 
@@ -91,17 +90,20 @@ class _Bounded(httpx2.SyncByteStream):
             self._refuse(httpx2.DecodingError("a packed answer, although none was asked for"))
             return
         size = 0
-        for chunk in self._body:
-            size += len(chunk)
-            if size > MAX_ANSWER_BYTES:
-                self._refuse(
-                    httpx2.DecodingError(f"an answer larger than {MAX_ANSWER_BYTES} bytes")
-                )
-                return
-            if time.monotonic() > self._deadline:
-                self._refuse(httpx2.ReadTimeout("the whole answer took too long"))
-                return
-            yield chunk
+        try:
+            for chunk in self._body:
+                size += len(chunk)
+                if size > MAX_ANSWER_BYTES:
+                    raise httpx2.DecodingError(f"an answer larger than {MAX_ANSWER_BYTES} bytes")
+                self._check_time()
+                yield chunk
+            self._check_time()  # The end can come late too, and brings no part.
+        except httpx2.HTTPError as problem:
+            self._refuse(problem)
+
+    def _check_time(self) -> None:
+        if time.monotonic() > self._deadline:
+            raise httpx2.ReadTimeout("the whole answer took too long")
 
     def _refuse(self, problem: httpx2.HTTPError) -> None:
         if not self._error:
@@ -123,7 +125,7 @@ class _BoundedTransport(httpx2.HTTPTransport):
         response = super().handle_request(request)
         packing = response.headers.get("Content-Encoding", "identity").lower()
         packed = packing not in ("", "identity")
-        error = response.status_code != HTTPStatus.OK
+        error = not response.is_success
         if packed and error:
             # The body is left out, and some values of the header fail even without one.
             del response.headers["Content-Encoding"]

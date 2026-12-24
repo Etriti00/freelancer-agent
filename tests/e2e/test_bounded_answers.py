@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import threading
 import time
@@ -101,11 +102,12 @@ def test_an_error_that_trickles_in_keeps_its_status(
     assert (failure.value.code, failure.value.maybe_billed) == ("http_400", False)
 
 
+@pytest.mark.parametrize("status", [200, 201, 206])
 def test_an_endless_answer_is_cut_off(
-    openai_stub: StubLLM, monkeypatch: pytest.MonkeyPatch
+    openai_stub: StubLLM, monkeypatch: pytest.MonkeyPatch, status: int
 ) -> None:
     monkeypatch.setattr(transport, "MAX_ANSWER_BYTES", 100)
-    openai_stub.reply(MODEL, Reply(raw=b"x" * 100), Reply(raw=b"x" * 101))
+    openai_stub.reply(MODEL, Reply(status, raw=b"x" * 100), Reply(status, raw=b"x" * 101))
     assert post(openai_stub).content == b"x" * 100
     with pytest.raises(httpx2.DecodingError, match="larger"):
         post(openai_stub)
@@ -123,6 +125,68 @@ def test_a_long_error_keeps_its_status(
 def test_an_answer_that_names_no_packing_is_read(openai_stub: StubLLM, named: str) -> None:
     openai_stub.reply(MODEL, Reply(raw=b"{}", headers={"Content-Encoding": named}))
     assert post(openai_stub).content == b"{}"
+
+
+class _Odd(BaseHTTPRequestHandler):
+    """/<status>/broken breaks off, /<status>/late ends half a second after its only part."""
+
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self) -> None:
+        _, status, how = self.path.split("/")
+        self.close_connection = True
+        self.send_response(int(status))
+        if how == "broken":
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            self.wfile.write(b"{}")
+            return
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        self.wfile.write(b"2\r\n{}\r\n")
+        time.sleep(0.5)
+        with contextlib.suppress(OSError):  # The client may be gone by now.
+            self.wfile.write(b"0\r\n\r\n")
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+
+@pytest.fixture
+def odd() -> Iterator[httpx2.Client]:
+    """Each read may take longer than the late end, but not the read before it as well."""
+    with ThreadingHTTPServer(("127.0.0.1", 0), _Odd) as server:
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_port}"
+        with httpx2.Client(transport=isolated_transport(), base_url=url) as client:
+            yield client
+        server.shutdown()
+
+
+def test_an_answer_that_breaks_off_is_refused_but_an_error_keeps_its_status(
+    odd: httpx2.Client,
+) -> None:
+    with pytest.raises(httpx2.RemoteProtocolError):
+        odd.get("/200/broken")
+    assert odd.get("/503/broken").status_code == 503
+
+
+def test_an_answer_that_ends_late_is_refused_but_an_error_keeps_its_status(
+    odd: httpx2.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(transport, "time", _Hurried())
+    with pytest.raises(httpx2.ReadTimeout, match="whole answer"):
+        odd.get("/200/late", timeout=2)
+    assert odd.get("/503/late", timeout=2).status_code == 503
+
+
+class _Hurried:
+    """A clock that goes ten times as fast, so that no single read takes too long."""
+
+    @staticmethod
+    def monotonic() -> float:
+        return time.monotonic() * 10
 
 
 class _KeptOpen(BaseHTTPRequestHandler):
