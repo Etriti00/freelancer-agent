@@ -123,7 +123,7 @@ def test_a_draft_that_was_cancelled_untold_promises_no_card(
     assert inside("send_cards", DRY_RUN="false")[0] == 1
     assert world.rows("SELECT id::text, status FROM drafts") == [(draft, "cancelled")]
     alert = world.cards()[-1]["text"]
-    assert alert.startswith("A new draft was cancelled")
+    assert alert.startswith("A draft was cancelled")
     assert "sends it" not in alert
 
 
@@ -149,7 +149,7 @@ def test_a_cancelled_draft_is_told_even_if_the_database_is_lost_after_it(
     assert list(states.values()) == ["awaiting_approval"]
     alert = world.cards()[-1]["text"]
     assert alert.startswith("The card of a new draft may be missing: store:")
-    assert "A new draft was cancelled" in alert
+    assert "A draft was cancelled" in alert
 
 
 def test_an_unreachable_database_is_told(world: World, inside: Inside) -> None:
