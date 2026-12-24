@@ -18,17 +18,11 @@ Status: under construction.
 
 ## Where it runs
 
-| Part | Runs on | Does |
-|---|---|---|
-| `hourly.yml` | GitHub Actions | Finds, rates and drafts, once per hour within the active hours |
-| `worker/` | Cloudflare | Receives what you tap in Telegram and starts `telegram-event.yml` |
-| `mcp-dispatch.yml` | GitHub Actions | Sends missing cards or starts a submit on request |
-| `mcp_server` | Your computer | Tools for Claude Code |
+Three workflows in GitHub Actions find, draft and submit. A small Worker at Cloudflare (`worker/`) passes on what you tap in Telegram, and a server on your computer (`mcp_server`) gives Claude Code its tools. The [runbook](docs/runbook.md#what-runs-where) lists each part and the secrets it holds.
 
 ## What keeps it safe
 
-* Every switch is off unless set. Without `AGENT_ENABLED=true` no run finds or drafts anything; what you decide in Telegram is still recorded.
-* No bid is sent unless `SUBMIT_ENABLED` is `true` and `DRY_RUN` is `false`.
+* The [three switches](docs/runbook.md#switches) are safe unless set. Without `AGENT_ENABLED` no run finds or drafts anything; what you decide in Telegram is still recorded. A bid is sent only when all three are live.
 * The MCP server on your computer can read stored projects and store a draft. It has no right to approve one, and no key to Freelancer.
 * Approved bids go to Freelancer only with the exact text and price you approved on Telegram.
 * The decide job refuses runs started by anyone other than the Telegram relay.
@@ -68,12 +62,12 @@ is in [docs/runbook.md](docs/runbook.md). Do not turn any switch on until the ch
 
 ## Running it
 
-Commands run with `python -m freelancer_agent.runner <command>`:
+Commands run with `uv run python -m freelancer_agent.runner <command>`:
 
 | Command | What it does |
 |---|---|
 | `hourly` | Finds, rates and drafts once per hour within the active hours |
-| `failed` | Tells you in Telegram that an hourly run ended badly |
+| `failed` | Tells you in Telegram that a job was killed or could not report itself (`FAILED_COMMAND` names which) |
 | `telegram_event` | Records what you tapped or typed in Telegram and starts the submit of an approved bid |
 | `submit` | Places the bid of one approved draft |
 | `send_cards` | Sends the cards that are missing |
@@ -82,18 +76,11 @@ Other commands:
 
 | Command | What it does |
 |---|---|
-| `python -m freelancer_agent.store.migrate upgrade` | Runs database migrations |
-| `python -m freelancer_agent.mcp_server` | Starts the MCP server for Claude Code |
+| `uv run python -m freelancer_agent.store.migrate upgrade` | Runs database migrations as the owner of the database (secret `database_owner_url`) |
+| `uv run python -m freelancer_agent.store.login <group> <name>` | Creates a database login and hands its address on through a pipe |
+| `uv run python -m freelancer_agent.mcp_server` | Starts the MCP server for Claude Code |
 
-Switches (repository variables):
-
-| Switch | Meaning |
-|---|---|
-| `AGENT_ENABLED` | Off unless `true`: no hourly run, no submit |
-| `SUBMIT_ENABLED` | No bid is sent unless `true` |
-| `DRY_RUN` | The buttons of the cards do nothing and no bid is sent unless `false` |
-
-See [docs/runbook.md](docs/runbook.md) for the full setup.
+What the switches do is in the [runbook](docs/runbook.md#switches).
 
 ## Checks
 
@@ -107,8 +94,12 @@ uv run pytest
 Checks of the Worker, inside `worker/`:
 
 ```sh
-pnpm install --frozen-lockfile
-pnpm test
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm run format
+pnpm run typecheck
+pnpm run lint
+pnpm run test
+pnpm run build
 ```
 
 The end to end tests need a running Docker, since they start PostgreSQL in containers.
