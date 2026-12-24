@@ -40,7 +40,7 @@ def submits(db: Conn) -> SubmitRepository:
     return SubmitRepository(db)
 
 
-def approved(db: Conn, *, honest: bool = True, **ages: timedelta) -> str:
+def approved(db: Conn, *, honest: bool = True, **ages: Any) -> str:
     draft_id = insert_open_draft(db, 1, "approved", honest=honest, **ages)
     as_role(db, "fa_drafter")
     return draft_id
@@ -76,6 +76,7 @@ def test_a_claim_holds_what_was_approved(db: Conn, submits: SubmitRepository) ->
     assert claim.bid.text == "A proposal."
     assert claim.approved_hash == claim.bid.content_hash()
     assert (claim.exchange_rate, claim.hours_low_clamped) == (Decimal(1), None)
+    assert claim.project_type == "fixed"
     assert "A proposal." not in repr(claim)
     assert db.execute("SELECT approved_at FROM approvals").fetchone() == (claim.approved_at,)
     row = db.execute("SELECT status, submit_attempts, claimed_at FROM drafts").fetchone()
@@ -242,15 +243,22 @@ def test_the_other_submits_are_counted(db: Conn, submits: SubmitRepository) -> N
     for project_id, ago in ((6, timedelta(0)), (7, day)):
         sent = insert_open_draft(db, project_id, "submitting", claimed_ago=ago)
         db.execute(
-            "UPDATE drafts SET status = 'submitted', submitted_remote_id = 1 WHERE id = %s",
-            (sent,),
+            "UPDATE drafts SET status = 'submitted', submitted_remote_id = %s WHERE id = %s",
+            (project_id * 10, sent),
         )
     as_role(db, "fa_drafter")
-    since = datetime.now(UTC) - day / 2
-    assert submits.other_submits(claim, since) == OtherSubmits(today=2, unsettled=2)
-    assert submits.other_submits(claim, since - day) == OtherSubmits(today=4, unsettled=2)
-    with pytest.raises(ValueError, match="day_start"):
-        submits.other_submits(claim, since.replace(tzinfo=None))
+    late = datetime.now(UTC) - day / 2
+    early = late - day
+
+    def count(day_start: datetime, placed_since: datetime) -> OtherSubmits:
+        return submits.other_submits(claim, day_start=day_start, placed_since=placed_since)
+
+    assert count(late, early) == OtherSubmits(2, 2, frozenset({60, 70}))
+    assert count(early, late) == OtherSubmits(4, 2, frozenset({60}))
+    assert count(late, datetime.now(UTC) + day).placed == frozenset()
+    for unzoned in ((late.replace(tzinfo=None), late), (late, late.replace(tzinfo=None))):
+        with pytest.raises(ValueError, match="timezone aware"):
+            count(*unzoned)
 
 
 def test_two_jobs_at_once_make_one_claim(world: World) -> None:

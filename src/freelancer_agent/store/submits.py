@@ -50,6 +50,8 @@ class Claim:
     approved_hash: str
     exchange_rate: Decimal
     hours_low_clamped: Decimal | None
+    # What the price was approved for: the whole project, or one hour of it.
+    project_type: str
     status: DraftStatus = field(default=DraftStatus.SUBMITTING, init=False)
 
     @property
@@ -67,6 +69,8 @@ class OtherSubmits:
     today: int
     # Their outcome is open: they may cost a bid Freelancer does not show yet.
     unsettled: int
+    # Freelancer's ids of the bids placed of late; each one was spent, listed or not.
+    placed: frozenset[int]
 
 
 class SubmitRepository(Repository):
@@ -91,10 +95,11 @@ class SubmitRepository(Repository):
             " coalesce(d.claimed_at + %s > clock_timestamp(), false),"
             " d.project_id, d.id::text, r.rev, r.amount_minor, r.currency, r.period_days, r.text,"
             " r.floor_minor, r.ceiling_minor, a.approved_at, a.content_hash,"
-            " r.exchange_rate, r.hours_low_clamped"
+            " r.exchange_rate, r.hours_low_clamped, p.type"
             " FROM drafts d JOIN approvals a ON a.draft_id = d.id"
             # What was approved, never what is current.
             " JOIN draft_revisions r ON r.draft_id = a.draft_id AND r.rev = a.rev"
+            " JOIN projects p ON p.id = d.project_id"
             " WHERE d.id = %s AND d.kind = 'bid' AND d.status = 'approved'"
             " FOR NO KEY UPDATE OF d",
             (ttl, CLAIM_STALLED_AFTER, draft_id),
@@ -133,22 +138,28 @@ class SubmitRepository(Repository):
         self._insert_audit("draft_moved", bid.draft_id, bid.project_id, None, details)
         return claim
 
-    def other_submits(self, claim: Claim, day_start: datetime) -> OtherSubmits:
+    def other_submits(
+        self, claim: Claim, *, day_start: datetime, placed_since: datetime
+    ) -> OtherSubmits:
         """``day_start`` is the owner's last midnight, as for every daily limit."""
         require_aware(day_start, "day_start")
+        require_aware(placed_since, "placed_since")
         row = self._run(
             "count the other submits",
             lambda: self._db.execute(
                 "SELECT count(*) FILTER (WHERE claimed_at >= %s),"
-                " count(*) FILTER (WHERE status <> 'submitted')"
+                " count(*) FILTER (WHERE status <> 'submitted'),"
+                " array_agg(submitted_remote_id)"
+                "   FILTER (WHERE status = 'submitted' AND claimed_at >= %s)"
                 " FROM drafts WHERE kind = 'bid' AND id <> %s"
                 " AND status IN ('submitting', 'submit_unknown', 'submitted')",
-                (day_start, claim.draft_id),
+                (day_start, placed_since, claim.draft_id),
             ).fetchone(),
         )
         if row is None:
             raise LookupError("a count is never empty")
-        return OtherSubmits(*row)
+        today, unsettled, placed = row
+        return OtherSubmits(today, unsettled, frozenset(placed or ()))
 
     def may_send(self, claim: Claim) -> bool:
         """The fence: whether this job still holds the draft and is early enough to send.

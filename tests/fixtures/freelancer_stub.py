@@ -52,7 +52,10 @@ class StubFreelancer:
         self.base_url = ""
 
     def reply(self, path: str, *replies: Reply) -> None:
-        """Queue replies for ``path``; the last one repeats once the queue drains."""
+        """Queue replies for ``path``; the last one repeats once the queue drains.
+
+        ``POST <path>`` answers only that method.
+        """
         self._replies[path] = list(replies)
 
     def success(self, path: str, result: object) -> None:
@@ -65,7 +68,7 @@ class StubFreelancer:
         path = parts.path.removeprefix(API_PREFIX)
         with self._lock:
             self.requests.append(Recorded(method, path, parse_qsl(parts.query), headers, body))
-            queue = self._replies.get(path)
+            queue = self._replies.get(f"{method} {path}") or self._replies.get(path)
             if not queue:
                 return Reply(status=404, body="")
             return queue.pop(0) if len(queue) > 1 else queue[0]
