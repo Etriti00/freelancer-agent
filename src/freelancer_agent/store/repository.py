@@ -517,37 +517,41 @@ class MovingDraft(Protocol):
     def claimed_at(self) -> datetime | None: ...
 
 
+def in_transaction[T](db: Connection, operation: str, work: Callable[[], T]) -> T:
+    """Run ``work`` in its own transaction and translate database failures.
+
+    Inside a transaction the caller has open it is a savepoint.
+
+    The ``StoreError`` is raised after the ``try`` statement, where no exception
+    is being handled, so it carries no ``__context__``: the original error and
+    its message (which quotes the failing row) are gone, not only hidden.
+    """
+    failure: _Failure | None = None
+    try:
+        with db.transaction():
+            return work()
+        # Reached only if the block swallowed psycopg.Rollback, which no work
+        # raises; fail loudly rather than return nothing.
+        raise RuntimeError(f"{operation} was rolled back without a result")
+    except psycopg.Error as exc:
+        diag = exc.diag
+        if isinstance(exc, errors.UniqueViolation) and diag.constraint_name == LIVE_BID_INDEX:
+            failure = _Failure("live_bid_conflict")
+        else:
+            failure = store_failure(exc)
+    except UnicodeError as exc:  # parameter adaptation; the message quotes the value
+        failure = _Failure(type(exc).__name__)
+    if failure.error_class == "live_bid_conflict":
+        raise DraftConflictError("the project already has a live bid draft")
+    raise StoreError(operation, failure)
+
+
 class Repository:
     def __init__(self, connection: Connection) -> None:
         self._db = connection
 
     def _run[T](self, operation: str, work: Callable[[], T]) -> T:
-        """Run ``work`` in its own transaction and translate database failures.
-
-        Inside a transaction the caller has open it is a savepoint.
-
-        The ``StoreError`` is raised after the ``try`` statement, where no exception
-        is being handled, so it carries no ``__context__``: the original error and
-        its message (which quotes the failing row) are gone, not only hidden.
-        """
-        failure: _Failure | None = None
-        try:
-            with self._db.transaction():
-                return work()
-            # Reached only if the block swallowed psycopg.Rollback, which no work
-            # raises; fail loudly rather than return nothing.
-            raise RuntimeError(f"{operation} was rolled back without a result")
-        except psycopg.Error as exc:
-            diag = exc.diag
-            if isinstance(exc, errors.UniqueViolation) and diag.constraint_name == LIVE_BID_INDEX:
-                failure = _Failure("live_bid_conflict")
-            else:
-                failure = store_failure(exc)
-        except UnicodeError as exc:  # parameter adaptation; the message quotes the value
-            failure = _Failure(type(exc).__name__)
-        if failure.error_class == "live_bid_conflict":
-            raise DraftConflictError("the project already has a live bid draft")
-        raise StoreError(operation, failure)
+        return in_transaction(self._db, operation, work)
 
     # Discovery -------------------------------------------------------------
 
