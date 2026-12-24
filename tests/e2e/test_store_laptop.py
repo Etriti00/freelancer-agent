@@ -7,13 +7,14 @@ from __future__ import annotations
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, LiteralString
 
 import psycopg
 import pytest
 from psycopg import errors, sql
 
+from freelancer_agent.llm.types import LlmCallRecord, Role
 from freelancer_agent.store.migrate import downgrade, upgrade
 from freelancer_agent.store.repository import CLAIM_STALLED_AFTER, Repository
 from tests.e2e.test_store_guards import (
@@ -62,6 +63,66 @@ class TestLocks:
         as_role(db, "fa_mcp")
         query: Any = f"LOCK TABLE drafts IN {mode} MODE"
         assert refusal(db, query) == "InsufficientPrivilege"
+
+
+class TestModelCosts:
+    """Migration 0005: the laptop's model calls count in the budget of the day."""
+
+    START = datetime(2000, 1, 1, tzinfo=UTC)
+
+    @staticmethod
+    def call(cost: int) -> LlmCallRecord:
+        return LlmCallRecord(
+            trace_id="t1",
+            role=Role.ANALYST,
+            provider="anthropic",
+            model="m",
+            prompt_version="analyst@1",
+            input_tokens=1,
+            output_tokens=1,
+            latency_ms=1,
+            cost_usd_micros=cost,
+            outcome="ok",
+            error=None,
+            project_id=None,
+            draft_id=None,
+        )
+
+    def test_both_count_in_one_budget(self, db: Conn) -> None:
+        repo = Repository(db)
+        for role, cost in (("fa_drafter", 5), ("fa_mcp", 7)):
+            as_role(db, role)
+            repo.record_llm_call(self.call(cost))
+            reset_role(db)
+        for role in ("fa_drafter", "fa_mcp"):
+            as_role(db, role)
+            assert repo.llm_cost_since(self.START) == 12
+            reset_role(db)
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "SELECT 1 FROM llm_calls FOR KEY SHARE",
+            "INSERT INTO llm_calls (id, trace_id, role, provider, model, prompt_version, outcome)"
+            " VALUES (uuidv7(), 't', 'r', 'p', 'm', 'v', 'ok')",
+            "INSERT INTO llm_calls (created_at, trace_id, role, provider, model, prompt_version,"
+            " outcome) VALUES (now() + interval '1 day', 't', 'r', 'p', 'm', 'v', 'ok')",
+        ],
+    )
+    def test_the_laptop_locks_no_row_and_chooses_no_id_or_time(
+        self, db: Conn, query: LiteralString
+    ) -> None:
+        as_role(db, "fa_mcp")
+        assert refusal(db, query) == "InsufficientPrivilege"
+
+    def test_forged_costs_use_up_the_budget_but_break_no_run(self, db: Conn) -> None:
+        largest = 2**63 - 1
+        as_role(db, "fa_mcp")
+        for _ in range(2):
+            Repository(db).record_llm_call(self.call(largest))
+        reset_role(db)
+        as_role(db, "fa_drafter")
+        assert Repository(db).llm_cost_since(self.START) == largest
 
 
 class TestNeedsRevision:
@@ -256,7 +317,55 @@ GUARDS: LiteralString = (
 )
 
 
+# Every right on every table and column, and whether it may be passed on.
+RIGHTS: LiteralString = (
+    "SELECT c.relname, a.attname, x.grantee::regrole::text, x.privilege_type, x.is_grantable"
+    " FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid"
+    " CROSS JOIN LATERAL aclexplode(a.attacl) x WHERE c.relnamespace = 'public'::regnamespace"
+    " UNION ALL"
+    " SELECT c.relname, NULL, x.grantee::regrole::text, x.privilege_type, x.is_grantable"
+    " FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) x"
+    " WHERE c.relnamespace = 'public'::regnamespace"
+)
+
+
+def test_the_laptop_may_count_its_calls_from_0005_and_going_back_keeps_them() -> None:
+    # On a server of its own: one that went back before may already lack a right.
+    container, server = start_neon_like()
+    try:
+        upgrade(server.owner_url, "0004")
+        with psycopg.connect(server.superuser_url, autocommit=True) as db:
+            before = set(db.execute(RIGHTS))
+            upgrade(server.owner_url, "0005")
+            after = set(db.execute(RIGHTS))
+            assert before < after
+            columns = {
+                *("trace_id", "draft_id", "project_id", "role", "provider", "model"),
+                *("prompt_version", "input_tokens", "output_tokens", "latency_ms"),
+                *("cost_usd_micros", "outcome", "error"),
+            }
+            assert after - before == {
+                ("llm_calls", None, "fa_mcp", "SELECT", False),
+                *(("llm_calls", column, "fa_mcp", "INSERT", False) for column in columns),
+            }
+            with db.transaction():
+                as_role(db, "fa_mcp")
+                assert db.execute("SELECT current_user").fetchone() == ("fa_mcp",)
+                Repository(db).record_llm_call(TestModelCosts.call(5))
+            downgrade(server.owner_url, "0004")
+            assert set(db.execute(RIGHTS)) == before
+            assert db.execute("SELECT count(*) FROM llm_calls").fetchone() == (1,)
+    finally:
+        container.stop()
+
+
 class TestMigration:
+    @pytest.fixture(autouse=True)
+    def _back_at_the_newest(self, server: DatabaseUrls) -> Iterator[None]:
+        """Also after a failure, so that the next test does not fail for its sake."""
+        yield
+        upgrade(server.owner_url)
+
     def test_it_refuses_an_unfinished_draft_without_a_revision_then_round_trips(
         self, server: DatabaseUrls
     ) -> None:

@@ -76,6 +76,8 @@ def checked_bid(  # noqa: PLR0913
         usd_per_unit=project["exchange_rate"],
         injection_flag=bool(scan_untrusted(theirs)),
         ttl=timedelta(hours=config.caps.draft_ttl_hours),
+        status=project["status"],
+        fetched_at=project["fetched_at"],
     )
     return bid, tuple(warning.value for warning in report.warnings)
 

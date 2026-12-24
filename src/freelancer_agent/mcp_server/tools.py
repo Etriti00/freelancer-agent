@@ -20,7 +20,7 @@ from freelancer_agent.domain.pricing_policy import MAX_PERIOD_DAYS
 from freelancer_agent.domain.transitions import DraftStatus
 from freelancer_agent.mcp_server.envelope import NOTICE, third_party
 from freelancer_agent.mcp_server.proposing import RefusedError, checked_bid
-from freelancer_agent.store.proposing import LaptopWriter
+from freelancer_agent.store.proposing import LaptopWriter, ProjectChangedError
 from freelancer_agent.store.reading import LaptopReader, Row
 from freelancer_agent.store.repository import DraftConflictError, StoreError
 
@@ -157,6 +157,8 @@ def build_server(
             raise ToolError(f"refused: {refused}") from None
         except DraftConflictError:
             raise ToolError("refused: the project already has a bid, see list_drafts") from None
+        except ProjectChangedError:
+            raise ToolError("refused: the project just changed, look at it again") from None
         except StoreError as error:
             limit = _LIMITS.get(error.constraint or "")
             raise ToolError(

@@ -36,7 +36,16 @@ TABLES = (
     "runs",
     "runtime_state",
 )
-PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
+PRIVILEGES = (
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "TRUNCATE",
+    "REFERENCES",
+    "TRIGGER",
+    "MAINTAIN",  # Allows a lock that stops everybody else.
+)
 HASH = "a" * 64
 OTHER_HASH = "b" * 64
 EMOJI = chr(0x1F600)
@@ -80,6 +89,7 @@ EXPECTED: dict[str, dict[str, set[str]]] = {
         "drafts": {SEL},
         "draft_revisions": {SEL},
         "audit_log": {SEL},
+        "llm_calls": {SEL},
         "runs": {SEL},
         "runtime_state": {SEL},
     },
@@ -140,6 +150,21 @@ EXPECTED_COLUMNS: dict[tuple[str, str, str], set[str]] = {
         "red_flags",
         "prompt_versions",
         "trace_id",
+    },
+    ("fa_mcp", "llm_calls", INS): {
+        "trace_id",
+        "draft_id",
+        "project_id",
+        "role",
+        "provider",
+        "model",
+        "prompt_version",
+        "input_tokens",
+        "output_tokens",
+        "latency_ms",
+        "cost_usd_micros",
+        "outcome",
+        "error",
     },
     ("fa_drafter", "drafts", UPD): {
         "status",
@@ -308,6 +333,24 @@ class TestGrants:
         for grantee, table, privilege, column in rows:
             actual.setdefault((grantee, table, privilege), set()).add(column)
         assert actual == EXPECTED_COLUMNS
+
+    def test_no_role_can_pass_a_right_on(self, db: Conn) -> None:
+        rows = db.execute(
+            "WITH own AS (SELECT 'public'::regnamespace AS oid), acl AS ("
+            " SELECT nspname::text AS name, nspowner AS owner, nspacl AS acl"
+            "   FROM pg_namespace JOIN own USING (oid)"
+            " UNION ALL SELECT proname, proowner, proacl"
+            "   FROM pg_proc JOIN own ON pronamespace = own.oid"
+            " UNION ALL SELECT relname, relowner, relacl"
+            "   FROM pg_class JOIN own ON relnamespace = own.oid"
+            " UNION ALL SELECT relname || '.' || attname, relowner, attacl"
+            "   FROM pg_attribute JOIN pg_class c ON c.oid = attrelid"
+            "   JOIN own ON relnamespace = own.oid)"
+            " SELECT name, x.grantee::regrole::text, x.privilege_type"
+            " FROM acl CROSS JOIN LATERAL aclexplode(acl) AS x"
+            " WHERE x.is_grantable AND x.grantee <> owner"
+        ).fetchall()
+        assert rows == []
 
     def test_functions_pin_search_path_and_limit_execute(self, db: Conn) -> None:
         # A NULL ACL means the defaults, which include EXECUTE for PUBLIC.
