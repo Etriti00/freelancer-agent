@@ -24,7 +24,8 @@ type Row = dict[str, Any]
 # In fa_mcp, without the right to pass it on, and nothing more: no attribute (the guards
 # of the database take a CREATEROLE login for the owner), no other role, also none it does
 # not inherit but could switch to (MEMBER counts those), and nothing that it owns or that
-# was given to the login itself, except to connect.
+# was given to the login itself, except to connect. The login is ``session_user``: a setting
+# can have it start as another role.
 _IS_LAPTOP: Final = (
     "SELECT pg_has_role(r.oid, 'fa_mcp', 'USAGE')"
     " AND NOT pg_has_role(r.oid, 'fa_mcp', 'MEMBER WITH ADMIN OPTION')"
@@ -34,8 +35,10 @@ _IS_LAPTOP: Final = (
     "   AND pg_has_role(r.oid, o.oid, 'MEMBER'))"
     " AND NOT EXISTS (SELECT 1 FROM pg_shdepend d WHERE d.refclassid = 'pg_authid'::regclass"
     "   AND d.refobjid = r.oid AND (d.classid, d.deptype) <> ('pg_database'::regclass, 'a'))"
+    " AND NOT EXISTS (SELECT 1 FROM pg_database b, aclexplode(b.datacl) a"
+    "   WHERE a.grantee = r.oid AND a.privilege_type <> 'CONNECT')"
     " AND NOT has_database_privilege(r.oid, current_database(), 'CREATE')"
-    " AS allowed FROM pg_roles r WHERE r.rolname = current_user"
+    " AS allowed FROM pg_roles r WHERE r.rolname = session_user"
 )
 _PROJECT: Final = (
     "SELECT p.id, p.title, p.description, p.type, p.budget_min_minor, p.budget_max_minor,"
@@ -118,7 +121,7 @@ class LaptopReader:
     def newest_analysis(self, project_id: int) -> Row | None:
         found = self._rows(
             "read_analysis",
-            "SELECT fit_score, est_hours_low, est_hours_high, worth_low_minor, worth_high_minor,"
+            "SELECT fit_score, est_hours_low, est_hours_high,"
             " complexity, budget_realism, competition_summary, red_flags, created_at"
             " FROM project_analyses WHERE project_id = %s ORDER BY id DESC LIMIT 1",
             (project_id,),

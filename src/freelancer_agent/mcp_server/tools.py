@@ -25,7 +25,8 @@ Answer = dict[str, Any]
 SOURCE: Final = "What the hourly run stored, not a live search. 'fetched_at' says how old it is."
 _READS: Final = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 
-ProjectId = Annotated[int, Field(gt=0, lt=2**63)]
+_MAX_ID: Final = 2**63 - 1
+ProjectId = Annotated[int, Field(gt=0, le=_MAX_ID)]
 DraftId = Annotated[
     str, Field(pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 ]
@@ -50,7 +51,7 @@ def build_server(reader: Open) -> MCPServer:
         min_budget_minor: Annotated[int, Field(ge=0, lt=2**63)] | None = None,
         currency: Annotated[str, Field(pattern=r"^[A-Z]{3}$")] | None = None,
         limit: Limit = 10,
-        cursor: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,17}$")] | None = None,
+        cursor: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,18}$")] | None = None,
     ) -> Answer:
         """Search the stored projects, newest first. A minimum budget needs a currency.
         Pass nextCursor as cursor for the next page."""
@@ -63,7 +64,7 @@ def build_server(reader: Open) -> MCPServer:
                 skill_ids=skill_ids or (),
                 min_budget_minor=min_budget_minor,
                 currency=currency,
-                before=None if cursor is None else int(cursor),
+                before=None if cursor is None else min(int(cursor), _MAX_ID),
                 limit=limit + 1,
             ),
         )
@@ -117,10 +118,9 @@ _DRAFT_FACTS: Final = (
     "ceiling_minor",
 )  # fmt: skip
 _CLIENT_FACTS: Final = ("country", "rating", "review_count", "payment_verified", "fetched_at")
-_ANALYSIS_FACTS: Final = (
-    "fit_score", "est_hours_low", "est_hours_high", "worth_low_minor", "worth_high_minor",
-    "created_at",
-)  # fmt: skip
+# Without the estimated worth: it is stored without its currency, which the project may have
+# changed since. A draft has its price together with the currency.
+_ANALYSIS_FACTS: Final = ("fit_score", "est_hours_low", "est_hours_high", "created_at")
 
 
 def _read[T](reader: Open, work: Callable[[LaptopReader], T]) -> T:

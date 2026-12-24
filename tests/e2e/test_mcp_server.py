@@ -44,6 +44,10 @@ OTHER_LOGINS: dict[str, LiteralString] = {
     " GRANT fa_mcp TO passes_on WITH ADMIN OPTION",
     "owns_another": "CREATE ROLE owns_another LOGIN PASSWORD 'throwaway' IN ROLE fa_mcp;"
     " ALTER DATABASE postgres OWNER TO owns_another",
+    "disguised": "CREATE ROLE disguised LOGIN PASSWORD 'throwaway' IN ROLE mcp, fa_drafter;"
+    " ALTER ROLE disguised SET role = 'mcp'",
+    "makes_tables": "CREATE ROLE makes_tables LOGIN PASSWORD 'throwaway' IN ROLE fa_mcp;"
+    " GRANT TEMPORARY ON DATABASE app TO makes_tables",
     "makes_schemas": "CREATE ROLE makes_schemas LOGIN PASSWORD 'throwaway' IN ROLE fa_mcp;"
     " GRANT CREATE ON DATABASE app TO makes_schemas",
     "one_column": "CREATE ROLE one_column LOGIN PASSWORD 'throwaway' IN ROLE fa_mcp;"
@@ -191,12 +195,14 @@ def test_the_tools_get_nothing_that_writes(laptop: str) -> None:
 
 
 def test_pages_follow_each_other_without_a_gap(laptop: str) -> None:
-    (_, first), (_, last), (_, drafts) = ask(
+    (_, all_of_them), (_, first), (_, last), (_, drafts) = ask(
         laptop,
+        ("search_projects", {"cursor": "9" * 19}),
         ("search_projects", {"limit": 2}),
         ("search_projects", {"limit": 2, "cursor": "12"}),
         ("list_drafts", {"limit": 1}),
     )
+    assert [row["id"] for row in all_of_them["data"]] == [13, 12, 11]
     assert ([row["id"] for row in first["data"]], first["nextCursor"]) == ([13, 12], "12")
     assert ([row["id"] for row in last["data"]], last["nextCursor"]) == ([11], None)
     (newer,) = drafts["data"]
@@ -226,6 +232,7 @@ def test_a_project_is_shown_with_client_and_newest_analysis(laptop: str) -> None
     analysis = found["analysis"]
     assert (analysis["fit_score"], float(analysis["est_hours_low"])) == (70, 2.5)
     assert MAX_SHORT_BYTES < len(analysis["untrusted"].pop("competition_summary")) < 600
+    assert "worth_low_minor" not in analysis  # Nobody could say in which currency.
     assert analysis["untrusted"] == {"complexity": "low", "red_flags": "vague; wants it now"}
     # What strangers and models wrote stands nowhere else.
     for part in (project, client, analysis):
