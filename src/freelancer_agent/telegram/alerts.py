@@ -183,6 +183,12 @@ def cards_failed_alert(codes: Collection[str], run_url: str | None) -> Card:
     return _with_link("\n".join(lines), run_url)
 
 
+def digest_failed_alert(code: str, run_url: str | None) -> Card:
+    if not _CODE.fullmatch(code):
+        raise ValueError("a failure must be a short code")
+    return _with_link(f"The daily summary could not be made: {code}", run_url)
+
+
 def _split(codes: Collection[str]) -> tuple[list[str], list[str]]:
     """The messages about a cancelled draft that were not delivered, and the rest. Nobody
     repeats the first, and no card follows for that draft."""

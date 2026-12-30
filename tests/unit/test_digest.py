@@ -79,8 +79,7 @@ def test_everything_zero_or_unknown() -> None:
         "Projects: 0 seen, 0 triaged, 0 drafted\n"
         "Drafts: 0 approved, 0 rejected, 0 submitted, 0 failed, 0 waiting for you\n"
         "Model spend: 0.00 USD\n"
-        "Bids left: unknown\n"
-        "Actions minutes: unknown"
+        "Bids left: unknown"
     )
 
 

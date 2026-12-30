@@ -60,9 +60,7 @@ def render_digest(figures: DailyFigures) -> Card:
     else:
         lines.append(f"Bids left: {figures.bids_remaining}")
 
-    if figures.minutes_used is None:
-        lines.append("Actions minutes: unknown")
-    else:
+    if figures.minutes_used is not None:
         percent = (figures.minutes_used * 100) // figures.minutes_included
         lines.append(
             f"Actions minutes: {figures.minutes_used} of "
