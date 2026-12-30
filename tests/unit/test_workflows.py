@@ -264,7 +264,9 @@ def bash() -> str:
         return "bash"
     # Git has its program in several folders, and any of them can come first in the path.
     shells = (folder / "bin" / "bash.exe" for folder in Path(git).parents)
-    return str(next(shell for shell in shells if shell.exists()))
+    found = next((shell for shell in shells if shell.exists()), None)
+    assert found is not None, f"no bash of Git above {git}"
+    return str(found)
 
 
 def test_the_schedule_starts_a_run_in_every_active_hour() -> None:
