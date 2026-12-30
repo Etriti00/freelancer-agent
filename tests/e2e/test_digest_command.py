@@ -18,19 +18,26 @@ from tests.fixtures.telegram_stub import TelegramReply
 __all__ = ["config", "inside", "server", "world"]
 
 
-def test_the_summary_has_the_figures_of_the_day(world: World, config: Path) -> None:
+def test_the_summary_has_the_figures_of_the_day_before(world: World, config: Path) -> None:
     with world.admin.transaction():
-        for number in range(1, 5):
+        world.admin.execute("SET LOCAL session_replication_role = replica")
+        for number in range(1, 6):
             insert_open_draft(world.admin, number, "awaiting_approval")
+        for change in (
+            "UPDATE projects SET first_seen_at = now() - interval '1 day'",
+            # The fifth is of today: the summary of tomorrow has it.
+            "UPDATE drafts SET created_at = now() - interval '1 day' WHERE project_id < 5",
+        ):
+            world.admin.execute(change)
         world.admin.execute("UPDATE runtime_state SET paused = true WHERE id = 1")
     done = world.command("digest", config, FA_ANTHROPIC_API_KEY=None, FA_GITHUB_TOKEN=None)
     assert (done.code, [one["event"] for one in events(done.printed)]) == (0, ["digest_finished"])
     (card,) = world.cards()
     text = card["text"]
     assert text.startswith("Daily summary 20")
-    assert "Projects: 4 seen, 0 triaged, 4 drafted" in text
-    assert "4 waiting for you" in text
-    assert "Limits reached: drafts_per_day" in text
+    assert "Projects: 5 seen, 0 rated, 4 drafted\n" in text
+    assert "5 waiting for you" in text
+    assert "Limits reached: drafts per day" in text
     assert "Bids left: 6" in text
 
 
@@ -56,8 +63,8 @@ def test_a_summary_that_was_not_sent_is_a_failure(world: World, inside: Inside) 
     assert said == f"The daily summary could not be made: run_died\nRun: {RUN_LINK}"
 
 
-@pytest.mark.parametrize(("hours", "day"), [(-1, 30), (5, 30), (7, 31)])
-def test_a_late_run_is_still_about_the_day_that_ended(  # noqa: PLR0913, PLR0917
+@pytest.mark.parametrize(("hours", "day"), [(-1, 29), (0, 30), (23, 30), (24, 31)])
+def test_it_is_always_about_the_last_day_that_is_over(  # noqa: PLR0913, PLR0917
     world: World,
     config: Path,
     inside: Inside,

@@ -20,7 +20,9 @@ class DailyFigures:
     # Projects first seen on this day; the skip reasons are about the same projects.
     projects_seen: int
     projects_triaged: int
+    # Drafts of the hourly run, which the daily limit counts, and those of the laptop.
     drafts_created: int
+    drafts_from_laptop: int
     approved: int
     rejected: int
     submitted: int
@@ -32,8 +34,6 @@ class DailyFigures:
     limits_reached: tuple[str, ...]
     llm_cost_usd_micros: int
     bids_remaining: int | None
-    minutes_used: int | None
-    minutes_included: int
 
     def __post_init__(self) -> None:
         counts = [
@@ -42,6 +42,7 @@ class DailyFigures:
             self.projects_seen,
             self.projects_triaged,
             self.drafts_created,
+            self.drafts_from_laptop,
             self.approved,
             self.rejected,
             self.submitted,
@@ -52,12 +53,8 @@ class DailyFigures:
         for count in counts:
             if count < 0:
                 raise ValueError("counts cannot be negative")
-        if self.minutes_included <= 0:
-            raise ValueError("minutes_included must be positive")
         if self.bids_remaining is not None and self.bids_remaining < 0:
             raise ValueError("bids_remaining cannot be negative")
-        if self.minutes_used is not None and self.minutes_used < 0:
-            raise ValueError("minutes_used cannot be negative")
 
         if not all(_REASON_PATTERN.fullmatch(name) for name in self.limits_reached):
             raise ValueError("a limit must be a short code")

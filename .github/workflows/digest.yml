@@ -1,11 +1,11 @@
 name: digest
 
-# Sends the owner the summary of the day. It is off until AGENT_ENABLED is "true", like the
+# Sends the owner the summary of the day that is over. It is off until AGENT_ENABLED is "true", like the
 # hourly run, and a workflow of its own so that a failed hourly run cannot swallow it.
 on:
   schedule:
-    # After the last hourly run of the day.
-    - cron: "7 23 * * *"
+    # Later is fine: it is always about the last complete day.
+    - cron: "7 0 * * *"
       timezone: Europe/Belgrade
   workflow_dispatch:
 

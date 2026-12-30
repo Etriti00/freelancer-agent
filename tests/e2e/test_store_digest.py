@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -17,12 +18,32 @@ from tests.fixtures.postgres import as_role, insert_project, reset_role
 Conn = psycopg.Connection[Any]
 DAY = date(2026, 12, 30)
 OLD = timedelta(hours=20)
+NOTHING = DailyFigures(
+    day=DAY,
+    runs=0,
+    runs_failed=0,
+    projects_seen=0,
+    projects_triaged=0,
+    drafts_created=0,
+    drafts_from_laptop=0,
+    approved=0,
+    rejected=0,
+    submitted=0,
+    failed=0,
+    waiting=0,
+    skipped=(),
+    limits_reached=(),
+    llm_cost_usd_micros=0,
+    bids_remaining=None,
+)
 
 
-def figures(db: Conn, *, ago: timedelta = timedelta(hours=16)) -> DailyFigures:
+def figures(
+    db: Conn, *, ago: timedelta = timedelta(hours=16), until: timedelta = timedelta(1)
+) -> DailyFigures:
     as_role(db, "fa_drafter")
-    since = datetime.now(UTC) - ago
-    return DigestRepository(db).day_figures(DAY, since, minutes_included=2000)
+    now = datetime.now(UTC)
+    return DigestRepository(db).day_figures(DAY, now - ago, now + until)
 
 
 def event(
@@ -39,11 +60,11 @@ def event(
 
 def test_a_day_without_anything(db: Conn) -> None:
     found = figures(db)
-    assert (found.day, found.minutes_included) == (DAY, 2000)
+    assert found.day == DAY
     assert (found.runs, found.projects_seen, found.drafts_created, found.waiting) == (0, 0, 0, 0)
     assert (found.skipped, found.limits_reached, found.llm_cost_usd_micros) == ((), (), 0)
-    # Nobody has asked for these yet, which is not the same as none.
-    assert (found.bids_remaining, found.minutes_used) == (None, None)
+    # Nobody has asked for them yet, which is not the same as none.
+    assert found.bids_remaining is None
 
 
 def test_runs_count_with_those_that_never_ended(db: Conn) -> None:
@@ -83,7 +104,8 @@ def test_drafts_approvals_and_what_waits(db: Conn) -> None:
     db.execute("UPDATE drafts SET created_at = now() - %s WHERE id = %s", (OLD, old))
     db.execute("SET LOCAL session_replication_role = origin")
     found = figures(db)
-    assert (found.drafts_created, found.approved, found.waiting) == (3, 1, 2)
+    assert (found.drafts_created, found.drafts_from_laptop) == (2, 1)
+    assert (found.approved, found.waiting) == (1, 2)
 
 
 def test_events_count_once_and_only_from_who_may_cause_them(db: Conn) -> None:
@@ -107,7 +129,8 @@ def test_events_count_once_and_only_from_who_may_cause_them(db: Conn) -> None:
 
 
 @pytest.mark.parametrize(
-    ("reason", "limits"), [("caps_reached", ("bids_per_day",)), ("no_bids_left", ())]
+    ("reason", "limits"),
+    [("caps_reached", ("bids_per_day",)), ("no_bids_left", ("no_bids_left",)), ("paused", ())],
 )
 def test_a_bid_that_waited_for_the_daily_limit(
     db: Conn, reason: str, limits: tuple[str, ...]
@@ -127,6 +150,30 @@ def test_spend_of_the_day(db: Conn) -> None:
     assert figures(db).llm_cost_usd_micros == 750
 
 
-def test_a_time_without_a_zone_is_refused(db: Conn) -> None:
+def test_nothing_of_the_next_day_counts(db: Conn) -> None:
+    """The summary comes after midnight; those rows belong to the next one."""
+    draft = insert_open_draft(db, 1, "approved")
+    insert_open_draft(db, 2, "awaiting_approval", source="mcp")
+    db.execute("UPDATE projects SET disposition = 'skipped_filter', skip_reason = 'language'")
+    db.execute("INSERT INTO runs (kind, outcome, projects_triaged) VALUES ('hourly', 'failed', 3)")
+    db.execute(
+        "INSERT INTO llm_calls (trace_id, role, provider, model, prompt_version,"
+        " cost_usd_micros, outcome) VALUES ('t', 'triage', 'p', 'm', 'v', 700, 'ok')"
+    )
+    event(db, draft, "tap_rejected", "owner")
+    for status, reason in (("submitted", "caps_reached"), ("failed", "no_bids_left")):
+        event(db, draft, "draft_moved", to=status, reason=reason)
+    today = figures(db)
+    assert (today.runs, today.submitted, today.llm_cost_usd_micros) == (1, 1, 700)
+    reset_role(db)
+    found = figures(db, until=-timedelta(hours=1))
+    # Only what waits is about now.
+    assert found == replace(NOTHING, waiting=1)
+
+
+@pytest.mark.parametrize("which", [0, 1])
+def test_a_time_without_a_zone_is_refused(db: Conn, which: int) -> None:
+    times = [datetime(2026, 12, 30, tzinfo=UTC), datetime(2026, 12, 31, tzinfo=UTC)]
+    times[which] = times[which].replace(tzinfo=None)
     with pytest.raises(ValueError, match="timezone aware"):
-        DigestRepository(db).day_figures(DAY, datetime(2026, 12, 30), minutes_included=1)
+        DigestRepository(db).day_figures(DAY, times[0], times[1])

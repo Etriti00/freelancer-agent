@@ -106,11 +106,11 @@ def test_the_digest_job_gets_nothing_that_could_place_a_bid_or_ask_a_model() -> 
     assert given(DIGEST, "digest", "digest") == expected(secrets, {"AGENT_ENABLED"})
 
 
-def test_the_digest_comes_after_the_last_hourly_run() -> None:
+def test_the_digest_comes_after_midnight_and_before_the_first_hourly_run() -> None:
     (digest,) = yaml.safe_load(text_of(DIGEST))[True]["schedule"]
     (hourly,) = yaml.safe_load(text_of("hourly"))[True]["schedule"]
-    last = hourly["cron"].split()[1].partition("-")[2]
-    assert int(digest["cron"].split()[1]) > int(last)
+    first = hourly["cron"].split()[1].partition("-")[0]
+    assert int(digest["cron"].split()[1]) < int(first)
     assert digest["timezone"] == hourly["timezone"]
 
 

@@ -90,9 +90,6 @@ _LOG: Final = logging.getLogger("freelancer_agent.runner")
 SUCCESS: Final = 0
 FAILURE: Final = 1
 BAD_CONFIG: Final = 2
-# Of a private repository on the free plan, per month.
-MINUTES_INCLUDED: Final = 2000
-_DIGEST_DELAY: Final = timedelta(hours=6)
 _DIED: Final = "run_died"
 _LOCAL_URL: Final = re.compile(r"http://127\.0\.0\.1:[0-9]{1,5}(/[a-z0-9/._-]*)?")
 _NUMBER: Final = re.compile(r"[0-9]{1,19}")
@@ -420,7 +417,7 @@ def send_cards(env: Mapping[str, str]) -> int:
 
 
 def digest(env: Mapping[str, str]) -> int:
-    """Tell the owner what happened today. Changes nothing."""
+    """Tell the owner what happened on the last day that is over. Changes nothing."""
     if not _switch(env, "AGENT_ENABLED", default=False):
         log(_LOG, "nothing_to_do", reason="agent_disabled")
         return SUCCESS
@@ -429,13 +426,14 @@ def digest(env: Mapping[str, str]) -> int:
     telegram = _telegram(contact)
     config = load_config(Path(env.get("FA_CONFIG") or "config/config.yaml"))
     now = datetime.now(UTC)
-    # GitHub can start a run hours late, and it is still about the day that ended.
-    since = local_day_start(now - _DIGEST_DELAY, config)
+    until = local_day_start(now, config)
+    # Half a day before midnight is the day before, also when the clock changes.
+    since = local_day_start(until - timedelta(hours=12), config)
     day = since.astimezone(ZoneInfo(config.timezone)).date()
     with connect(require_secret("database_url")) as connection:
         repo = DigestRepository(connection)
-        figures = repo.day_figures(day, since, minutes_included=MINUTES_INCLUDED)
-        if repo.drafts_created_since(since) >= config.caps.max_drafts_per_day:
+        figures = repo.day_figures(day, since, until)
+        if figures.drafts_created >= config.caps.max_drafts_per_day:
             figures = replace(figures, limits_reached=("drafts_per_day", *figures.limits_reached))
     url = contact.endpoints.freelancer or config.api_base_url
     try:
