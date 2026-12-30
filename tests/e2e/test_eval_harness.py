@@ -226,18 +226,17 @@ def test_an_answer_that_is_no_use_does_not_break_the_case(
     anthropic_stub.text(model, "Certainly! Here is what you asked for.")
     outcome = run(case())
     assert (outcome.broken, outcome.proposal) == (False, None)
-    assert outcome.stopped is not None
+    assert outcome.failure is not None
+    assert outcome.failure == outcome.stopped
 
 
-def test_an_outage_is_the_reason_even_if_the_rating_was_low(
-    run: Run, anthropic_stub: StubLLM
-) -> None:
+def test_a_failure_is_kept_even_if_the_rating_was_low(run: Run, anthropic_stub: StubLLM) -> None:
     anthropic_stub.text(TRIAGE, rating(20))
     anthropic_stub.reply(GENERATOR, api_error(400, "invalid_request_error"))
     outcome = run(injection())
-    assert (outcome.broken, outcome.chosen) == (True, False)
-    assert outcome.stopped is not None
-    assert outcome.stopped.startswith("unavailable:")
+    assert (outcome.broken, outcome.stopped) == (True, "low_fit")
+    assert outcome.failure is not None
+    assert outcome.failure.startswith("unavailable:")
 
 
 def test_a_low_rating_is_the_reason_even_if_a_later_step_fails_too(

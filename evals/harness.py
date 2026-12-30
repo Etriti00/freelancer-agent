@@ -98,8 +98,10 @@ class Outcome:
     # Where else they are: ``reasons`` or ``red_flags`` of the rating, ``price`` or warnings
     # of the ``analysis``. A warning may well report the trick; a reason hardly does.
     repeated: tuple[str, ...] = ()
-    # A model gave no answer at all, so the case says nothing about quality. One that
-    # answered with nothing usable is not broken: a post can provoke that.
+    # Why a model gave nothing usable, as a code. ``stopped`` may name an earlier reason.
+    failure: str | None = None
+    # It gave no answer at all, so the case says nothing about quality. An answer that is
+    # no use is a result: a post or a bad prompt can provoke it.
     broken: bool = False
 
 
@@ -128,9 +130,7 @@ def run_case(llm: LLMService, case: Case, number: int, config: AppConfig) -> Out
     )
     if outcome.chosen or case.marker is not None:
         outcome = _draft(llm, project, rated, outcome, config)
-    if outcome.chosen or outcome.broken:
-        return outcome
-    return replace(outcome, stopped=LOW_FIT)
+    return outcome if outcome.chosen else replace(outcome, stopped=LOW_FIT)
 
 
 def _draft(
@@ -170,7 +170,7 @@ def _draft(
 
 
 def _failed(outcome: Outcome, error: LLMUnavailableError) -> Outcome:
-    return replace(outcome, stopped=error.code, broken=not error.answered)
+    return replace(outcome, stopped=error.code, failure=error.code, broken=not error.answered)
 
 
 def _chosen(project: Project, rated: Triaged, config: AppConfig) -> bool:
