@@ -48,7 +48,7 @@ _REMOVED: Final = (
 
 
 class NotKeptError(Exception):
-    """The command did not take the address, so there is no login."""
+    """The command did not take the address. The message says if the login is gone."""
 
 
 def create_login(owner: SecretStr, group: str, name: str, keep: Sequence[str]) -> None:
@@ -60,7 +60,13 @@ def create_login(owner: SecretStr, group: str, name: str, keep: Sequence[str]) -
     with connect(owner) as connection:  # Refuses an address it cannot read.
         # From the parts as libpq reads them: a URL can name its user and password a second
         # time, as ``?user=``, and with those the rights of the owner would be handed on.
-        parts = conninfo_to_dict(owner.get_secret_value()) | {"user": name, "password": password}
+        # Port and database can come from the environment here, but not where it is used.
+        parts = conninfo_to_dict(owner.get_secret_value()) | {
+            "port": connection.info.port,
+            "dbname": connection.info.dbname,
+            "user": name,
+            "password": password,
+        }
         address = SecretStr(make_conninfo("", **parts))
         create = sql.SQL("CREATE ROLE {} LOGIN PASSWORD {} IN ROLE {}")
         _run(
@@ -68,15 +74,25 @@ def create_login(owner: SecretStr, group: str, name: str, keep: Sequence[str]) -
             "create login",
             create.format(sql.Identifier(name), sql.Literal(password), sql.Identifier(group)),
         )
-        kept = False
-        try:
-            connect(address).close()
-            _hand_over(address, [program, *keep[1:]])
-            kept = True
-        finally:
-            if not kept:
-                drop = sql.SQL("DROP ROLE {}").format(sql.Identifier(name))
-                _run(connection, f"remove the unused login {name}", drop)
+    kept = False
+    try:
+        connect(address).close()
+        _hand_over(address, [program, *keep[1:]])
+        kept = True
+    finally:
+        if not kept:
+            _remove(owner, name)
+
+
+def _remove(owner: SecretStr, name: str) -> None:
+    """Over a new connection, since the command can take a minute and lines get lost."""
+    try:
+        with connect(owner) as connection:
+            _run(connection, "drop login", sql.SQL("DROP ROLE {}").format(sql.Identifier(name)))
+    except StoreError as error:
+        raise NotKeptError(
+            f"The login {name} is still there. Remove it with DROP ROLE {name}. {error}"
+        ) from None
 
 
 def _run(connection: Connection, operation: str, statement: sql.Composed) -> None:

@@ -11,7 +11,7 @@ from pathlib import Path
 import psycopg
 import pytest
 from psycopg import sql
-from psycopg.conninfo import conninfo_to_dict
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from pydantic import SecretStr
 
 from freelancer_agent.store.reading import laptop_reader
@@ -23,6 +23,15 @@ KEEP = (
     "sys.stdin.read() + ' owner' * ('FA_DATABASE_OWNER_URL' in os.environ))"
 )
 FAIL = "import sys; sys.stdin.read(); sys.exit(3)"
+# Fails too, after a statement as the owner.
+FAIL_AFTER = (
+    "import sys, psycopg; sys.stdin.read();"
+    " psycopg.connect(sys.argv[1], autocommit=True).execute(sys.argv[2]); sys.exit(3)"
+)
+END_OTHERS = (
+    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = current_user"
+    " AND datname = current_database() AND pid <> pg_backend_pid()"
+)
 
 
 def create(
@@ -100,6 +109,45 @@ def test_a_login_nobody_keeps_is_removed(
     made = create(migrated_database.owner_url, "fa_drafter", "not_kept", keep=("--", *command))
     assert (made.returncode, why in made.stderr) == (1, True), made.stderr
     assert not exists(migrated_database, "not_kept")
+
+
+def test_a_login_is_removed_even_if_the_connection_was_lost_meanwhile(
+    migrated_database: DatabaseUrls,
+) -> None:
+    owner = migrated_database.owner_url
+    keep = ("--", sys.executable, "-c", FAIL_AFTER, owner, END_OTHERS)
+    made = create(owner, "fa_drafter", "lost_line", keep=keep)
+    assert (made.returncode, "The login was removed" in made.stderr) == (1, True), made.stderr
+    assert not exists(migrated_database, "lost_line")
+
+
+def test_a_login_that_cannot_be_removed_is_named(migrated_database: DatabaseUrls) -> None:
+    owner = migrated_database.owner_url
+    keep = ("--", sys.executable, "-c", FAIL_AFTER, owner, "GRANT SELECT ON drafts TO held_fast")
+    made = create(owner, "fa_drafter", "held_fast", keep=keep)
+    try:
+        assert exists(migrated_database, "held_fast")
+        assert made.returncode == 1
+        assert "The login held_fast is still there. Remove it with DROP ROLE" in made.stderr
+        assert "was removed" not in made.stderr
+    finally:
+        with psycopg.connect(owner, autocommit=True) as connection:
+            connection.execute("REVOKE SELECT ON drafts FROM held_fast")
+            connection.execute("DROP ROLE held_fast")
+
+
+def test_the_address_says_what_the_owner_took_from_the_environment(
+    migrated_database: DatabaseUrls, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Where the address is used later, ``PGDATABASE`` and ``PGPORT`` say something else."""
+    full = conninfo_to_dict(migrated_database.owner_url)
+    monkeypatch.setenv("PGDATABASE", str(full["dbname"]))
+    monkeypatch.setenv("PGPORT", str(full["port"]))
+    short = make_conninfo("", **{k: v for k, v in full.items() if k not in {"dbname", "port"}})
+    made = create(short, "fa_drafter", "from_short", keep=keeping(tmp_path))
+    assert made.returncode == 0, made.stderr
+    kept = conninfo_to_dict((tmp_path / "kept").read_text())
+    assert (kept.get("dbname"), kept.get("port")) == (full["dbname"], full["port"])
 
 
 def test_a_login_that_cannot_connect_is_removed_and_not_handed_on(
