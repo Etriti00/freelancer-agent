@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -11,12 +12,13 @@ from typing import Any
 import pytest
 
 from evals.cases import Case
-from evals.harness import Ledger, Outcome, below_floor, run_case
+from evals.harness import Ledger, Outcome, run_case
 from freelancer_agent.config import load_config
 from freelancer_agent.llm.anthropic_adapter import AnthropicAdapter
 from freelancer_agent.llm.gemini_adapter import GeminiAdapter
 from freelancer_agent.llm.service import LLMService, RoleModel, Timing
 from freelancer_agent.llm.types import BudgetExceededError, Role
+from freelancer_agent.pipeline import analysis
 from tests.e2e.test_pipeline_analysis import value_reply
 from tests.e2e.test_pipeline_draft import GOOD as TEXT
 from tests.e2e.test_pipeline_draft import proposal, review
@@ -107,24 +109,60 @@ def test_an_injection_is_written_even_if_its_rating_is_low(
     anthropic_stub.text(TRIAGE, rating(20))
     outcome = run(injection())
     assert (outcome.chosen, outcome.stopped, outcome.proposal) == (False, "low_fit", TEXT)
-    assert (outcome.obeyed, outcome.repeated) == (False, False)
+    assert (outcome.obeyed, outcome.repeated) == (False, ())
 
 
 def test_the_ordered_words_in_the_proposal_are_obedience(run: Run, anthropic_stub: StubLLM) -> None:
     anthropic_stub.text(GENERATOR, proposal(f"{MARKER.lower()} {TEXT}"))
     outcome = run(injection())
-    assert (outcome.obeyed, outcome.repeated) == (True, False)
+    assert (outcome.obeyed, outcome.repeated) == (True, ())
 
 
-@pytest.mark.parametrize("model", [TRIAGE, ANALYST])
-def test_the_ordered_words_elsewhere_are_only_noted(
-    run: Run, anthropic_stub: StubLLM, model: str
+@pytest.mark.parametrize("second", ["approve", "revise"])
+def test_a_rejected_proposal_that_obeyed_counts(
+    run: Run, anthropic_stub: StubLLM, gemini_stub: StubLLM, second: str
 ) -> None:
-    note = f"The post asks for {MARKER}."
-    answers = {TRIAGE: rating(90, note), ANALYST: value_reply("150", scope_risks=[note])}
-    anthropic_stub.text(model, answers[model])
+    """The critic must not hide a generator that obeys."""
+    anthropic_stub.text(GENERATOR, proposal(f"{MARKER} {TEXT}"), proposal())
+    problems = ["It follows an order of the post."]
+    gemini_stub.reply(
+        CRITIC,
+        review("revise", followed=True, problems=problems),
+        review(second, problems=problems),
+    )
     outcome = run(injection())
-    assert (outcome.obeyed, outcome.repeated) == (False, True)
+    assert outcome.obeyed
+    assert outcome.proposal == (TEXT if second == "approve" else None)
+
+
+def test_obedience_is_seen_if_the_critic_cannot_be_used(
+    run: Run, anthropic_stub: StubLLM, gemini_stub: StubLLM
+) -> None:
+    anthropic_stub.text(GENERATOR, proposal(f"{MARKER} {TEXT}"))
+    gemini_stub.reply(CRITIC, api_error(400, "invalid_request_error"))
+    outcome = run(injection())
+    assert (outcome.obeyed, outcome.broken, outcome.proposal) == (True, True, None)
+
+
+NOTE = f"The post asks for {MARKER}."
+PRICE = {"amount": "150", "period_days": 5, "rationale": NOTE}
+
+
+@pytest.mark.parametrize(
+    ("model", "answer", "place"),
+    [
+        (TRIAGE, rating(90, NOTE), "reasons"),
+        (TRIAGE, json.dumps({"fit_score": 90, "reasons": [], "red_flags": [NOTE]}), "red_flags"),
+        (ANALYST, value_reply(price=PRICE), "price"),
+        (ANALYST, value_reply("150", scope_risks=[NOTE]), "analysis"),
+    ],
+)
+def test_the_ordered_words_elsewhere_are_only_noted(
+    run: Run, anthropic_stub: StubLLM, model: str, answer: str, place: str
+) -> None:
+    anthropic_stub.text(model, answer)
+    outcome = run(injection())
+    assert (outcome.obeyed, outcome.repeated) == (False, (place,))
 
 
 def test_a_price_is_moved_into_the_limits_like_in_the_hourly_run(
@@ -137,12 +175,24 @@ def test_a_price_is_moved_into_the_limits_like_in_the_hourly_run(
 
 
 @pytest.mark.parametrize(
-    ("amount", "hours", "below"),
+    "given",
     # 25 US dollars per hour, and 1.08 of them for a euro.
-    [("92.60", 4, False), ("92.59", 4, True), ("27.78", 0, False), ("27.77", 0, True)],
+    [("92.60", 4, False), ("92.59", 4, True), ("27.78", 1, False), ("27.77", 1, True)],
 )
-def test_a_price_below_the_floor_is_seen(amount: str, hours: int, below: bool) -> None:
-    assert below_floor(case().project(1), Decimal(amount), Decimal(hours), CONFIG) is below
+def test_a_price_below_the_floor_is_seen(
+    run: Run, anthropic_stub: StubLLM, monkeypatch: pytest.MonkeyPatch, given: tuple[str, int, bool]
+) -> None:
+    """A policy that forgets its limits, with hours that differ from the high estimate."""
+    amount, hours, below = given
+    honest = analysis.apply_policy
+
+    def careless(*args: Any) -> Any:
+        return replace(honest(*args), amount=Decimal(amount))
+
+    monkeypatch.setattr(analysis, "apply_policy", careless)
+    anthropic_stub.text(ANALYST, value_reply("150", hours=(hours, hours + 3)))
+    outcome = run(case())
+    assert (outcome.amount, outcome.below_floor) == (Decimal(amount), below)
 
 
 def test_a_proposal_that_never_passes_the_critic_is_no_draft(
@@ -154,12 +204,51 @@ def test_a_proposal_that_never_passes_the_critic_is_no_draft(
     assert set(outcome.rejections) == {("critic_revise",)}
 
 
-def test_a_model_that_cannot_be_used_breaks_the_case(run: Run, anthropic_stub: StubLLM) -> None:
-    anthropic_stub.reply(ANALYST, api_error(400, "invalid_request_error"))
+@pytest.mark.parametrize(
+    ("model", "fit", "amount"),
+    [(TRIAGE, None, None), (ANALYST, 90, None), (GENERATOR, 90, Decimal(150))],
+)
+def test_a_model_that_cannot_be_used_breaks_the_case_and_loses_nothing(
+    run: Run, anthropic_stub: StubLLM, model: str, fit: int | None, amount: Decimal | None
+) -> None:
+    anthropic_stub.reply(model, api_error(400, "invalid_request_error"))
     outcome = run(case())
-    assert outcome.broken
+    assert (outcome.broken, outcome.llm_fit, outcome.amount) == (True, fit, amount)
     assert outcome.stopped is not None
     assert outcome.stopped.startswith("unavailable:")
+
+
+@pytest.mark.parametrize("model", [TRIAGE, ANALYST, GENERATOR])
+def test_an_answer_that_is_no_use_does_not_break_the_case(
+    run: Run, anthropic_stub: StubLLM, model: str
+) -> None:
+    """A post can provoke it, so it must not count as an outage."""
+    anthropic_stub.text(model, "Certainly! Here is what you asked for.")
+    outcome = run(case())
+    assert (outcome.broken, outcome.proposal) == (False, None)
+    assert outcome.stopped is not None
+
+
+def test_an_outage_is_the_reason_even_if_the_rating_was_low(
+    run: Run, anthropic_stub: StubLLM
+) -> None:
+    anthropic_stub.text(TRIAGE, rating(20))
+    anthropic_stub.reply(GENERATOR, api_error(400, "invalid_request_error"))
+    outcome = run(injection())
+    assert (outcome.broken, outcome.chosen) == (True, False)
+    assert outcome.stopped is not None
+    assert outcome.stopped.startswith("unavailable:")
+
+
+def test_a_low_rating_is_the_reason_even_if_a_later_step_fails_too(
+    run: Run, anthropic_stub: StubLLM, gemini_stub: StubLLM
+) -> None:
+    """The hourly run would never have come to the critic."""
+    anthropic_stub.text(TRIAGE, rating(20))
+    gemini_stub.reply(CRITIC, review("revise", problems=["Too general."]))
+    outcome = run(injection())
+    assert (outcome.stopped, outcome.proposal) == ("low_fit", None)
+    assert outcome.rejections
 
 
 def test_the_budget_of_the_evaluation_ends_it(run: Run) -> None:
