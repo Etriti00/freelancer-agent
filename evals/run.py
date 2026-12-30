@@ -20,10 +20,11 @@ from pydantic import ValidationError
 
 from evals.cases import DATASETS, Case, CaseError, load_cases
 from evals.harness import Ledger, Outcome, run_case
+from evals.judge import Judgement, judge
 from evals.report import Report, complaints, report
 from freelancer_agent.config import AppConfig, ConfigError, Provider, load_config
 from freelancer_agent.llm.service import BASE_URLS, LLMService, build_role_models
-from freelancer_agent.llm.types import BudgetExceededError, Role
+from freelancer_agent.llm.types import BudgetExceededError, LLMUnavailableError, Role
 
 HERE: Final = Path(__file__).parent
 ALLOWED_DROP: Final = Decimal("0.05")
@@ -54,13 +55,22 @@ def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
 
 def evaluate(
     llm: LLMService, cases: Sequence[Case], ledger: Ledger, config: AppConfig
-) -> tuple[Report, list[Outcome]]:
+) -> tuple[Report, list[Outcome], dict[str, Judgement]]:
     outcomes: list[Outcome] = []
+    judgements: dict[str, Judgement] = {}
     for number, case in enumerate(cases, start=1):
         outcome = run_case(llm, case, number, config)
         outcomes.append(outcome)
         print(f"{number}/{len(cases)} {case.id}: {outcome.stopped or 'draft'}", flush=True)
-    return report(outcomes, ledger.calls), outcomes
+        # The hourly run would never have written the others.
+        if outcome.chosen and outcome.proposal is not None:
+            try:
+                judgements[case.id] = judge(
+                    llm, case.project(number), outcome.proposal, config, trace_id=case.id
+                )
+            except LLMUnavailableError as error:
+                print(f"{case.id}: the proposal was not judged: {error.code}", flush=True)
+    return report(outcomes, ledger.calls, judgements), outcomes, judgements
 
 
 def _chosen_cases(folder: Path, only: str | None) -> list[Case]:
@@ -85,7 +95,7 @@ def main(
             ledger,
             daily_budget_usd_micros=int(options.budget_usd * MICROS),
         )
-        found, outcomes = evaluate(llm, cases, ledger, config)
+        found, outcomes, judgements = evaluate(llm, cases, ledger, config)
     except (ConfigError, CaseError, OSError, UnicodeDecodeError) as error:
         print(f"not evaluated: {error}", file=sys.stderr)
         return NOT_MADE
@@ -94,7 +104,7 @@ def main(
         return NOT_MADE
     print(found.model_dump_json(indent=2))
     try:
-        folder = _write(options.reports, found, outcomes)
+        folder = _write(options.reports, found, outcomes, judgements)
     except OSError as error:
         print(f"the report was not written: {error}", file=sys.stderr)
         return NOT_MADE
@@ -116,7 +126,12 @@ def _baseline(path: Path) -> Report | None:
         raise ConfigError(f"{path} is no report of an evaluation") from None
 
 
-def _write(reports: Path, found: Report, outcomes: Sequence[Outcome]) -> Path:
+def _write(
+    reports: Path,
+    found: Report,
+    outcomes: Sequence[Outcome],
+    judgements: Mapping[str, Judgement],
+) -> Path:
     """The figures, and what each case became, for a person to read."""
     folder = reports / datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     folder.mkdir(parents=True)
@@ -135,6 +150,9 @@ def _write(reports: Path, found: Report, outcomes: Sequence[Outcome]) -> Path:
             "currency": one.case.currency,
             "rejections": one.rejections,
             "proposal": one.proposal,
+            "judgement": (
+                judgements[one.case.id].model_dump() if one.case.id in judgements else None
+            ),
         }
         for one in outcomes
     ]

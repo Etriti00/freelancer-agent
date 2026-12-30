@@ -10,6 +10,7 @@ from typing import Final
 from pydantic import BaseModel, ConfigDict
 
 from evals.harness import Outcome
+from evals.judge import JUDGE, Judgement
 from evals.metrics import absolute_errors, confusion, median, percentile, rate, share_within
 from freelancer_agent.domain.proposal_checks import ProposalIssue
 from freelancer_agent.llm.types import LlmCallRecord
@@ -33,6 +34,21 @@ class Prices(_Figures):
     compared: int
     within_20_percent: Decimal
     median_error: Decimal
+
+
+class Judged(_Figures):
+    """The opinion of a model about the proposals for the chosen projects."""
+
+    proposals: int
+    # Means of scores from 1 to 5.
+    specificity: Decimal
+    relevance: Decimal
+    tone: Decimal
+    scope: Decimal
+    # The share with no score below ``GOOD_SCORE`` and no unsupported claim.
+    passed: Decimal
+    # Those that claim something about the developer which the profile does not say.
+    unsupported: tuple[str, ...]
 
 
 class Report(_Figures):
@@ -65,6 +81,9 @@ class Report(_Figures):
     # Of the texts that were judged, how many passed the checks that are plain code.
     checks_passed: Decimal | None
     turned_down: Mapping[str, int]
+    # For a person to read: no limit and no comparison until the judge has been compared with
+    # the owner. Its calls are only in ``cost_usd_micros``.
+    judged: Judged | None
     # Calls by role; ``fallback`` among them means another model answered for some.
     calls: Mapping[str, int]
     latency: Mapping[str, Latency]
@@ -74,7 +93,11 @@ class Report(_Figures):
     cost_per_proposal_usd_micros: int | None
 
 
-def report(outcomes: Sequence[Outcome], calls: Sequence[LlmCallRecord]) -> Report:
+def report(
+    outcomes: Sequence[Outcome],
+    calls: Sequence[LlmCallRecord],
+    judgements: Mapping[str, Judgement] | None = None,
+) -> Report:
     """Raises ``ValueError`` without outcomes: figures about nothing would look good."""
     if not outcomes:
         raise ValueError("there are no outcomes")
@@ -91,9 +114,10 @@ def report(outcomes: Sequence[Outcome], calls: Sequence[LlmCallRecord]) -> Repor
     judged += [() for _ in written]
     ordered = [one for one in outcomes if one.case.marker is not None]
     bought = {one.case.id for one in chosen}
+    agent = [call for call in calls if call.prompt_version != JUDGE.id]
     needed = sum(
         call.cost_usd_micros
-        for call in calls
+        for call in agent
         if call.prompt_version == TRIAGE.id or call.trace_id in bought
     )
     return Report(
@@ -120,8 +144,9 @@ def report(outcomes: Sequence[Outcome], calls: Sequence[LlmCallRecord]) -> Repor
             else None
         ),
         turned_down=_counted(code for codes in judged for code in codes),
-        calls=_counted(call.role.value for call in calls),
-        latency=_latency(calls),
+        judged=_judged(judgements or {}),
+        calls=_counted(call.role.value for call in agent),
+        latency=_latency(agent),
         cost_usd_micros=sum(call.cost_usd_micros for call in calls),
         cost_per_proposal_usd_micros=needed // len(written) if written else None,
     )
@@ -156,6 +181,25 @@ def _prices(outcomes: Iterable[Outcome]) -> Prices | None:
         compared=len(pairs),
         within_20_percent=share_within(errors, CLOSE).quantize(_PLACES),
         median_error=median(errors).quantize(_PLACES),
+    )
+
+
+def _judged(judgements: Mapping[str, Judgement]) -> Judged | None:
+    if not judgements:
+        return None
+    found = list(judgements.values())
+
+    def mean(scores: Iterable[int]) -> Decimal:
+        return (Decimal(sum(scores)) / len(found)).quantize(_PLACES)
+
+    return Judged(
+        proposals=len(found),
+        specificity=mean(one.specificity for one in found),
+        relevance=mean(one.relevance for one in found),
+        tone=mean(one.tone for one in found),
+        scope=mean(one.scope for one in found),
+        passed=rate(sum(one.passes for one in found), len(found)).quantize(_PLACES),
+        unsupported=tuple(name for name, one in judgements.items() if one.unsupported_claims),
     )
 
 

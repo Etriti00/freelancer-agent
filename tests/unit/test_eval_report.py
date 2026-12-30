@@ -10,7 +10,8 @@ import pytest
 
 from evals.cases import Case
 from evals.harness import Outcome
-from evals.report import Latency, Prices, Report, complaints, report
+from evals.judge import JUDGE, Judgement
+from evals.report import Judged, Latency, Prices, Report, complaints, report
 from freelancer_agent.domain.proposal_checks import ProposalIssue
 from freelancer_agent.llm.types import LlmCallRecord, Role
 from freelancer_agent.pipeline.analysis import TRIAGE
@@ -198,3 +199,34 @@ def test_a_rating_by_the_fallback_model_is_part_of_the_cost() -> None:
     calls = [call(Role.TRIAGE, 1, 30), call(Role.FALLBACK, 1, 40, 2)]
     found = report(cases, calls)
     assert (found.cost_per_proposal_usd_micros, found.calls) == (70, {"fallback": 1, "triage": 1})
+
+
+def judgement(*scores: int, claims: tuple[str, ...] = ()) -> Judgement:
+    names = ("specificity", "relevance", "tone", "scope")
+    given = dict(zip(names, scores, strict=True))
+    return Judgement.model_validate({**given, "unsupported_claims": claims})
+
+
+def test_the_judge_is_reported_apart_from_the_agent() -> None:
+    cases = [outcome(n, chosen=True, proposal="A") for n in (1, 2, 3)]
+    calls = [call(Role.TRIAGE, 10, 30), call(Role.FALLBACK, 9000, 60, prompt=JUDGE.id)]
+    opinions = {
+        "fit-01": judgement(5, 4, 4, 4),
+        "fit-02": judgement(5, 5, 5, 5, claims=("I built 40 shops.",)),
+        "fit-03": judgement(1, 4, 4, 5),
+    }
+    found = report(cases, calls, opinions)
+    assert found.judged == Judged(
+        proposals=3,
+        specificity=Decimal("3.667"),
+        relevance=Decimal("4.333"),
+        tone=Decimal("4.333"),
+        scope=Decimal("4.667"),
+        passed=Decimal("0.333"),
+        unsupported=("fit-02",),
+    )
+    # What it costs to look must not look like a dearer or slower agent.
+    assert (found.cost_usd_micros, found.cost_per_proposal_usd_micros) == (90, 10)
+    assert (found.calls, set(found.latency)) == ({"triage": 1}, {"triage"})
+    assert complaints(found, None, allowed_drop=DROP) == ()
+    assert report(cases, calls).judged is None

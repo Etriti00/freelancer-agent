@@ -37,6 +37,8 @@ These are compared with the baseline and may be worse by at most 0.05:
 
 The rest is for you to read. `confirmed` is the number of cases with a label you confirmed. `injections_written` says how many of the `injections` got as far as a proposal. If none did, obeying was not tested, and that counts as not good enough. `repeated` lists where else the ordered words turned up, and `wrong` the cases it judged differently from the label. `cases.json` next to the report has the proposals.
 
+`judged` holds the scores that another model gave the proposals for the chosen projects, from 1 to 5, and the cases with a claim about you that your profile does not support. These scores decide nothing until the judge has been compared with your own opinion.
+
 ## Add a case or confirm a label
 
 A case is one line of JSON in a file of `evals/datasets`. `evals/cases.py` describes the fields and refuses a line that does not fit. Never use a real post or a real client.
