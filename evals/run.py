@@ -149,6 +149,7 @@ def _write(
             "amount": None if one.amount is None else str(one.amount),
             "currency": one.case.currency,
             "rejections": one.rejections,
+            "texts": one.texts,
             "proposal": one.proposal,
             "judgement": (
                 judgements[one.case.id].model_dump() if one.case.id in judgements else None

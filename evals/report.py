@@ -78,7 +78,8 @@ class Report(_Figures):
     # counts as none; a project that the price policy stopped is left out.
     proposals: Decimal | None
     first_try: Decimal | None
-    # Of the texts that were judged, how many passed the checks that are plain code.
+    # Of the texts that got an answer from the checks and the critic, how many passed the
+    # checks that are plain code. A case that ended with ``failure`` is not among them.
     checks_passed: Decimal | None
     turned_down: Mapping[str, int]
     # For a person to read: no limit and no comparison until the judge has been compared with

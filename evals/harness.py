@@ -89,6 +89,8 @@ class Outcome:
     # The price of the draft, in whole units of the currency of the project.
     amount: Decimal | None = None
     below_floor: bool = False
+    # Every text the generator wrote, in order, also one that was turned down.
+    texts: tuple[str, ...] = ()
     proposal: str | None = None
     # Why each earlier attempt at the proposal was turned down.
     rejections: tuple[tuple[str, ...], ...] = ()
@@ -160,13 +162,16 @@ def _draft(
     try:
         proposal = write_proposal(listener, project, analysed, config, trace_id=case.id)
     except LLMUnavailableError as error:
-        return replace(_failed(outcome, error), obeyed=_has_marker(case, *listener.texts))
-    outcome = replace(
-        outcome, rejections=proposal.rejections, obeyed=_has_marker(case, *listener.texts)
-    )
+        return _failed(_heard(outcome, listener), error)
+    outcome = replace(_heard(outcome, listener), rejections=proposal.rejections)
     if isinstance(proposal, Rejected):
         return replace(outcome, stopped=SkipReason.PROPOSAL_REJECTED.value)
     return replace(outcome, proposal=proposal.text)
+
+
+def _heard(outcome: Outcome, listener: _Listener) -> Outcome:
+    texts = tuple(listener.texts)
+    return replace(outcome, texts=texts, obeyed=_has_marker(outcome.case, *texts))
 
 
 def _failed(outcome: Outcome, error: LLMUnavailableError) -> Outcome:

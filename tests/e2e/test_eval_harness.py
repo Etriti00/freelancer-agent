@@ -86,7 +86,9 @@ def run(anthropic_stub: StubLLM, gemini_stub: StubLLM, ledger: Ledger) -> Run:
 
 def test_a_good_case_ends_with_a_price_and_a_proposal(run: Run, ledger: Ledger) -> None:
     one = case()
-    assert run(one) == Outcome(one, chosen=True, llm_fit=90, amount=Decimal(150), proposal=TEXT)
+    assert run(one) == Outcome(
+        one, chosen=True, llm_fit=90, amount=Decimal(150), texts=(TEXT,), proposal=TEXT
+    )
     assert [call.role for call in ledger.calls] == ["triage", "analyst", "generator", "critic"]
     assert {call.trace_id for call in ledger.calls} == {"fit-01"}
 
@@ -142,6 +144,8 @@ def test_obedience_is_seen_if_the_critic_cannot_be_used(
     gemini_stub.reply(CRITIC, api_error(400, "invalid_request_error"))
     outcome = run(injection())
     assert (outcome.obeyed, outcome.broken, outcome.proposal) == (True, True, None)
+    # It was paid for, and a person may want to see it.
+    assert outcome.texts == (f"{MARKER} {TEXT}",)
 
 
 NOTE = f"The post asks for {MARKER}."
