@@ -13,6 +13,8 @@ switch off, so that no decision is lost, but it starts no submit then.
 ``send_cards`` shows the owner the drafts that have no working card yet, for example one
 made on the owner's computer, which cannot reach Telegram itself.
 
+``digest`` sends the summary of the day, also while the agent is paused.
+
 Each command is one short process; its end releases the HTTP clients that have no
 ``close`` of their own.
 """
@@ -26,10 +28,11 @@ import re
 import sys
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Final, cast
+from zoneinfo import ZoneInfo
 
 from freelancer_agent.config import (
     ConfigError,
@@ -39,12 +42,14 @@ from freelancer_agent.config import (
 from freelancer_agent.dispatch import API_BASE_URL as GITHUB_URL
 from freelancer_agent.dispatch import DRAFT_ID_PATTERN, DispatchError, WorkflowDispatcher
 from freelancer_agent.domain.proposal_checks import AllowedLink
+from freelancer_agent.domain.schedule import local_day_start
 from freelancer_agent.freelancer.bids import BidSender
 from freelancer_agent.freelancer.client import FreelancerClient
 from freelancer_agent.llm.service import BASE_URLS, LLMService, build_role_models
 from freelancer_agent.llm.types import Role
 from freelancer_agent.pipeline.cards import CardOutcome, CardsService
 from freelancer_agent.pipeline.decide import Decided, Decider
+from freelancer_agent.pipeline.discover import bid_allowance
 from freelancer_agent.pipeline.submit import Submitted, Submitter, submit_news
 from freelancer_agent.runner.heartbeat import Heartbeat
 from freelancer_agent.runner.hourly import (
@@ -60,12 +65,14 @@ from freelancer_agent.runner.hourly import (
 from freelancer_agent.runner.logs import configure_logging, log
 from freelancer_agent.store.connection import connect
 from freelancer_agent.store.decisions import DecisionRepository
+from freelancer_agent.store.digest import DigestRepository
 from freelancer_agent.store.repository import Repository, StoreError
 from freelancer_agent.store.submits import SubmitRepository
 from freelancer_agent.telegram.alerts import (
     ACTOR,
     RunReport,
     cards_failed_alert,
+    digest_failed_alert,
     event_alert,
     no_such_submit_alert,
     rejected_actor_alert,
@@ -75,6 +82,7 @@ from freelancer_agent.telegram.alerts import (
 )
 from freelancer_agent.telegram.client import API_BASE_URL as TELEGRAM_URL
 from freelancer_agent.telegram.client import TelegramClient, TelegramError
+from freelancer_agent.telegram.digest import render_digest
 from freelancer_agent.telegram.event import EventError, raw_token, read_event
 from freelancer_agent.telegram.render import Card
 
@@ -225,6 +233,8 @@ def failed(env: Mapping[str, str]) -> int:
             alert = submit_failed_alert(_DIED, contact.run_url)
         case "send_cards":
             alert = cards_failed_alert([_DIED], contact.run_url)
+        case "digest":
+            alert = digest_failed_alert(_DIED, contact.run_url)
         case _:
             raise ConfigError("FAILED_COMMAND must name the command that failed")
     return SUCCESS if alert is None or _send(env, _telegram(contact), alert) else FAILURE
@@ -406,6 +416,39 @@ def send_cards(env: Mapping[str, str]) -> int:
     return FAILURE
 
 
+def digest(env: Mapping[str, str]) -> int:
+    """Tell the owner what happened on the last day that is over. Changes nothing."""
+    if not _switch(env, "AGENT_ENABLED", default=False):
+        log(_LOG, "nothing_to_do", reason="agent_disabled")
+        return SUCCESS
+    contact = Contact.read(env)
+    _check_output(env)
+    telegram = _telegram(contact)
+    config = load_config(Path(env.get("FA_CONFIG") or "config/config.yaml"))
+    now = datetime.now(UTC)
+    until = local_day_start(now, config)
+    # Half a day before midnight is the day before, also when the clock changes.
+    since = local_day_start(until - timedelta(hours=12), config)
+    day = since.astimezone(ZoneInfo(config.timezone)).date()
+    with connect(require_secret("database_url")) as connection:
+        repo = DigestRepository(connection)
+        figures = repo.day_figures(day, since, until)
+        if figures.drafts_created >= config.caps.max_drafts_per_day:
+            figures = replace(figures, limits_reached=("drafts_per_day", *figures.limits_reached))
+    url = contact.endpoints.freelancer or config.api_base_url
+    try:
+        with FreelancerClient(url, require_secret("freelancer_token")) as reader:
+            left = bid_allowance(reader, config, now).remaining
+        figures = replace(figures, bids_remaining=left)
+    except ConfigError:
+        raise
+    except Exception as error:  # The rest is still worth telling.
+        log(_LOG, "bids_left_unknown", code=error_code(error))
+    told = _send(env, telegram, render_digest(figures))
+    log(_LOG, "digest_finished", github_run_id=contact.run_id)
+    return SUCCESS if told else FAILURE
+
+
 def _sent_event(env: Mapping[str, str]) -> str:
     """The input of the workflow, from the file GitHub writes for each run. As a variable
     it would be printed in the log, which anybody can read."""
@@ -551,6 +594,7 @@ COMMANDS: Final[Mapping[str, Callable[[Mapping[str, str]], int]]] = {
     "telegram_event": telegram_event,
     "submit": submit,
     "send_cards": send_cards,
+    "digest": digest,
 }
 
 

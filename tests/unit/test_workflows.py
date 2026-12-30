@@ -30,6 +30,7 @@ SWITCHES = {"AGENT_ENABLED", "SUBMIT_ENABLED", "DRY_RUN"}
 JOB_TOKEN = {"FA_GITHUB_TOKEN": "${{ github.token }}"}
 EVENT = "telegram-event"
 LATER = "mcp-dispatch"
+DIGEST = "digest"
 # Every job that holds secrets: its workflow, its name, its command and its environment.
 SECRET_JOBS = [
     ("hourly", "run", "hourly", "runner"),
@@ -37,6 +38,7 @@ SECRET_JOBS = [
     (EVENT, "submit", "submit", "runner"),
     (LATER, "submit", "submit", "runner"),
     (LATER, "send_cards", "send_cards", "runner"),
+    (DIGEST, "digest", "digest", "runner"),
 ]
 every_secret_job = pytest.mark.parametrize(
     ("workflow", "name", "command", "environment"), SECRET_JOBS, ids=str
@@ -99,6 +101,20 @@ def test_the_cards_job_gets_nothing_that_could_place_a_bid() -> None:
     )
 
 
+def test_the_digest_job_gets_nothing_that_could_place_a_bid_or_ask_a_model() -> None:
+    secrets = {*TELL, "FA_DATABASE_URL", "FA_FREELANCER_TOKEN"}
+    assert given(DIGEST, "digest", "digest") == expected(secrets, {"AGENT_ENABLED"})
+
+
+def test_the_digest_comes_right_before_the_first_hourly_run() -> None:
+    (digest,) = yaml.safe_load(text_of(DIGEST))[True]["schedule"]
+    (hourly,) = yaml.safe_load(text_of("hourly"))[True]["schedule"]
+    minute, first = hourly["cron"].split()[0], hourly["cron"].split()[1].partition("-")[0]
+    assert digest["cron"].split()[1] == first
+    assert int(digest["cron"].split()[0]) < int(minute)
+    assert digest["timezone"] == hourly["timezone"]
+
+
 def test_the_event_is_put_nowhere_that_is_printed() -> None:
     """The log is public, and an expression inside a command would run what it says."""
     workflow = yaml.safe_load(text_of(EVENT))
@@ -119,9 +135,10 @@ def test_the_event_is_put_nowhere_that_is_printed() -> None:
 
 
 def test_only_main_reaches_the_secrets_and_only_the_switch_starts_a_submit() -> None:
-    run, decide, submit, later, cards = (jobs(w)[name]["if"] for w, name, *_ in SECRET_JOBS)
+    conditions = [jobs(w)[name]["if"] for w, name, *_ in SECRET_JOBS]
+    run, decide, submit, later, cards, digest = conditions
     main, on = "github.ref == 'refs/heads/main'", "vars.AGENT_ENABLED == 'true'"
-    assert run == f"{main} && {on}"
+    assert run == digest == f"{main} && {on}"
     assert later == f"{main} && {on} && inputs.task == 'submit'"
     assert cards == f"{main} && {on} && inputs.task == 'send_cards'"
     assert decide == main
@@ -130,12 +147,12 @@ def test_only_main_reaches_the_secrets_and_only_the_switch_starts_a_submit() -> 
 
 
 def test_every_job_may_do_only_what_it_needs() -> None:
-    for workflow in ("hourly", EVENT, LATER):
+    for workflow in ("hourly", EVENT, LATER, DIGEST):
         assert yaml.safe_load(text_of(workflow))["permissions"] == {}
     read = {"contents": "read"}
     starts = read | {"actions": "write"}
     given = [jobs(workflow)[name]["permissions"] for workflow, name, *_ in SECRET_JOBS]
-    assert given == [starts, starts, read, read, read]
+    assert given == [starts, starts, read, read, read, read]
 
 
 def test_a_bid_that_waited_goes_out_exactly_like_one_that_did_not() -> None:
@@ -184,7 +201,7 @@ def test_no_secret_is_in_reach_of_what_installs_the_packages(
 
 def test_every_job_installs_the_same_checked_uv() -> None:
     pins: set[tuple[str, str]] = set()
-    for one in [one for w in ("ci", "hourly", EVENT, LATER) for one in jobs(w).values()]:
+    for one in [one for w in ("ci", "hourly", EVENT, LATER, DIGEST) for one in jobs(w).values()]:
         (setup,) = [s["with"] for s in one["steps"] if "setup-uv@" in s.get("uses", "")]
         pins.add((setup["version"], setup["checksum"]))
     assert len(pins) == 1
@@ -221,8 +238,9 @@ def test_the_owner_can_still_be_told_after_any_step_was_killed(
             "The card of a new draft may be missing: setup."
             " If the draft still waits, the next hourly run in your active hours sends it.",
         ),
+        (DIGEST, "digest", "The daily summary could not be made: setup."),
     ],
-    ids=["hourly", "decide", "submit", "send_cards"],
+    ids=["hourly", "decide", "submit", "send_cards", "digest"],
 )
 def test_a_failed_setup_is_told_with_nothing_but_curl(  # noqa: PLR0913, PLR0917
     telegram_stub: StubTelegram, tmp_path: Path, workflow: str, name: str, says: str, refused: bool
