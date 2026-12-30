@@ -9,12 +9,15 @@ from typing import Any
 
 import pytest
 
+from freelancer_agent.domain.digest import DailyFigures
 from freelancer_agent.domain.text_scan import utf16_length
-from freelancer_agent.telegram.digest import DailyFigures, render_digest
+from freelancer_agent.telegram.digest import render_digest
 from freelancer_agent.telegram.render import MAX_MESSAGE_UNITS
 
 NORMAL = DailyFigures(
     day=date(2026, 12, 22),
+    runs=16,
+    runs_failed=1,
     projects_seen=120,
     projects_triaged=14,
     drafts_created=2,
@@ -22,7 +25,9 @@ NORMAL = DailyFigures(
     rejected=1,
     submitted=1,
     failed=0,
+    waiting=0,
     skipped=(("too_many_bids", 40), ("language", 12)),
+    limits_reached=("drafts_per_day",),
     llm_cost_usd_micros=420_000,
     bids_remaining=3,
     minutes_used=820,
@@ -31,6 +36,8 @@ NORMAL = DailyFigures(
 
 ZERO = DailyFigures(
     day=date(2026, 12, 22),
+    runs=0,
+    runs_failed=0,
     projects_seen=0,
     projects_triaged=0,
     drafts_created=0,
@@ -38,7 +45,9 @@ ZERO = DailyFigures(
     rejected=0,
     submitted=0,
     failed=0,
+    waiting=0,
     skipped=(),
+    limits_reached=(),
     llm_cost_usd_micros=0,
     bids_remaining=None,
     minutes_used=None,
@@ -51,9 +60,11 @@ def test_normal_day_matches_exact_text() -> None:
     assert card.buttons == ()
     assert card.text == (
         "Daily summary 2026-12-22\n"
+        "Runs: 16, 1 failed\n"
         "Projects: 120 seen, 14 triaged, 2 drafted\n"
-        "Drafts: 1 approved, 1 rejected, 1 submitted, 0 failed\n"
+        "Drafts: 1 approved, 1 rejected, 1 submitted, 0 failed, 0 waiting for you\n"
         "Skipped: too_many_bids 40, language 12\n"
+        "Limits reached: drafts_per_day\n"
         "Model spend: 0.42 USD\n"
         "Bids left: 3\n"
         "Actions minutes: 820 of 2000 this month (41 percent)"
@@ -64,8 +75,9 @@ def test_everything_zero_or_unknown() -> None:
     card = render_digest(ZERO)
     assert card.text == (
         "Daily summary 2026-12-22\n"
+        "Runs: 0, 0 failed\n"
         "Projects: 0 seen, 0 triaged, 0 drafted\n"
-        "Drafts: 0 approved, 0 rejected, 0 submitted, 0 failed\n"
+        "Drafts: 0 approved, 0 rejected, 0 submitted, 0 failed, 0 waiting for you\n"
         "Model spend: 0.00 USD\n"
         "Bids left: unknown\n"
         "Actions minutes: unknown"
@@ -142,6 +154,12 @@ def test_minutes_percent_rounded_down() -> None:
     assert "(40 percent)" in card.text
 
 
+def test_the_owner_is_warned_from_70_percent_of_the_minutes() -> None:
+    warning = "Few Actions minutes are left"
+    assert warning in render_digest(replace(NORMAL, minutes_used=1400)).text
+    assert warning not in render_digest(replace(NORMAL, minutes_used=1399)).text
+
+
 def test_minutes_percent_over_100() -> None:
     fig = replace(NORMAL, minutes_used=2500, minutes_included=2000)
     card = render_digest(fig)
@@ -161,6 +179,9 @@ def test_minutes_percent_over_100() -> None:
                 "rejected",
                 "submitted",
                 "failed",
+                "runs",
+                "runs_failed",
+                "waiting",
                 "llm_cost_usd_micros",
                 "bids_remaining",
                 "minutes_used",
@@ -168,6 +189,7 @@ def test_minutes_percent_over_100() -> None:
         ),
         ({"skipped": (("reason", -1),)}, "negative"),
         ({"minutes_included": 0}, "positive"),
+        ({"limits_reached": ("Free text",)}, "short code"),
         ({"skipped": (("reason", 1), ("reason", 2))}, "duplicate reason"),
         *(
             ({"skipped": ((code, 1),)}, "short code")
@@ -183,8 +205,14 @@ def test_impossible_figures_are_refused(changes: dict[str, Any], message: str) -
 def test_the_longest_digest_fits_one_message() -> None:
     most = 2**63 - 1
     counts = {
-        field.name: most for field in fields(DailyFigures) if field.name not in ("day", "skipped")
+        field.name: most
+        for field in fields(DailyFigures)
+        if field.name not in ("day", "skipped", "limits_reached")
     }
     codes = tuple(("a" * 63 + letter, most) for letter in ascii_lowercase)
-    card = render_digest(DailyFigures(day=date(9999, 12, 31), skipped=codes, **counts))
+    card = render_digest(
+        DailyFigures(
+            day=date(9999, 12, 31), skipped=codes, limits_reached=("a" * 64,) * 2, **counts
+        )
+    )
     assert utf16_length(card.text) <= MAX_MESSAGE_UNITS
