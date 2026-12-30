@@ -170,7 +170,7 @@ def new_bid_draft(
     )
 
 
-def _developer(config: AppConfig) -> str:
+def developer_section(config: AppConfig) -> str:
     profile = config.profile
     links = ", ".join(profile.allowed_links) or "none"
     return facts(
@@ -179,7 +179,7 @@ def _developer(config: AppConfig) -> str:
     )
 
 
-def _project_sections(project: Project) -> list[str]:
+def project_sections(project: Project) -> list[str]:
     return [
         facts("facts", project_lines(project)),
         untrusted("project_title", clip(project.title, TITLE_BYTES)),
@@ -190,7 +190,7 @@ def _project_sections(project: Project) -> list[str]:
 def _generator_request(
     project: Project, analysed: Analysed, config: AppConfig, rejection: _Rejection | None
 ) -> str:
-    sections = [*_project_sections(project), _estimate(analysed), _developer(config)]
+    sections = [*project_sections(project), _estimate(analysed), developer_section(config)]
     if rejection is not None:
         sections.extend(_rejection_sections(rejection))
     return "\n\n".join(sections)
@@ -234,9 +234,9 @@ def _critic_request(
     checks = ", ".join(warning.value for warning in warnings) or "none"
     return "\n\n".join(
         (
-            *_project_sections(project),
+            *project_sections(project),
             _estimate(analysed),
-            _developer(config),
+            developer_section(config),
             facts("checks", [f"warnings: {checks}"]),
             untrusted("proposal", text),
         )
