@@ -72,7 +72,7 @@ Create `runner` and `approver` under Settings, Environments. In each, choose **S
 for name in FA_OWNER_CHAT_ID FA_TELEGRAM_BOT_TOKEN FA_FREELANCER_TOKEN \
   FA_ANTHROPIC_API_KEY FA_OPENAI_API_KEY FA_GEMINI_API_KEY
 do hidden "$name" | gh secret set "$name" --env runner; done
-hidden FA_HEARTBEAT_URL | gh secret set FA_HEARTBEAT_URL --env runner   # Once the monitor exists.
+hidden FA_HEARTBEAT_URL | gh secret set FA_HEARTBEAT_URL --env runner   # Leave this line out until the monitor exists.
 for name in FA_OWNER_CHAT_ID FA_TELEGRAM_BOT_TOKEN
 do hidden "$name" | gh secret set "$name" --env approver; done
 ```
@@ -84,7 +84,7 @@ new_login fa_drafter runner_1 -- gh secret set FA_DATABASE_URL --env runner
 new_login fa_approver approver_1 -- gh secret set FA_DATABASE_URL --env approver
 ```
 
-If the command after `--` fails, the login is removed again. Correct the cause and repeat the line.
+Each line ends with `The login runner_1 works and its address is kept.`, with its own name. If the command after `--` fails, the login is removed again. Correct the cause and repeat the line.
 
 The chat id is your own Telegram user id. It is a secret only because the logs are public.
 
@@ -190,7 +190,7 @@ Go through all of them after the first setup and after every change of a secret 
    unset path worker
    gh run list --workflow telegram-event.yml --limit 3
    ```
-6. **Nothing of the relay is left on this computer.** `pnpm exec wrangler whoami` in `worker/` says that you are not logged in, and `ls ~/Downloads/*.pem` finds nothing. `uv run keyring del freelancer-agent database_owner_url` must end with `PasswordDeleteError`, since nothing of that name is stored here. If it ends without a word, it has just removed one.
+6. **Nothing of the relay is left on this computer.** `pnpm exec wrangler whoami` in `worker/` says that you are not logged in, and `ls ~/Downloads/*.pem` finds nothing. `uv run keyring del freelancer-agent database_owner_url` must end with `PasswordDeleteError`, since nothing of that name is stored here. If it ends without a word, it has just removed one. That address lay on this disk and still works, so treat it as leaked: do the steps under "If the address of the owner has leaked".
 7. **Pause and resume.** Send `/pause`, tap the button, and check with `/status`. Then the same with `/resume`.
 8. **Dry run.** Set the switches and, within the active hours of `config/config.yaml` (07:00 to 23:00 in Belgrade), start the hourly run by hand:
 
@@ -202,7 +202,7 @@ Go through all of them after the first setup and after every change of a secret 
    ```
 
    Cards arrive that say `TEST RUN` and whose buttons do nothing. A run that finds no fitting project sends none, so this may need a later run.
-9. **The job for waiting bids starts and sends nothing by mistake.** With the switches as in check 8, run `gh workflow run mcp-dispatch.yml -f task=submit -f draft_id=none`. The bot must tell you that a submit was started without a valid draft id.
+9. **The job for waiting bids starts and sends nothing by mistake.** With the switches as in check 8, run `gh workflow run mcp-dispatch.yml -f task=submit -f draft_id=none`. The bot must tell you that a submit was started without a valid draft id. The run itself ends red, and that is right.
 
 Before `DRY_RUN` goes to `false`, the monitor must exist and `FA_HEARTBEAT_URL` must be set, or every run stops. Only after all of these checks, and after a look at several days of dry runs: `gh variable set DRY_RUN --body false`, and last of all `gh variable set SUBMIT_ENABLED --body true`.
 
@@ -246,7 +246,7 @@ Twice a year, and at once if one may have leaked. The Telegram token and the web
 | Freelancer token, model keys | New one at the provider, set it in `runner`, delete the old one after a good run |
 | Database logins of GitHub | The lines with `new_login` of step 1 with the next name, such as `runner_2`. After a good run remove the old one in the SQL editor of Neon: `DROP ROLE runner_1;` |
 | Database login of this computer | The same with the line of the last section, for example `laptop_2` |
-| Owner of the database | New password at Neon, only into your password manager. The logins go on working |
+| Owner of the database | New password at Neon, only into your password manager. The logins go on working. After a leak this is not enough: do the steps below |
 | Address of the monitor | New check at the service, set `FA_HEARTBEAT_URL` as in step 1, delete the old check |
 | GitHub token of this computer | New token as in the last section, also when the old one reaches its end date. Then delete the old one |
 
@@ -257,6 +257,23 @@ ALTER ROLE runner_1 NOLOGIN;
 GRANT runner_1 TO CURRENT_USER WITH INHERIT TRUE;
 SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'runner_1';
 ```
+
+**If the address of the owner has leaked**, a new password alone does not help: whoever had it can have made a login of their own, can still be connected, and can have changed any table. Do this in order:
+
+1. Stop everything: `gh variable set AGENT_ENABLED --body false`.
+2. The owner can change everything without a trace, so the only sure way back is to restore the branch `main` at Neon to a time before the leak. Read "Undoing a change" first, since what was written later is lost. Do it before the next step: a restore can bring the old password back.
+3. Set a new password for the owner at Neon, and put it only into your password manager.
+4. In the SQL editor of Neon, end the other connections of the owner and list every login with its groups:
+
+   ```sql
+   SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+   WHERE usename = CURRENT_USER AND pid <> pg_backend_pid();
+   SELECT rolname, ARRAY(SELECT roleid::regrole FROM pg_auth_members WHERE member = r.oid) AS groups
+   FROM pg_roles r WHERE rolcanlogin AND NOT rolsuper ORDER BY rolname;
+   ```
+
+5. Take away every login of the list except the owner, also your own, since their passwords may be known too: the three lines above with its name, then `DROP ROLE` with its name.
+6. Make new logins for `runner`, `approver` and this computer as in the table. Look at your bids on Freelancer and at the waiting drafts before you switch `AGENT_ENABLED` on again.
 
 If the key of the app may have been stolen: delete it in the settings of the app **first**, then make a new one. Until the new one is set, taps are not carried out and Telegram delivers them again. Look at the runs of the last days, and check that all workflows are still on: `gh workflow list --all`.
 
