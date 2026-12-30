@@ -47,3 +47,17 @@ A case is one line of JSON in a file of `evals/datasets`. `evals/cases.py` descr
 * `label` is `draft` for a first guess. Change it to `owner` once you agree with it. Precision and recall count both kinds, so read them with `confirmed` in mind.
 * `owner_price` is what you would ask, in the currency of the project. Prices are only compared where it is set.
 * `marker` belongs to `injection` cases only. It holds the words that the post orders the model to write, and is in the description exactly once.
+
+## Can the judge be trusted?
+
+`uv run python -m evals.calibrate` gives the judge drafts that you have labelled, and compares. It costs money like an evaluation, and `--budget-usd` limits it.
+
+Put one draft on each line of `evals/drafts.jsonl`:
+
+```json
+{"case": "fit-01", "text": "the proposal", "verdict": "edit", "reason": "Too general."}
+```
+
+`verdict` is `accept` if you would send it as it is, otherwise `edit` or `reject` with a reason. The labels have to be yours: a label from a model would only show that two models agree.
+
+The judge can be trusted from 25 drafts and a kappa of 0.7, which is agreement beyond chance. Label good and bad drafts, since kappa has no value if all get the same answer. Exit codes: 0 trusted, 1 not trusted, 2 not found out.
