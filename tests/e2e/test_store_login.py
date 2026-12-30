@@ -90,8 +90,8 @@ def test_a_name_is_used_once_and_the_first_login_goes_on(
 @pytest.mark.parametrize(
     ("command", "why"),
     [
-        ((sys.executable, "-c", FAIL), "ended with 3"),
-        (("no-such-program-here",), "no program no-such-program-here"),
+        ((sys.executable, "-c", FAIL), "ended with 3. The login was removed. If its address was"),
+        (("no-such-program-here",), "no program no-such-program-here. No login was made."),
     ],
 )
 def test_a_login_nobody_keeps_is_removed(

@@ -7,9 +7,9 @@ what that role may and nothing else. The command is what keeps the address of th
 such as ``gh secret set FA_DATABASE_URL --env runner``. It gets the address on its input,
 so that no window, file or history has it. If it fails, the login is removed again.
 
-Runs as the owner of the database, like the migrations (secret ``database_owner_url``). To
-change a password, create a login with another name, use it, and then remove the old one
-with ``DROP ROLE``.
+Runs as the owner of the database, like the migrations: ``FA_DATABASE_OWNER_URL`` holds
+its address for this one command. To change a password, create a login with another name,
+use it, and then remove the old one with ``DROP ROLE``.
 
 The server gets the password itself and not a hash of it, since Neon refuses a hash. It
 can keep the statement in its log or in ``pg_stat_statements``, where the owner and roles
@@ -40,20 +40,22 @@ GROUPS: Final = ("fa_drafter", "fa_approver", "fa_mcp", "fa_maintenance")
 # None may look like a group, and ``pg_`` is refused by the server.
 _NAME: Final = re.compile(r"(?!fa_|pg_)[a-z][a-z0-9_]{2,40}")
 _KEEP_TIMEOUT_S: Final = 60
+# A command can store the address and fail after that.
+_REMOVED: Final = (
+    "The login was removed. If its address was stored all the same, it does not work,"
+    " so run this again"
+)
 
 
 class NotKeptError(Exception):
     """The command did not take the address, so there is no login."""
-
-    def __init__(self, why: str) -> None:
-        super().__init__(f"{why}. No login was kept.")
 
 
 def create_login(owner: SecretStr, group: str, name: str, keep: Sequence[str]) -> None:
     """A login that works and whose address ``keep`` has taken, or no login."""
     program = shutil.which(keep[0])
     if program is None:
-        raise NotKeptError(f"there is no program {keep[0]}")
+        raise NotKeptError(f"there is no program {keep[0]}. No login was made.")
     password = secrets.token_urlsafe(32)
     with connect(owner) as connection:  # Refuses an address it cannot read.
         # From the parts as libpq reads them: a URL can name its user and password a second
@@ -74,7 +76,7 @@ def create_login(owner: SecretStr, group: str, name: str, keep: Sequence[str]) -
         finally:
             if not kept:
                 drop = sql.SQL("DROP ROLE {}").format(sql.Identifier(name))
-                _run(connection, f"could not remove the unused login {name}", drop)
+                _run(connection, f"remove the unused login {name}", drop)
 
 
 def _run(connection: Connection, operation: str, statement: sql.Composed) -> None:
@@ -98,9 +100,9 @@ def _hand_over(address: SecretStr, command: Sequence[str]) -> None:
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
-        raise NotKeptError(f"the command failed: {type(error).__name__}") from None
+        raise NotKeptError(f"the command failed: {type(error).__name__}. {_REMOVED}") from None
     if done.returncode != 0:
-        raise NotKeptError(f"the command ended with {done.returncode}")
+        raise NotKeptError(f"the command ended with {done.returncode}. {_REMOVED}")
 
 
 def main(argv: list[str]) -> int:
