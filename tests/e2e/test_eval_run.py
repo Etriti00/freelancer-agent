@@ -8,9 +8,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
 from evals.report import Report
 from evals.run import main
-
 from freelancer_agent.config import Provider
 from tests.e2e.test_eval_harness import rating
 from tests.e2e.test_pipeline_analysis import value_reply

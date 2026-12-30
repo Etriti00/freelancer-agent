@@ -5,6 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 import pytest
+
 from evals.metrics import (
     Confusion,
     absolute_errors,
