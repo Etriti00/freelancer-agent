@@ -7,7 +7,7 @@ from typing import Final
 
 from freelancer_agent.domain.digest import DailyFigures
 from freelancer_agent.domain.transitions import DraftStatus, Reason
-from freelancer_agent.store.repository import Repository, require_aware
+from freelancer_agent.store.repository import Repository
 
 BIDS_PER_DAY: Final = "bids_per_day"
 
@@ -44,7 +44,6 @@ class DigestRepository(Repository):
 
         The remaining bids and the minutes used are not among it.
         """
-        require_aware(since, "since")
         counts = self._run(
             "count the day",
             lambda: self._db.execute(_SQL, {"since": since}).fetchone(),
