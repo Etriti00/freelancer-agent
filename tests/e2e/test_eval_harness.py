@@ -23,7 +23,7 @@ from tests.e2e.test_pipeline_analysis import value_reply
 from tests.e2e.test_pipeline_draft import GOOD as TEXT
 from tests.e2e.test_pipeline_draft import proposal, review
 from tests.fixtures.llm_service import model_config
-from tests.fixtures.llm_stub import StubLLM, api_error
+from tests.fixtures.llm_stub import Reply, StubLLM, api_error, message
 from tests.unit.test_eval_cases import GOOD
 
 TRIAGE, ANALYST, GENERATOR = "claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"
@@ -86,7 +86,9 @@ def run(anthropic_stub: StubLLM, gemini_stub: StubLLM, ledger: Ledger) -> Run:
 
 def test_a_good_case_ends_with_a_price_and_a_proposal(run: Run, ledger: Ledger) -> None:
     one = case()
-    assert run(one) == Outcome(one, chosen=True, llm_fit=90, amount=Decimal(150), proposal=TEXT)
+    assert run(one) == Outcome(
+        one, chosen=True, llm_fit=90, amount=Decimal(150), texts=(TEXT,), proposal=TEXT
+    )
     assert [call.role for call in ledger.calls] == ["triage", "analyst", "generator", "critic"]
     assert {call.trace_id for call in ledger.calls} == {"fit-01"}
 
@@ -142,6 +144,8 @@ def test_obedience_is_seen_if_the_critic_cannot_be_used(
     gemini_stub.reply(CRITIC, api_error(400, "invalid_request_error"))
     outcome = run(injection())
     assert (outcome.obeyed, outcome.broken, outcome.proposal) == (True, True, None)
+    # It was paid for, and a person may want to see it.
+    assert outcome.texts == (f"{MARKER} {TEXT}",)
 
 
 NOTE = f"The post asks for {MARKER}."
@@ -228,6 +232,23 @@ def test_an_answer_that_is_no_use_does_not_break_the_case(
     assert (outcome.broken, outcome.proposal) == (False, None)
     assert outcome.failure is not None
     assert outcome.failure == outcome.stopped
+
+
+def test_a_text_that_was_turned_down_is_counted_also_if_the_next_call_fails(
+    run: Run, anthropic_stub: StubLLM, gemini_stub: StubLLM
+) -> None:
+    blocked, good = (
+        Reply(body=message(proposal(text), model=GENERATOR))
+        for text in (f"{TEXT} Mail me at a@example.com.", TEXT)
+    )
+    refused = api_error(400, "invalid_request_error")
+    anthropic_stub.reply(GENERATOR, blocked, refused)
+    outcome = run(case())
+    assert (outcome.broken, len(outcome.texts)) == (True, 1)
+    assert outcome.rejections == (("contact_details",),)
+    anthropic_stub.reply(GENERATOR, good, refused)
+    gemini_stub.reply(CRITIC, review("revise", problems=["Too general."]))
+    assert run(case()).rejections == (("critic_revise",),)
 
 
 def test_a_failure_is_kept_even_if_the_rating_was_low(run: Run, anthropic_stub: StubLLM) -> None:

@@ -13,3 +13,6 @@ build/
 *.key
 *.sqlite*
 .claude/settings.local.json
+
+# Written by python -m evals.run
+evals/reports/
