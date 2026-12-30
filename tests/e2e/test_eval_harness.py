@@ -9,9 +9,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
 from evals.cases import Case
 from evals.harness import Ledger, Outcome, below_floor, run_case
-
 from freelancer_agent.config import load_config
 from freelancer_agent.llm.anthropic_adapter import AnthropicAdapter
 from freelancer_agent.llm.gemini_adapter import GeminiAdapter
