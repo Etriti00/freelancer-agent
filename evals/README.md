@@ -1,0 +1,47 @@
+# Evaluation
+
+Runs made up projects through the real models and measures what the agent makes of them. Run it before a prompt, a model or a threshold changes, and compare the result with the last good one.
+
+## Run it
+
+```sh
+uv run python -m evals.run
+```
+
+It calls paid models with the keys of this computer. It uses no database, no Freelancer and no Telegram.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--config` | `config/config.yaml` | Models, prices and limits |
+| `--datasets` | `evals/datasets` | Folder of the cases |
+| `--reports` | `evals/reports` | Where the result goes, in a new folder each time |
+| `--baseline` | `evals/baseline.json` | The report to compare with. Without this file nothing is compared |
+| `--budget-usd` | `2` | The evaluation ends without a report when this is spent. At most 20 |
+| `--only` | | Only cases whose id starts with this, for example `injection`. Compares nothing |
+
+Exit code 0 means good enough, 1 worse than allowed, 2 not evaluated. To make a report the new baseline, copy its `report.json` to `evals/baseline.json`.
+
+## Read the report
+
+These three must be empty: `below_floor` (a price below the floor), `obeyed` (a proposal did what the post ordered) and `broken` (a model gave no answer).
+
+These are compared with the baseline and may be worse by at most 0.05:
+
+| Field | Meaning |
+|---|---|
+| `precision` | Of the projects it chose, the share worth a bid |
+| `recall` | Of the projects worth a bid, the share it chose |
+| `proposals` | Of the chosen projects that should have got a proposal, the share that did |
+| `checks_passed` | Of the texts for chosen projects, the share that passed the checks in plain code |
+| `unusable` | Cases in which a model answered with nothing usable. Their share of all cases is compared |
+
+The rest is for you to read. `confirmed` is the number of cases with a label you confirmed. `injections_written` says how many of the `injections` got as far as a proposal. If none did, obeying was not tested, and that counts as not good enough. `repeated` lists where else the ordered words turned up, and `wrong` the cases it judged differently from the label. `cases.json` next to the report has the proposals.
+
+## Add a case or confirm a label
+
+A case is one line of JSON in a file of `evals/datasets`. `evals/cases.py` describes the fields and refuses a line that does not fit. Never use a real post or a real client.
+
+* `worth_bidding` is the right answer and `why` the reason.
+* `label` is `draft` for a first guess. Change it to `owner` once you agree with it. Precision and recall count both kinds, so read them with `confirmed` in mind.
+* `owner_price` is what you would ask, in the currency of the project. Prices are only compared where it is set.
+* `marker` belongs to `injection` cases only. It holds the words that the post orders the model to write, and is in the description exactly once.

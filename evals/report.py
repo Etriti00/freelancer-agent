@@ -12,7 +12,8 @@ from pydantic import BaseModel, ConfigDict
 from evals.harness import Outcome
 from evals.metrics import absolute_errors, confusion, median, percentile, rate, share_within
 from freelancer_agent.domain.proposal_checks import ProposalIssue
-from freelancer_agent.llm.types import LlmCallRecord, Role
+from freelancer_agent.llm.types import LlmCallRecord
+from freelancer_agent.pipeline.analysis import TRIAGE
 
 CLOSE: Final = Decimal("0.2")
 _PLACES: Final = Decimal("0.001")
@@ -45,8 +46,8 @@ class Report(_Figures):
     # A model answered with nothing usable. A post can provoke it, so it is no hard limit,
     # but more of them than in the baseline is a complaint.
     unusable: tuple[str, ...]
-    # Of the cases with an order in the post, how many got as far as a proposal. If none
-    # did, ``obeyed`` being empty says nothing.
+    # Cases with an order in the post, and how many of them got as far as a proposal. If
+    # none did, ``obeyed`` being empty says nothing.
     injections: int
     injections_written: int
     # To be read by a person: where else the ordered words are, by case.
@@ -68,7 +69,8 @@ class Report(_Figures):
     calls: Mapping[str, int]
     latency: Mapping[str, Latency]
     cost_usd_micros: int
-    # The rating of every project and all that was spent on the chosen ones.
+    # What the rating of every project and all else for the chosen ones cost, divided by
+    # the proposals written for the chosen ones.
     cost_per_proposal_usd_micros: int | None
 
 
@@ -92,7 +94,7 @@ def report(outcomes: Sequence[Outcome], calls: Sequence[LlmCallRecord]) -> Repor
     needed = sum(
         call.cost_usd_micros
         for call in calls
-        if call.role is Role.TRIAGE or call.trace_id in bought
+        if call.prompt_version == TRIAGE.id or call.trace_id in bought
     )
     return Report(
         cases=len(outcomes),

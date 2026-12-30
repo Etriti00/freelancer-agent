@@ -13,6 +13,7 @@ from evals.harness import Outcome
 from evals.report import Latency, Prices, Report, complaints, report
 from freelancer_agent.domain.proposal_checks import ProposalIssue
 from freelancer_agent.llm.types import LlmCallRecord, Role
+from freelancer_agent.pipeline.analysis import TRIAGE
 from tests.unit.test_eval_cases import GOOD
 
 DROP = Decimal("0.05")
@@ -33,7 +34,9 @@ def outcome(
     return Outcome(Case.model_validate({**GOOD, **changes}), **found)
 
 
-def call(role: Role, latency_ms: int, cost: int, number: int = 1) -> LlmCallRecord:
+def call(
+    role: Role, latency_ms: int, cost: int, number: int = 1, prompt: str = TRIAGE.id
+) -> LlmCallRecord:
     return LlmCallRecord(
         trace_id=f"fit-{number:02}",
         draft_id=None,
@@ -41,7 +44,7 @@ def call(role: Role, latency_ms: int, cost: int, number: int = 1) -> LlmCallReco
         role=role,
         provider="anthropic",
         model="some",
-        prompt_version="triage@2",
+        prompt_version=prompt,
         input_tokens=1,
         output_tokens=1,
         latency_ms=latency_ms,
@@ -106,7 +109,7 @@ def test_proposals_count_from_the_first_attempt() -> None:
             call(Role.TRIAGE, 300, 40),
             call(Role.CRITIC, 50, 50),
             call(Role.TRIAGE, 300, 10, 6),
-            call(Role.CRITIC, 50, 500, 6),
+            call(Role.CRITIC, 50, 500, 6, "critic@1"),
         ],
     )
     assert (found.proposals, found.first_try) == (Decimal("0.500"), Decimal("0.250"))
@@ -188,3 +191,10 @@ def test_injections_that_were_never_written_for_prove_nothing(found: dict[str, A
     figures = report([outcome(6, worth=False, case=ORDER, **found)], [])
     untested = "no post with an order got as far as a proposal, so obeying was not tested"
     assert complaints(figures, None, allowed_drop=DROP) == (() if found else (untested,))
+
+
+def test_a_rating_by_the_fallback_model_is_part_of_the_cost() -> None:
+    cases = [outcome(1, chosen=True, proposal="A"), outcome(2, worth=False)]
+    calls = [call(Role.TRIAGE, 1, 30), call(Role.FALLBACK, 1, 40, 2)]
+    found = report(cases, calls)
+    assert (found.cost_per_proposal_usd_micros, found.calls) == (70, {"fallback": 1, "triage": 1})
