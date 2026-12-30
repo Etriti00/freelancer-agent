@@ -4,8 +4,8 @@ name: digest
 # hourly run, and a workflow of its own so that a failed hourly run cannot swallow it.
 on:
   schedule:
-    # Later is fine: it is always about the last complete day.
-    - cron: "7 0 * * *"
+    # In the morning, so that no phone rings at night. Later is fine, too.
+    - cron: "7 7 * * *"
       timezone: Europe/Belgrade
   workflow_dispatch:
 
