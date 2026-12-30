@@ -2,7 +2,7 @@
 
 It calls paid models with the keys of this computer or of the ``evals`` environment, and
 nothing else: no database, no Freelancer, no Telegram. Exit code 0 means good enough, 1
-that something is worse than allowed, 2 that the evaluation could not be made.
+that something is worse than allowed, 2 that the evaluation could not be made or kept.
 """
 
 from __future__ import annotations
@@ -86,14 +86,18 @@ def main(
             daily_budget_usd_micros=int(options.budget_usd * MICROS),
         )
         found, outcomes = evaluate(llm, cases, ledger, config)
-    except (ConfigError, CaseError) as error:
+    except (ConfigError, CaseError, OSError, UnicodeDecodeError) as error:
         print(f"not evaluated: {error}", file=sys.stderr)
         return NOT_MADE
     except BudgetExceededError:
         print("not evaluated: the budget was used up before the last case", file=sys.stderr)
         return NOT_MADE
-    folder = _write(options.reports, found, outcomes)
     print(found.model_dump_json(indent=2))
+    try:
+        folder = _write(options.reports, found, outcomes)
+    except OSError as error:
+        print(f"the report was not written: {error}", file=sys.stderr)
+        return NOT_MADE
     print(f"written to {folder}")
     if baseline is None:
         print("not compared with an earlier evaluation")

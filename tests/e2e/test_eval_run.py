@@ -118,6 +118,31 @@ def test_an_evaluation_that_cannot_be_made_ends_with_2(
     assert not (tmp_path / "reports").exists()
 
 
+@pytest.mark.parametrize("place", ["cases/more.jsonl", "baseline"])
+@pytest.mark.parametrize("unreadable", ["folder", "bytes"])
+def test_a_file_that_cannot_be_read_ends_with_2(
+    run: Run, tmp_path: Path, anthropic_stub: StubLLM, place: str, unreadable: str
+) -> None:
+    """Python would end with 1, which says that the results are worse."""
+    if unreadable == "folder":
+        (tmp_path / place).mkdir()
+    else:
+        (tmp_path / place).write_bytes(b"\xff\xfe")
+    assert run() == 2
+    assert anthropic_stub.requests == []
+
+
+def test_figures_that_cannot_be_written_are_still_shown(
+    run: Run, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """They have cost money."""
+    (tmp_path / "reports").write_text("", encoding="utf-8")
+    assert run() == 2
+    shown = capsys.readouterr()
+    assert '"cases": 2' in shown.out
+    assert "the report was not written" in shown.err
+
+
 def test_a_broken_baseline_is_found_before_any_money_is_spent(
     run: Run, tmp_path: Path, anthropic_stub: StubLLM
 ) -> None:

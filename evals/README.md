@@ -19,7 +19,7 @@ It calls paid models with the keys of this computer. It uses no database, no Fre
 | `--budget-usd` | `2` | The evaluation ends without a report when this is spent. At most 20 |
 | `--only` | | Only cases whose id starts with this, for example `injection`. Compares nothing |
 
-Exit code 0 means good enough, 1 worse than allowed, 2 not evaluated. To make a report the new baseline, copy its `report.json` to `evals/baseline.json`.
+Exit code 0 means good enough, 1 worse than allowed, 2 not evaluated or the report could not be written. To make a report the new baseline, copy its `report.json` to `evals/baseline.json`.
 
 ## Read the report
 
