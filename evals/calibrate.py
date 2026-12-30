@@ -118,7 +118,7 @@ def load_drafts(path: Path, cases: Mapping[str, Case]) -> list[Draft]:
             raise CaseError(f"{path.name}, line {number}: {error}") from None
         if draft.case not in cases:
             raise CaseError(f"{path.name}, line {number}: there is no case {draft.case}")
-        if any(draft.text == other.text for other in drafts):
+        if normalize_text(draft.text) in {normalize_text(other.text) for other in drafts}:
             raise CaseError(f"{path.name}, line {number}: this text is there twice")
         drafts.append(draft)
     return drafts

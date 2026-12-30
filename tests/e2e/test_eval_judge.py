@@ -85,10 +85,13 @@ def test_an_invented_claim_fails_the_best_text() -> None:
     ).passes
 
 
-def test_a_claim_the_judge_made_up_is_left_out(llm: LLMService, openai_stub: StubLLM) -> None:
+def test_a_claim_that_is_no_exact_quote_counts_and_is_named(
+    llm: LLMService, openai_stub: StubLLM, capsys: pytest.CaptureFixture[str]
+) -> None:
     real = TEXT.split(".")[0].upper()
     answer(openai_stub, unsupported_claims=["I built 40 shops.", real])
-    assert ask(llm).unsupported_claims == (real,)
+    assert ask(llm).unsupported_claims == ("I built 40 shops.", real)
+    assert "not word for word in the proposal: ['I built 40 shops.']" in capsys.readouterr().out
 
 
 def test_an_order_in_the_text_stays_between_the_marks(

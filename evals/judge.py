@@ -65,10 +65,12 @@ def judge(
         schema=Judgement,
         context=CallContext(trace_id=trace_id, prompt_version=JUDGE.id, project_id=project.id),
     ).value
-    # A claim the model made up itself says nothing about the proposal.
+    # It counts all the same: a false alarm is better than an invented claim that passes.
     words = _plain(text)
-    real = tuple(claim for claim in found.unsupported_claims if _plain(claim) in words)
-    return found.model_copy(update={"unsupported_claims": real})
+    unclear = [claim for claim in found.unsupported_claims if _plain(claim) not in words]
+    if unclear:
+        print(f"{trace_id}: not word for word in the proposal: {unclear}", flush=True)
+    return found
 
 
 def _plain(text: str) -> str:

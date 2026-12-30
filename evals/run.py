@@ -108,6 +108,14 @@ def main(
 ) -> int:
     """``base_urls`` is for tests with local servers."""
     options = _arguments(argv)
+    try:
+        return _run(options, base_urls)
+    except Exception:  # Python would end with 1, which says "worse than allowed".
+        traceback.print_exc()
+        return NOT_MADE
+
+
+def _run(options: argparse.Namespace, base_urls: Mapping[Provider, str]) -> int:
     ledger = Ledger()
     results = Results()
     ended: str | None = None
@@ -127,7 +135,7 @@ def main(
         evaluate(llm, cases, ledger, config, results)
     except BudgetExceededError:
         ended = "the budget was used up before the last case"
-    except Exception as error:  # Python would end with 1, which says "worse than allowed".
+    except Exception as error:  # What was done so far is still written.
         traceback.print_exc()
         ended = f"it broke off with {type(error).__name__}"
     if ended is not None:

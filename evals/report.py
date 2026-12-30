@@ -45,8 +45,6 @@ class Judged(_Figures):
     judge: str
     models: tuple[str, ...]
     proposals: int
-    # Proposals for chosen projects that got no answer from the judge.
-    missing: int
     # Means of scores from 1 to 5.
     specificity: Decimal
     relevance: Decimal
@@ -96,6 +94,8 @@ class Report(_Figures):
     # For a person to read: no limit and no comparison until the judge has been compared with
     # the owner. Its calls are only in ``cost_usd_micros``.
     judged: Judged | None
+    # Proposals for chosen projects without the opinion of the judge.
+    not_judged: int
     # Calls by role; ``fallback`` among them means another model answered for some.
     calls: Mapping[str, int]
     latency: Mapping[str, Latency]
@@ -167,9 +167,9 @@ def report(
         turned_down=_counted(code for codes in judged for code in codes),
         judged=_judged(
             judgements or {},
-            sum(one.proposal is not None for one in chosen),
             [call for call in calls if call.prompt_version == JUDGE.id],
         ),
+        not_judged=sum(one.case.id not in (judgements or {}) for one in written),
         calls=_counted(call.role.value for call in agent),
         latency=_latency(agent),
         cost_usd_micros=sum(call.cost_usd_micros for call in calls),
@@ -209,9 +209,7 @@ def _prices(outcomes: Iterable[Outcome]) -> Prices | None:
     )
 
 
-def _judged(
-    judgements: Mapping[str, Judgement], proposals: int, calls: Sequence[LlmCallRecord]
-) -> Judged | None:
+def _judged(judgements: Mapping[str, Judgement], calls: Sequence[LlmCallRecord]) -> Judged | None:
     if not judgements:
         return None
     found = list(judgements.values())
@@ -223,7 +221,6 @@ def _judged(
         judge=JUDGE.id,
         models=tuple(sorted({call.model for call in calls})),
         proposals=len(found),
-        missing=proposals - len(found),
         specificity=mean(one.specificity for one in found),
         relevance=mean(one.relevance for one in found),
         tone=mean(one.tone for one in found),

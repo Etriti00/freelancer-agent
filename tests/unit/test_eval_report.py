@@ -220,7 +220,6 @@ def test_the_judge_is_reported_apart_from_the_agent() -> None:
         judge=JUDGE.id,
         models=(found.judged.models if found.judged else ()),
         proposals=3,
-        missing=1,
         specificity=Decimal("3.667"),
         relevance=Decimal("4.333"),
         tone=Decimal("4.333"),
@@ -228,6 +227,7 @@ def test_the_judge_is_reported_apart_from_the_agent() -> None:
         passed=Decimal("0.333"),
         unsupported=("fit-02",),
     )
+    assert found.not_judged == 1
     # What it costs to look must not look like a dearer or slower agent.
     assert (found.cost_usd_micros, found.cost_per_proposal_usd_micros) == (90, 7)
     assert (found.calls, set(found.latency)) == ({"triage": 1}, {"triage"})
