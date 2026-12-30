@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import traceback
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from pathlib import Path
@@ -18,10 +19,11 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from evals.cases import DATASETS, Case, CaseError, load_cases
 from evals.harness import Ledger
-from evals.judge import Judgement, judge
+from evals.judge import JUDGE, Judgement, judge
 from evals.metrics import cohen_kappa, rate
 from evals.run import MICROS, dollars
 from freelancer_agent.config import AppConfig, ConfigError, Provider, load_config
+from freelancer_agent.domain.content_hash import normalize_text
 from freelancer_agent.domain.proposal_checks import MAX_PROPOSAL_UNITS
 from freelancer_agent.llm.service import BASE_URLS, LLMService, build_role_models
 from freelancer_agent.llm.types import BudgetExceededError, LLMUnavailableError, Role
@@ -30,6 +32,10 @@ DRAFTS: Final = Path(__file__).parent / "drafts.jsonl"
 # With fewer, a high kappa can be luck.
 ENOUGH: Final = 25
 TRUSTED_KAPPA: Final = Decimal("0.7")
+# Otherwise a judge that finds everything good could agree by chance.
+ENOUGH_OF_EACH: Final = 10
+# The kappa of so few drafts is uncertain: also its lower 95 percent limit has to be fair.
+FAIR_KAPPA: Final = Decimal("0.4")
 TRUSTED, NOT_TRUSTED, NOT_MADE = 0, 1, 2
 
 
@@ -59,13 +65,22 @@ class Calibration(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     drafts: int
+    accepted: int
     agreement: Decimal
     # Agreement beyond chance; missing if both gave every draft the same answer.
     kappa: Decimal | None
+    kappa_at_least: Decimal | None
 
     @property
     def trusted(self) -> bool:
-        return self.drafts >= ENOUGH and self.kappa is not None and self.kappa >= TRUSTED_KAPPA
+        return (
+            self.drafts >= ENOUGH
+            and min(self.accepted, self.drafts - self.accepted) >= ENOUGH_OF_EACH
+            and self.kappa is not None
+            and self.kappa >= TRUSTED_KAPPA
+            and self.kappa_at_least is not None
+            and self.kappa_at_least >= FAIR_KAPPA
+        )
 
 
 def calibrate(drafts: Sequence[Draft], judgements: Sequence[Judgement]) -> Calibration:
@@ -73,7 +88,24 @@ def calibrate(drafts: Sequence[Draft], judgements: Sequence[Judgement]) -> Calib
     model = [one.passes for one in judgements]
     kappa = cohen_kappa(owner, model)  # Refuses lists that are empty or do not match.
     same = sum(a == b for a, b in zip(owner, model, strict=True))
-    return Calibration(drafts=len(owner), agreement=rate(same, len(owner)), kappa=kappa)
+    agreement = rate(same, len(owner))
+    return Calibration(
+        drafts=len(owner),
+        accepted=sum(owner),
+        agreement=agreement,
+        kappa=kappa,
+        kappa_at_least=None if kappa is None else _at_least(kappa, agreement, len(owner)),
+    )
+
+
+def _at_least(kappa: Decimal, agreement: Decimal, drafts: int) -> Decimal:
+    """The lower 95 percent limit of kappa, by its usual large sample error."""
+    if agreement == 1:
+        return kappa
+    # kappa = (agreement - chance) / (1 - chance), so 1 - chance follows from the two.
+    beyond_chance = (1 - agreement) / (1 - kappa)
+    error = (agreement * (1 - agreement) / drafts).sqrt() / beyond_chance
+    return kappa - Decimal("1.96") * error
 
 
 def load_drafts(path: Path, cases: Mapping[str, Case]) -> list[Draft]:
@@ -86,6 +118,8 @@ def load_drafts(path: Path, cases: Mapping[str, Case]) -> list[Draft]:
             raise CaseError(f"{path.name}, line {number}: {error}") from None
         if draft.case not in cases:
             raise CaseError(f"{path.name}, line {number}: there is no case {draft.case}")
+        if any(draft.text == other.text for other in drafts):
+            raise CaseError(f"{path.name}, line {number}: this text is there twice")
         drafts.append(draft)
     return drafts
 
@@ -96,7 +130,9 @@ def _judged(
     found: list[Judgement] = []
     for number, draft in enumerate(drafts, start=1):
         project = cases[draft.case].project(number)
-        opinion = judge(llm, project, draft.text, config, trace_id=f"draft-{number}")
+        opinion = judge(
+            llm, project, normalize_text(draft.text), config, trace_id=f"draft-{number}"
+        )
         found.append(opinion)
         scores = opinion.model_dump_json()
         same = "same" if opinion.passes == draft.good else "DIFFERENT"
@@ -124,17 +160,26 @@ def main(
             daily_budget_usd_micros=int(options.budget_usd * MICROS),
         )
         found = calibrate(drafts, _judged(llm, drafts, cases, config))
-    except (ConfigError, CaseError, OSError, UnicodeDecodeError) as error:
+    except (ConfigError, CaseError, OSError, ValueError) as error:
         print(f"not calibrated: {error}", file=sys.stderr)
         return NOT_MADE
     except (BudgetExceededError, LLMUnavailableError) as error:
         print(f"not calibrated: {type(error).__name__}: {error}", file=sys.stderr)
         return NOT_MADE
+    except Exception as error:  # Python would end with 1, which says "not trusted".
+        traceback.print_exc()
+        print(f"not calibrated: it broke off with {type(error).__name__}", file=sys.stderr)
+        return NOT_MADE
+    judging = config.llm.fallback
+    print(f"judge {JUDGE.id}, model {judging.model if judging else None}")
     print(found.model_dump_json(indent=2))
     if found.trusted:
         print("the judge can be trusted")
         return TRUSTED
-    print(f"NOT TRUSTED: that takes {ENOUGH} drafts and a kappa of {TRUSTED_KAPPA}")
+    print(
+        f"NOT TRUSTED: that takes {ENOUGH} drafts, {ENOUGH_OF_EACH} good and {ENOUGH_OF_EACH}"
+        f" not, and a kappa of {TRUSTED_KAPPA} that is surely above {FAIR_KAPPA}"
+    )
     return NOT_TRUSTED
 
 

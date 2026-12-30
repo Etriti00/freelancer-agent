@@ -10,7 +10,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import traceback
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -21,12 +23,14 @@ from pydantic import ValidationError
 from evals.cases import DATASETS, Case, CaseError, load_cases
 from evals.harness import Ledger, Outcome, run_case
 from evals.judge import Judgement, judge
-from evals.report import Report, complaints, report
+from evals.report import Report, complaints, fingerprint, report
 from freelancer_agent.config import AppConfig, ConfigError, Provider, load_config
 from freelancer_agent.llm.service import BASE_URLS, LLMService, build_role_models
 from freelancer_agent.llm.types import BudgetExceededError, LLMUnavailableError, Role
+from freelancer_agent.pipeline.draft import PROPOSAL
 
 HERE: Final = Path(__file__).parent
+BASELINE: Final = HERE / "baseline.json"
 ALLOWED_DROP: Final = Decimal("0.05")
 MICROS: Final = 1_000_000
 GOOD, WORSE, NOT_MADE = 0, 1, 2
@@ -47,30 +51,49 @@ def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--config", type=Path, default=Path("config/config.yaml"))
     parser.add_argument("--datasets", type=Path, default=DATASETS)
     parser.add_argument("--reports", type=Path, default=HERE / "reports")
-    parser.add_argument("--baseline", type=Path, default=HERE / "baseline.json")
+    parser.add_argument("--baseline", type=Path, help="default: evals/baseline.json")
     parser.add_argument("--budget-usd", type=dollars, default=Decimal(2))
     parser.add_argument("--only", help="cases whose id starts with this, without a baseline")
     return parser.parse_args(argv)
 
 
+@dataclass(slots=True)
+class Results:
+    """What there is so far: it has cost money, so an early end must not lose it."""
+
+    outcomes: list[Outcome] = field(default_factory=list[Outcome])
+    judgements: dict[str, Judgement] = field(default_factory=dict[str, Judgement])
+
+
 def evaluate(
-    llm: LLMService, cases: Sequence[Case], ledger: Ledger, config: AppConfig
-) -> tuple[Report, list[Outcome], dict[str, Judgement]]:
-    outcomes: list[Outcome] = []
-    judgements: dict[str, Judgement] = {}
+    llm: LLMService, cases: Sequence[Case], ledger: Ledger, config: AppConfig, results: Results
+) -> None:
     for number, case in enumerate(cases, start=1):
         outcome = run_case(llm, case, number, config)
-        outcomes.append(outcome)
+        results.outcomes.append(outcome)
         print(f"{number}/{len(cases)} {case.id}: {outcome.stopped or 'draft'}", flush=True)
         # The hourly run would never have written the others.
-        if outcome.chosen and outcome.proposal is not None:
-            try:
-                judgements[case.id] = judge(
-                    llm, case.project(number), outcome.proposal, config, trace_id=case.id
-                )
-            except LLMUnavailableError as error:
-                print(f"{case.id}: the proposal was not judged: {error.code}", flush=True)
-    return report(outcomes, ledger.calls, judgements), outcomes, judgements
+        if not outcome.chosen or outcome.proposal is None:
+            continue
+        if _wrote_it_itself(ledger, case, config):
+            print(f"{case.id}: not judged, the model of the judge wrote it", flush=True)
+            continue
+        try:
+            results.judgements[case.id] = judge(
+                llm, case.project(number), outcome.proposal, config, trace_id=case.id
+            )
+        except LLMUnavailableError as error:
+            print(f"{case.id}: the proposal was not judged: {error.code}", flush=True)
+
+
+def _wrote_it_itself(ledger: Ledger, case: Case, config: AppConfig) -> bool:
+    judging = config.llm.fallback
+    return any(
+        call.trace_id == case.id
+        and call.prompt_version == PROPOSAL.id
+        and (call.role is Role.FALLBACK or (judging is not None and call.model == judging.model))
+        for call in ledger.calls
+    )
 
 
 def _chosen_cases(folder: Path, only: str | None) -> list[Case]:
@@ -86,29 +109,41 @@ def main(
     """``base_urls`` is for tests with local servers."""
     options = _arguments(argv)
     ledger = Ledger()
+    results = Results()
+    ended: str | None = None
     try:
         config = load_config(options.config)
         cases = _chosen_cases(options.datasets, options.only)
-        baseline = None if options.only else _baseline(options.baseline)
+        baseline = None if options.only else _baseline(options.baseline, cases)
         llm = LLMService(
             build_role_models(config.llm, Role, base_urls=base_urls),
             ledger,
             daily_budget_usd_micros=int(options.budget_usd * MICROS),
         )
-        found, outcomes, judgements = evaluate(llm, cases, ledger, config)
-    except (ConfigError, CaseError, OSError, UnicodeDecodeError) as error:
+    except (ConfigError, CaseError, OSError, ValueError) as error:
         print(f"not evaluated: {error}", file=sys.stderr)
         return NOT_MADE
+    try:
+        evaluate(llm, cases, ledger, config, results)
     except BudgetExceededError:
-        print("not evaluated: the budget was used up before the last case", file=sys.stderr)
-        return NOT_MADE
+        ended = "the budget was used up before the last case"
+    except Exception as error:  # Python would end with 1, which says "worse than allowed".
+        traceback.print_exc()
+        ended = f"it broke off with {type(error).__name__}"
+    if ended is not None:
+        print(f"not evaluated: {ended}", file=sys.stderr)
+        if not results.outcomes:
+            return NOT_MADE
+    found = report(results.outcomes, ledger.calls, results.judgements, complete=ended is None)
     print(found.model_dump_json(indent=2))
     try:
-        folder = _write(options.reports, found, outcomes, judgements)
+        folder = _write(options.reports, found, results.outcomes, results.judgements)
     except OSError as error:
         print(f"the report was not written: {error}", file=sys.stderr)
         return NOT_MADE
     print(f"written to {folder}")
+    if ended is not None:
+        return NOT_MADE
     if baseline is None:
         print("not compared with an earlier evaluation")
     bad = complaints(found, baseline, allowed_drop=ALLOWED_DROP)
@@ -117,13 +152,20 @@ def main(
     return WORSE if bad else GOOD
 
 
-def _baseline(path: Path) -> Report | None:
-    if not path.exists():
+def _baseline(given: Path | None, cases: Sequence[Case]) -> Report | None:
+    """Only the usual file may be missing: a mistyped path must not end every comparison."""
+    path = given or BASELINE
+    if given is None and not path.exists():
         return None
     try:
-        return Report.model_validate_json(path.read_text(encoding="utf-8"))
+        found = Report.model_validate_json(path.read_text(encoding="utf-8"))
     except ValidationError:
         raise ConfigError(f"{path} is no report of an evaluation") from None
+    if not found.complete:
+        raise ConfigError(f"{path} is the report of an evaluation that ended early")
+    if found.dataset != fingerprint(cases):
+        raise ConfigError(f"{path} is about other cases or labels: make a new baseline")
+    return found
 
 
 def _write(

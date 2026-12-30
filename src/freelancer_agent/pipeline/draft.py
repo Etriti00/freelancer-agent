@@ -91,7 +91,7 @@ class Rejected:
 
 
 @dataclass(frozen=True, slots=True)
-class _Rejection:
+class Rejection:
     issues: tuple[ProposalIssue, ...]
     review: CriticOutput | None
 
@@ -118,7 +118,7 @@ def write_proposal(
     """
     links = tuple(AllowedLink.parse(spec) for spec in config.profile.allowed_links)
     context = CallContext(trace_id=trace_id, prompt_version=PROPOSAL.id, project_id=project.id)
-    rejection: _Rejection | None = None
+    rejection: Rejection | None = None
     rejections: list[tuple[str, ...]] = []
     for _ in range(ATTEMPTS):
         written = llm.complete(
@@ -134,7 +134,7 @@ def write_proposal(
         report = check_proposal(text, links)
         if report.blocked:
             # Blocked text is never shown to the critic: it cannot be sent anyway.
-            rejection = _Rejection(report.issues, None)
+            rejection = Rejection(report.issues, None)
             rejections.append(rejection.codes)
             continue
         review = llm.complete(
@@ -147,7 +147,7 @@ def write_proposal(
         ).value
         if review.accepts:
             return Proposal(text, report.warnings, tuple(rejections))
-        rejection = _Rejection((), review)
+        rejection = Rejection((), review)
         rejections.append(rejection.codes)
     return Rejected(tuple(rejections))
 
@@ -188,7 +188,7 @@ def project_sections(project: Project) -> list[str]:
 
 
 def _generator_request(
-    project: Project, analysed: Analysed, config: AppConfig, rejection: _Rejection | None
+    project: Project, analysed: Analysed, config: AppConfig, rejection: Rejection | None
 ) -> str:
     sections = [*project_sections(project), _estimate(analysed), developer_section(config)]
     if rejection is not None:
@@ -196,7 +196,7 @@ def _generator_request(
     return "\n\n".join(sections)
 
 
-def _rejection_sections(rejection: _Rejection) -> list[str]:
+def _rejection_sections(rejection: Rejection) -> list[str]:
     lines = [f"blocked by the checks: {issue.value}" for issue in rejection.issues]
     review = rejection.review
     sections: list[str] = []

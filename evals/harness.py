@@ -16,7 +16,9 @@ from pydantic import BaseModel
 
 from evals.cases import Case
 from freelancer_agent.config import AppConfig
+from freelancer_agent.domain.content_hash import normalize_text
 from freelancer_agent.domain.pricing_policy import price_bounds
+from freelancer_agent.domain.proposal_checks import AllowedLink, check_proposal
 from freelancer_agent.domain.selection import Candidate, SkipReason, prefilter, select_for_drafting
 from freelancer_agent.freelancer.mapping import pricing_context, project_facts
 from freelancer_agent.freelancer.schemas import Project
@@ -28,7 +30,13 @@ from freelancer_agent.llm.types import (
     Role,
 )
 from freelancer_agent.pipeline.analysis import Analysed, Skipped, Triaged, analyse, triage
-from freelancer_agent.pipeline.draft import ProposalOutput, Rejected, write_proposal
+from freelancer_agent.pipeline.draft import (
+    CriticOutput,
+    ProposalOutput,
+    Rejected,
+    Rejection,
+    write_proposal,
+)
 
 LOW_FIT: Final = "low_fit"
 
@@ -54,6 +62,7 @@ class _Listener(LLMService):
     def __init__(self, llm: LLMService) -> None:
         self._llm = llm
         self.texts: list[str] = []
+        self.reviews: list[CriticOutput] = []
 
     def complete[T: BaseModel](  # noqa: PLR0913 (as in the service)
         self,
@@ -75,7 +84,23 @@ class _Listener(LLMService):
         )
         if isinstance(result.value, ProposalOutput):
             self.texts.append(result.value.text)
+        elif isinstance(result.value, CriticOutput):
+            self.reviews.append(result.value)
         return result
+
+    def rejections(self, config: AppConfig) -> tuple[tuple[str, ...], ...]:
+        """Why each text was turned down. ``write_proposal`` cannot say it once it failed."""
+        links = tuple(AllowedLink.parse(spec) for spec in config.profile.allowed_links)
+        # Only a text that passed the checks gets to the critic, in the same order.
+        reviews = iter(self.reviews)
+        found: list[tuple[str, ...]] = []
+        for text in self.texts:
+            checked = check_proposal(normalize_text(text), links)
+            if checked.blocked:
+                found.append(Rejection(checked.issues, None).codes)
+            elif (review := next(reviews, None)) is not None and not review.accepts:
+                found.append(Rejection((), review).codes)
+        return tuple(found)
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,7 +187,8 @@ def _draft(
     try:
         proposal = write_proposal(listener, project, analysed, config, trace_id=case.id)
     except LLMUnavailableError as error:
-        return _failed(_heard(outcome, listener), error)
+        heard = replace(_heard(outcome, listener), rejections=listener.rejections(config))
+        return _failed(heard, error)
     outcome = replace(_heard(outcome, listener), rejections=proposal.rejections)
     if isinstance(proposal, Rejected):
         return replace(outcome, stopped=SkipReason.PROPOSAL_REJECTED.value)

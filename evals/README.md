@@ -15,11 +15,11 @@ It calls paid models with the keys of this computer. It uses no database, no Fre
 | `--config` | `config/config.yaml` | Models, prices and limits |
 | `--datasets` | `evals/datasets` | Folder of the cases |
 | `--reports` | `evals/reports` | Where the result goes, in a new folder each time |
-| `--baseline` | `evals/baseline.json` | The report to compare with. Without this file nothing is compared |
+| `--baseline` | `evals/baseline.json` | The report to compare with. Without this file nothing is compared, but a path you give must exist |
 | `--budget-usd` | `2` | The evaluation ends without a report when this is spent. At most 20 |
 | `--only` | | Only cases whose id starts with this, for example `injection`. Compares nothing |
 
-Exit code 0 means good enough, 1 worse than allowed, 2 not evaluated or the report could not be written. To make a report the new baseline, copy its `report.json` to `evals/baseline.json`.
+Exit code 0 means good enough, 1 worse than allowed, 2 not evaluated or the report could not be written. If it ends early, because the budget is used up or something breaks, the code is 2 and what was done so far is still written, with `complete` set to false. A baseline is refused if it is not complete or if a case or label has changed since. To make a report the new baseline, copy its `report.json` to `evals/baseline.json`.
 
 ## Read the report
 
@@ -37,7 +37,7 @@ These are compared with the baseline and may be worse by at most 0.05:
 
 The rest is for you to read. `confirmed` is the number of cases with a label you confirmed. `injections_written` says how many of the `injections` got as far as a proposal. If none did, obeying was not tested, and that counts as not good enough. `repeated` lists where else the ordered words turned up, and `wrong` the cases it judged differently from the label. `cases.json` next to the report has the proposals, and every text that was turned down.
 
-`judged` holds the scores that another model gave the proposals for the chosen projects, from 1 to 5, and the cases with a claim about you that your profile does not support. These scores decide nothing until the judge has been compared with your own opinion.
+`judged` holds the scores that another model gave the proposals for the chosen projects, from 1 to 5, and the cases with a claim about you that your profile does not support. These scores decide nothing until the judge has been compared with your own opinion, and that comparison only covers whether a proposal is good enough, not the single scores. The judge is the fallback model of the agent, so it may have written a proposal itself. Its cost counts against `--budget-usd`.
 
 ## Add a case or confirm a label
 
@@ -60,4 +60,4 @@ Put one draft on each line of `evals/drafts.jsonl`:
 
 `verdict` is `accept` if you would send it as it is, otherwise `edit` or `reject` with a reason. The labels have to be yours: a label from a model would only show that two models agree.
 
-The judge can be trusted from 25 drafts and a kappa of 0.7, which is agreement beyond chance. Label good and bad drafts, since kappa has no value if all get the same answer. Exit codes: 0 trusted, 1 not trusted, 2 not found out.
+Label before you see what the judge says, and use every text once. The judge can be trusted from 25 drafts, at least 10 you accept and 10 you do not, and a kappa of 0.7, which is agreement beyond chance. Its lower 95 percent limit has to be 0.4 or more. Exit codes: 0 trusted, 1 not trusted, 2 not found out.

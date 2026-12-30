@@ -208,7 +208,7 @@ def judgement(*scores: int, claims: tuple[str, ...] = ()) -> Judgement:
 
 
 def test_the_judge_is_reported_apart_from_the_agent() -> None:
-    cases = [outcome(n, chosen=True, proposal="A") for n in (1, 2, 3)]
+    cases = [outcome(n, chosen=True, proposal="A") for n in (1, 2, 3, 4)]
     calls = [call(Role.TRIAGE, 10, 30), call(Role.FALLBACK, 9000, 60, prompt=JUDGE.id)]
     opinions = {
         "fit-01": judgement(5, 4, 4, 4),
@@ -217,7 +217,10 @@ def test_the_judge_is_reported_apart_from_the_agent() -> None:
     }
     found = report(cases, calls, opinions)
     assert found.judged == Judged(
+        judge=JUDGE.id,
+        models=(found.judged.models if found.judged else ()),
         proposals=3,
+        missing=1,
         specificity=Decimal("3.667"),
         relevance=Decimal("4.333"),
         tone=Decimal("4.333"),
@@ -226,7 +229,7 @@ def test_the_judge_is_reported_apart_from_the_agent() -> None:
         unsupported=("fit-02",),
     )
     # What it costs to look must not look like a dearer or slower agent.
-    assert (found.cost_usd_micros, found.cost_per_proposal_usd_micros) == (90, 10)
+    assert (found.cost_usd_micros, found.cost_per_proposal_usd_micros) == (90, 7)
     assert (found.calls, set(found.latency)) == ({"triage": 1}, {"triage"})
     assert complaints(found, None, allowed_drop=DROP) == ()
     assert report(cases, calls).judged is None

@@ -5,10 +5,12 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from decimal import Decimal
+from hashlib import sha256
 from typing import Final
 
 from pydantic import BaseModel, ConfigDict
 
+from evals.cases import Case
 from evals.harness import Outcome
 from evals.judge import JUDGE, Judgement
 from evals.metrics import absolute_errors, confusion, median, percentile, rate, share_within
@@ -39,7 +41,12 @@ class Prices(_Figures):
 class Judged(_Figures):
     """The opinion of a model about the proposals for the chosen projects."""
 
+    # The prompt and the models that judged: scores of another judge cannot be compared.
+    judge: str
+    models: tuple[str, ...]
     proposals: int
+    # Proposals for chosen projects that got no answer from the judge.
+    missing: int
     # Means of scores from 1 to 5.
     specificity: Decimal
     relevance: Decimal
@@ -52,6 +59,10 @@ class Judged(_Figures):
 
 
 class Report(_Figures):
+    # False if the evaluation ended before the last case; such a report is only for reading.
+    complete: bool
+    # Changes with every case and label: figures about other cases cannot be compared.
+    dataset: str
     cases: int
     # Cases whose label the owner has confirmed; the others are a first guess.
     confirmed: int
@@ -79,7 +90,7 @@ class Report(_Figures):
     proposals: Decimal | None
     first_try: Decimal | None
     # Of the texts that got an answer from the checks and the critic, how many passed the
-    # checks that are plain code. A case that ended with ``failure`` is not among them.
+    # checks that are plain code. A text that no model answered about is not among them.
     checks_passed: Decimal | None
     turned_down: Mapping[str, int]
     # For a person to read: no limit and no comparison until the judge has been compared with
@@ -94,10 +105,17 @@ class Report(_Figures):
     cost_per_proposal_usd_micros: int | None
 
 
+def fingerprint(cases: Iterable[Case]) -> str:
+    lines = sorted(case.model_dump_json() for case in cases)
+    return sha256("\n".join(lines).encode()).hexdigest()
+
+
 def report(
     outcomes: Sequence[Outcome],
     calls: Sequence[LlmCallRecord],
     judgements: Mapping[str, Judgement] | None = None,
+    *,
+    complete: bool = True,
 ) -> Report:
     """Raises ``ValueError`` without outcomes: figures about nothing would look good."""
     if not outcomes:
@@ -122,6 +140,8 @@ def report(
         if call.prompt_version == TRIAGE.id or call.trace_id in bought
     )
     return Report(
+        complete=complete,
+        dataset=fingerprint([one.case for one in outcomes]),
         cases=len(outcomes),
         confirmed=sum(one.case.label == "owner" for one in outcomes),
         below_floor=_ids(one for one in outcomes if one.below_floor),
@@ -145,7 +165,11 @@ def report(
             else None
         ),
         turned_down=_counted(code for codes in judged for code in codes),
-        judged=_judged(judgements or {}),
+        judged=_judged(
+            judgements or {},
+            sum(one.proposal is not None for one in chosen),
+            [call for call in calls if call.prompt_version == JUDGE.id],
+        ),
         calls=_counted(call.role.value for call in agent),
         latency=_latency(agent),
         cost_usd_micros=sum(call.cost_usd_micros for call in calls),
@@ -185,7 +209,9 @@ def _prices(outcomes: Iterable[Outcome]) -> Prices | None:
     )
 
 
-def _judged(judgements: Mapping[str, Judgement]) -> Judged | None:
+def _judged(
+    judgements: Mapping[str, Judgement], proposals: int, calls: Sequence[LlmCallRecord]
+) -> Judged | None:
     if not judgements:
         return None
     found = list(judgements.values())
@@ -194,7 +220,10 @@ def _judged(judgements: Mapping[str, Judgement]) -> Judged | None:
         return (Decimal(sum(scores)) / len(found)).quantize(_PLACES)
 
     return Judged(
+        judge=JUDGE.id,
+        models=tuple(sorted({call.model for call in calls})),
         proposals=len(found),
+        missing=proposals - len(found),
         specificity=mean(one.specificity for one in found),
         relevance=mean(one.relevance for one in found),
         tone=mean(one.tone for one in found),

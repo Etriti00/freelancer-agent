@@ -10,7 +10,9 @@ from typing import Any
 
 import pytest
 
-from evals.calibrate import Calibration, Draft, main
+from evals.calibrate import Calibration, Draft, calibrate, load_drafts, main
+from evals.cases import Case, CaseError
+from evals.judge import Judgement
 from tests.e2e.test_eval_judge import MODEL, SCORES
 from tests.e2e.test_pipeline_draft import GOOD as TEXT
 from tests.fixtures.llm_stub import Reply, StubLLM, openai_error, output_text, response
@@ -31,6 +33,7 @@ def run(openai_stub: StubLLM, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     def run(drafts: list[dict[str, Any]], opinions: list[bool], *more: str) -> int:
         """``opinions``: whether the judge finds each draft good."""
         path = tmp_path / "drafts.jsonl"
+        drafts = [one | {"text": f"{one['text']} {n}"} for n, one in enumerate(drafts)]
         path.write_text("\n".join(map(json.dumps, drafts)) + "\n", encoding="utf-8")
         texts = [json.dumps(SCORES | {"tone": 5 if good else 2}) for good in opinions]
         openai_stub.reply(
@@ -53,6 +56,7 @@ def test_a_judge_that_agrees_is_trusted(run: Run, capsys: pytest.CaptureFixture[
     [
         (12, 12, 0),  # One draft too few.
         (13, 12, 4),  # Kappa 0.68, though 84 percent are the same.
+        (21, 9, 0),  # Too few that the owner turned down.
         (25, 0, 0),  # Nothing shows that it would find a bad one.
     ],
 )
@@ -68,9 +72,33 @@ def test_a_judge_is_not_trusted_too_early(
 
 
 def test_the_limit_itself_is_enough() -> None:
-    limit = Calibration(drafts=25, agreement=Decimal("0.85"), kappa=Decimal("0.7"))
+    limit = Calibration(
+        drafts=25,
+        accepted=10,
+        agreement=Decimal("0.85"),
+        kappa=Decimal("0.7"),
+        kappa_at_least=Decimal("0.4"),
+    )
     assert limit.trusted
-    assert not limit.model_copy(update={"kappa": Decimal("0.69")}).trusted
+    for worse in ({"kappa": Decimal("0.69")}, {"kappa_at_least": Decimal("0.39")}, {"accepted": 9}):
+        assert not limit.model_copy(update=worse).trusted
+
+
+def test_the_lower_limit_of_kappa() -> None:
+    good, bad = (Judgement.model_validate(SCORES | {"tone": tone}) for tone in (5, 2))
+    labels = [Draft.model_validate(one) for one in [ACCEPT] * 10 + [REJECT] * 10]
+    found = calibrate(labels, [good] * 9 + [bad] * 10 + [good])
+    # Agreement 0.9 and chance 0.5: 0.8 - 1.96 * sqrt(0.9 * 0.1 / 20) / 0.5
+    assert found.kappa == Decimal("0.8")
+    assert found.kappa_at_least is not None
+    assert found.kappa_at_least.quantize(Decimal("0.001")) == Decimal("0.537")
+
+
+def test_a_text_that_is_there_twice_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "drafts.jsonl"
+    path.write_text(f"{json.dumps(ACCEPT)}\n{json.dumps(REJECT)}\n", encoding="utf-8")
+    with pytest.raises(CaseError, match="line 2: this text is there twice"):
+        load_drafts(path, {"fit-01": Case.model_validate(GOOD)})
 
 
 def test_a_draft_the_owner_would_change_is_not_good() -> None:
