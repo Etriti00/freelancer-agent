@@ -261,10 +261,9 @@ SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'runner_1
 **If the address of the owner has leaked**, a new password alone does not help: whoever had it can have made a login of their own, can still be connected, and can have changed any table. Do this in order:
 
 1. Stop everything: `gh variable set AGENT_ENABLED --body false`.
-2. The owner can change everything without a trace, so choose now what becomes of the database:
-   * **Somebody used the address, and you know since when:** restore the branch `main` at Neon to a time before that. Read "Undoing a change" first, since what was written later is lost. Do it before step 3: a restore can bring the old password back. How far back you can go is in the settings of the project at Neon under "Instant restore". On the free plan it is only a few hours.
-   * **Somebody used it, and you do not know since when, or it is too long ago to restore:** this database cannot be trusted again. Make a new project at Neon, do step 0 for the database and the lines with `new_login` of step 1, and change the login of this computer as in the table. Leave out steps 3 to 5 here, do step 6, and then delete the old project.
-   * **There is no sign that anybody used it:** go on with step 3.
+2. The owner can change everything without a trace, so you cannot see whether somebody did. Either go back to a time before the leak, or begin with a new database:
+   * **You know since when somebody can have read the address, and Neon can go back that far:** restore the branch `main` to a time before that. Read "Undoing a change" first, since what was written later is lost. Do it before step 3: a restore can bring the old password back. How far back you can go is in the settings of the project at Neon under "Instant restore". On the free plan it is only a few hours.
+   * **In every other case:** make a new project at Neon, do step 0 for the database and the lines with `new_login` of step 1, and change the login of this computer as in the table. Then go on with step 7, and delete the old project after it.
 3. Set a new password for the owner at Neon, and put it only into your password manager.
 4. In the SQL editor of Neon, end the other connections of the owner and list every login with its groups:
 
@@ -284,7 +283,8 @@ SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'runner_1
    DROP ROLE runner_1;
    ```
 
-6. Make new logins for `runner`, `approver` and this computer as in the table. Before you switch `AGENT_ENABLED` on again, compare your bids on Freelancer with the bids you approved in Telegram, and read every draft that still waits.
+6. Make new logins for `runner`, `approver` and this computer as in the table.
+7. Before you switch `AGENT_ENABLED` on again, compare your bids on Freelancer with the bids you approved in Telegram, and read every draft that still waits.
 
 If the key of the app may have been stolen: delete it in the settings of the app **first**, then make a new one. Until the new one is set, taps are not carried out and Telegram delivers them again. Look at the runs of the last days, and check that all workflows are still on: `gh workflow list --all`.
 
