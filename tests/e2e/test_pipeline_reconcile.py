@@ -499,6 +499,59 @@ class TestRejected:
         assert submits.started == [overdue]
 
 
+def insert_reply(db: Conn, source: str) -> None:
+    db.execute(
+        "WITH draft AS (INSERT INTO drafts (kind, thread_id, project_id, source, expires_at)"
+        "   VALUES ('reply', 5, (SELECT min(id) FROM projects), %s, now() + interval '1 year')"
+        "   RETURNING id)"
+        " INSERT INTO draft_revisions (draft_id, rev, text, content_hash, author)"
+        " SELECT id, 1, 'Hello.', repeat('a', 64), 'mcp' FROM draft",
+        (source,),
+    )
+
+
+class TestReplies:
+    """Nothing here makes a draft of a reply, but the laptop's login can insert one."""
+
+    def test_they_cannot_keep_the_bids_of_the_laptop_out(
+        self, reconciler: Reconciler, db: Conn, telegram_stub: StubTelegram
+    ) -> None:
+        insert_project(db, 1)
+        as_role(db, "fa_mcp")
+        for _ in range(5):
+            insert_reply(db, "mcp")
+        assert run(reconciler, db).faults == ["draft:reply"] * 5
+        reset_role(db)
+        assert db.execute("SELECT DISTINCT status FROM drafts").fetchall() == [("cancelled",)]
+        audit = db.execute(
+            "SELECT count(DISTINCT draft_id), min(details->>'reason'), min(details->>'to'),"
+            " min(project_id), min(details->>'rev')"
+            " FROM audit_log WHERE event = 'draft_moved' AND actor = 'runner'"
+        ).fetchone()
+        assert audit == (5, "reply_not_supported", "cancelled", 1, "1")
+        assert telegram_stub.calls == []
+        as_role(db, "fa_mcp")
+        db.execute(
+            "INSERT INTO drafts (kind, project_id, source, expires_at)"
+            " VALUES ('bid', 1, 'mcp', now() + interval '3 hours')"
+        )
+
+    def test_a_refused_change_is_reported_and_stops_nothing(
+        self,
+        reconciler: Reconciler,
+        db: Conn,
+        freelancer_stub: StubFreelancer,
+        submits: Submits,
+    ) -> None:
+        overdue = insert_open_draft(db, 2, "approved", approved_ago=OVERDUE)
+        is_open(freelancer_stub, 2)
+        insert_reply(db, "runner")
+        db.execute("SET CONSTRAINTS ALL IMMEDIATE")
+        db.execute("ALTER TABLE drafts ADD CHECK (kind <> 'reply' OR status <> 'cancelled')")
+        assert run(reconciler, db).faults == ["store:23514"]
+        assert submits.started == [overdue]
+
+
 def dispositions(db: Conn) -> dict[int, str]:
     return dict(db.execute("SELECT id, disposition FROM projects").fetchall())
 

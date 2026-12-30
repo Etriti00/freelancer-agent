@@ -11,7 +11,7 @@ import yaml
 from pydantic import SecretStr
 
 from freelancer_agent.config import ConfigError
-from freelancer_agent.runner.dispatch import WORKFLOW, DispatchError, WorkflowDispatcher
+from freelancer_agent.dispatch import WORKFLOW, DispatchError, WorkflowDispatcher
 from tests.fixtures.http_stub import StubHttp
 
 TOKEN = "fake-token-for-the-stub"  # noqa: S105
@@ -44,15 +44,23 @@ def test_a_dispatch_names_the_workflow_the_task_and_the_draft(
     assert request.headers["x-github-api-version"] == "2022-11-28"
 
 
-def test_the_workflow_takes_what_is_sent_to_it(http_stub: StubHttp) -> None:
+@pytest.mark.parametrize("task", ["submit", "send_cards"])
+def test_the_workflow_takes_what_is_sent_to_it(http_stub: StubHttp, task: str) -> None:
     """GitHub answers 422 to an input it does not know, and to a task that is no option."""
-    dispatcher(http_stub.base_url).submit(DRAFT)
+    sender = dispatcher(http_stub.base_url)
+    if task == "submit":
+        sender.submit(DRAFT)
+    else:
+        sender.send_cards()
     sent = json.loads(http_stub.requests[0].body)["inputs"]
     text = Path(".github/workflows", WORKFLOW).read_text(encoding="utf-8")
     # YAML reads the key "on" as true.
     inputs = yaml.safe_load(text)[True]["workflow_dispatch"]["inputs"]
-    assert set(sent) == set(inputs)
-    assert sent["task"] in inputs["task"]["options"]
+    needed = {name for name, one in inputs.items() if one["required"]}
+    assert needed <= set(sent) <= set(inputs)
+    assert sent["task"] == task
+    assert task in inputs["task"]["options"]
+    assert ("draft_id" in sent) == (task == "submit")
 
 
 @pytest.mark.parametrize("status", [302, 401, 422, 500])

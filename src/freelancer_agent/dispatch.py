@@ -1,8 +1,9 @@
-"""Start the submit workflow for one approved draft (spec 4.5 step 2).
+"""Start the workflow that submits one approved draft or sends the missing cards.
 
 The hourly run never submits a bid itself: each submit gets its own process with
 its own job timeout, which the single bid guarantee depends on (spec section 5).
-Dispatching the same draft twice is safe, since only one job can claim it.
+Dispatching the same draft twice is safe, since only one job can claim it. The owner's
+computer can do neither task itself, so it only asks for them here.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ from pydantic import SecretStr
 
 from freelancer_agent.config import ConfigError
 from freelancer_agent.llm.transport import checked_key
-from freelancer_agent.runner.single_request import checked_timeout, send_once
+from freelancer_agent.single_request import checked_timeout, send_once
 
 API_BASE_URL = "https://api.github.com"
 TIMEOUT_S = 15.0
@@ -53,6 +54,13 @@ class WorkflowDispatcher:
         """Ask for one submit run of ``draft_id``; ``DispatchError`` if not confirmed."""
         if not DRAFT_ID_PATTERN.fullmatch(draft_id):
             raise ValueError("a draft id is a lowercase UUID with dashes")
+        self._start({"task": "submit", "draft_id": draft_id})
+
+    def send_cards(self) -> None:
+        """Ask for the cards that are missing; ``DispatchError`` if not confirmed."""
+        self._start({"task": "send_cards"})
+
+    def _start(self, inputs: dict[str, str]) -> None:
         code = send_once(
             "POST",
             self._url,
@@ -62,7 +70,7 @@ class WorkflowDispatcher:
                 "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": "2022-11-28",
             },
-            json={"ref": "main", "inputs": {"task": "submit", "draft_id": draft_id}},
+            json={"ref": "main", "inputs": inputs},
         )
         if code is not None:
             raise DispatchError(code)

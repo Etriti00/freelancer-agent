@@ -5,7 +5,7 @@ Status: Accepted (revised after review of PR 1)
 
 ## Context
 
-Project descriptions, client profiles, and thread messages are written by strangers and read by LLMs, in the runner and, through MCP tools, in Claude Code. An attacker can embed instructions such as lowering the price, adding contact details, or leaking data. The model cannot be made fully injection proof, so the design assumes some injections will succeed and limits what success can achieve.
+Project descriptions and client profiles are written by strangers and read by LLMs, in the runner and, through MCP tools, in Claude Code. An attacker can embed instructions such as lowering the price, adding contact details, or leaking data. The model cannot be made fully injection proof, so the design assumes some injections will succeed and limits what success can achieve.
 
 ## Decision
 

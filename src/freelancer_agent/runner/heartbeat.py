@@ -11,7 +11,7 @@ import httpx2
 from pydantic import SecretStr
 
 from freelancer_agent.config import ConfigError
-from freelancer_agent.runner.single_request import checked_timeout, send_once
+from freelancer_agent.single_request import checked_timeout, send_once
 
 TIMEOUT_S = 10.0
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})

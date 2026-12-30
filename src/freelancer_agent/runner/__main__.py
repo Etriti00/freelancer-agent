@@ -36,6 +36,8 @@ from freelancer_agent.config import (
     load_config,
     require_secret,
 )
+from freelancer_agent.dispatch import API_BASE_URL as GITHUB_URL
+from freelancer_agent.dispatch import DRAFT_ID_PATTERN, DispatchError, WorkflowDispatcher
 from freelancer_agent.domain.proposal_checks import AllowedLink
 from freelancer_agent.freelancer.bids import BidSender
 from freelancer_agent.freelancer.client import FreelancerClient
@@ -44,8 +46,6 @@ from freelancer_agent.llm.types import Role
 from freelancer_agent.pipeline.cards import CardOutcome, CardsService
 from freelancer_agent.pipeline.decide import Decided, Decider
 from freelancer_agent.pipeline.submit import Submitted, Submitter, submit_news
-from freelancer_agent.runner.dispatch import API_BASE_URL as GITHUB_URL
-from freelancer_agent.runner.dispatch import DRAFT_ID_PATTERN, DispatchError, WorkflowDispatcher
 from freelancer_agent.runner.heartbeat import Heartbeat
 from freelancer_agent.runner.hourly import (
     OK,
