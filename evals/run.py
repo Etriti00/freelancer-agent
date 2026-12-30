@@ -32,7 +32,7 @@ MICROS: Final = 1_000_000
 GOOD, WORSE, NOT_MADE = 0, 1, 2
 
 
-def _dollars(text: str) -> Decimal:
+def dollars(text: str) -> Decimal:
     try:
         amount = Decimal(text)
     except InvalidOperation:
@@ -48,7 +48,7 @@ def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--datasets", type=Path, default=DATASETS)
     parser.add_argument("--reports", type=Path, default=HERE / "reports")
     parser.add_argument("--baseline", type=Path, default=HERE / "baseline.json")
-    parser.add_argument("--budget-usd", type=_dollars, default=Decimal(2))
+    parser.add_argument("--budget-usd", type=dollars, default=Decimal(2))
     parser.add_argument("--only", help="cases whose id starts with this, without a baseline")
     return parser.parse_args(argv)
 
