@@ -76,6 +76,8 @@ def test_a_written_bid_waits_for_the_owner_with_its_price_limits(
         (made["draft_id"],),
     ).fetchone()
     assert audit == (True,)
+    # Only the card, which the job sends, brings the buttons that can approve it.
+    assert db.execute("SELECT count(*) FROM approval_tokens").fetchone() == (0,)
 
 
 def test_a_project_with_a_bid_costs_nothing(
