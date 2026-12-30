@@ -170,8 +170,9 @@ def _latency(calls: Iterable[LlmCallRecord]) -> dict[str, Latency]:
 def complaints(new: Report, baseline: Report | None, *, allowed_drop: Decimal) -> tuple[str, ...]:
     """Why ``new`` is not good enough, or nothing.
 
-    The hard limits count always. A figure is compared with the baseline only where both
-    have one; one that the baseline had and is gone now is a complaint too.
+    The hard limits count always. Precision, recall, finished proposals, passed checks and
+    useless answers are compared with the baseline; the other figures are for a person. A
+    figure that the baseline had and that is gone now is a complaint too.
     """
     found = [
         f"{name}: {', '.join(ids)}"
