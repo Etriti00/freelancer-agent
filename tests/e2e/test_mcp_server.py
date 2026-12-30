@@ -147,7 +147,7 @@ def ids(answer: tuple[bool, Any]) -> list[int]:
     return [row["id"] for row in found["data"]]
 
 
-def test_only_two_tools_do_more_than_read(laptop: str) -> None:
+def test_only_four_tools_do_more_than_read(laptop: str) -> None:
     async def tools() -> dict[str, tuple[bool | None, bool | None]]:
         async with client_of(laptop) as client:
             listed = (await client.list_tools()).tools
@@ -156,6 +156,8 @@ def test_only_two_tools_do_more_than_read(laptop: str) -> None:
 
     names = ["get_draft", "get_project", "list_drafts", "search_projects"]
     assert anyio.run(tools) == dict.fromkeys(names, (True, False)) | {
+        "analyse_project": (False, True),
+        "draft_proposal": (False, True),
         "propose_bid": (False, True),
         "submit_approved_draft": (False, True),
     }
@@ -355,4 +357,11 @@ def test_nothing_that_bids_approves_or_sends_is_in_reach() -> None:
         "freelancer_agent.runner",
         "freelancer_agent.telegram",
     )
-    assert [name for name in loaded if name.startswith(forbidden)] == []
+    # These only write text and work out a price; the bid, the cards and the decisions are not
+    # among them.
+    writing = {
+        "freelancer_agent.pipeline",
+        "freelancer_agent.pipeline.analysis",
+        "freelancer_agent.pipeline.draft",
+    }
+    assert {name for name in loaded if name.startswith(forbidden)} == writing
