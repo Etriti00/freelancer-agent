@@ -89,6 +89,7 @@ def test_drafts_approvals_and_what_waits(db: Conn) -> None:
 def test_events_count_once_and_only_from_who_may_cause_them(db: Conn) -> None:
     first = insert_open_draft(db, 1, "awaiting_approval")
     second = insert_open_draft(db, 2, "awaiting_approval")
+    third = insert_open_draft(db, 3, "awaiting_approval")
     for draft in (first, second):
         event(db, draft, "tap_rejected", "owner")
     event(db, first, "draft_moved", to="submitted", reason="bid_placed")
@@ -97,10 +98,11 @@ def test_events_count_once_and_only_from_who_may_cause_them(db: Conn) -> None:
     before = figures(db)
     assert (before.rejected, before.submitted, before.failed) == (2, 1, 1)
     reset_role(db)
-    event(db, second, "tap_rejected", "owner", ago=OLD)
-    event(db, second, "draft_moved", ago=OLD, to="submitted")
+    # A draft of its own, since one that counts already would hide them.
+    event(db, third, "tap_rejected", "owner", ago=OLD)
+    event(db, third, "draft_moved", ago=OLD, to="submitted")
     for name, status in (("tap_rejected", ""), ("draft_moved", "submitted")):
-        event(db, second, name, "mcp", to=status, reason="caps_reached")
+        event(db, third, name, "mcp", to=status, reason="caps_reached")
     assert figures(db) == before
 
 
