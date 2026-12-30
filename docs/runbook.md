@@ -262,7 +262,7 @@ SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'runner_1
 
 1. Stop everything: `gh variable set AGENT_ENABLED --body false`.
 2. The owner can change everything without a trace, so you cannot see whether somebody did. Either go back to a time before the leak, or begin with a new database:
-   * **You know since when somebody can have read the address, and Neon can go back that far:** restore the branch `main` to a time before that. Read "Undoing a change" first, since what was written later is lost. Do it before step 3: a restore can bring the old password back. How far back you can go is in the settings of the project at Neon under "Instant restore". On the free plan it is only a few hours.
+   * **You know since when somebody can have read the address, and Neon can go back that far:** first do step 3, so that the leaked password stops working at once. Then restore the branch `main` to a time before that, and do step 3 again right away, since the restore can bring the old password back. Read "Undoing a change" before the restore: what was written later is lost. How far back you can go is in the settings of the project at Neon under "Instant restore". On the free plan it is only a few hours.
    * **In every other case:** make a new project at Neon, do step 0 for the database and the lines with `new_login` of step 1, and change the login of this computer as in the table. Then go on with step 7, and delete the old project after it.
 3. Set a new password for the owner at Neon, and put it only into your password manager.
 4. In the SQL editor of Neon, end the other connections of the owner and list every login with its groups:
