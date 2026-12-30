@@ -135,6 +135,8 @@ def test_the_last_draft_decides_and_goes_with_all_that_belongs_to_it(
         for age in ages:
             drafted(db, project, age)
     as_role(db, "fa_maintenance")
+    # That another project is due says nothing about this one.
+    assert repo.purge_project(2) is False
     assert purge(repo).projects == 1
     assert (texts(db)[1][3], texts(db)[2][3]) == (True, False)
     assert db.execute("SELECT DISTINCT project_id FROM drafts").fetchall() == [(2,)]
