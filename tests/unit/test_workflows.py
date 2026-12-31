@@ -260,9 +260,13 @@ def bash() -> str:
     """The shell of the workflow; on Windows the one of Git, since the first in the path
     can be the one of the Linux subsystem."""
     git = shutil.which("git")
-    if os.name == "nt" and git is not None:
-        return str(Path(git).parents[1] / "bin" / "bash.exe")
-    return "bash"
+    if os.name != "nt" or git is None:
+        return "bash"
+    # Git has its program in several folders, and any of them can come first in the path.
+    shells = (folder / "bin" / "bash.exe" for folder in Path(git).parents)
+    found = next((shell for shell in shells if shell.exists()), None)
+    assert found is not None, f"no bash of Git above {git}"
+    return str(found)
 
 
 def test_the_schedule_starts_a_run_in_every_active_hour() -> None:

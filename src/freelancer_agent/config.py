@@ -353,7 +353,7 @@ def require_secret(
         value = source.get(name)
         if value is not None:
             return SecretStr(value)
-    raise ConfigError(
-        f"missing secret {name!r}: set {secret_env_var(name)} or store it with "
-        f"keyring under service {KEYRING_SERVICE!r}"
-    )
+    missing = f"missing secret {name!r}: set {secret_env_var(name)}"
+    if name == "database_owner_url":  # It can approve bids, so no computer keeps it.
+        raise ConfigError(f"{missing} for this one command, and store it nowhere")
+    raise ConfigError(f"{missing} or store it with keyring under service {KEYRING_SERVICE!r}")
