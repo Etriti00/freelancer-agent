@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from collections.abc import Generator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass, fields
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Final
@@ -25,18 +25,49 @@ from freelancer_agent.llm.types import CallRecorder
 from freelancer_agent.store.connection import Connection, connect
 from freelancer_agent.store.reading import LaptopReader, Row
 from freelancer_agent.store.repository import (
+    LIVE_BID_STATUSES,
     AnalysisRecord,
     DraftConflictError,
     Repository,
     in_transaction,
+    require_storable,
 )
 
 # The database refuses less than 2 hours, counted a moment later than here.
 MIN_TTL: Final = timedelta(hours=2, minutes=1)
+# Tells the model calls of the laptop from those of the hourly run.
+TRACE_PREFIX: Final = "mcp-"
 
 
 class ProjectChangedError(Exception):
     """The project is no longer the one the bid was checked against."""
+
+
+class LaptopLimitError(Exception):
+    """The laptop has too many drafts; ``rule`` is the name the database has for it."""
+
+    def __init__(self, rule: str) -> None:
+        super().__init__(rule)
+        self.rule = rule
+
+
+@dataclass(frozen=True, slots=True)
+class Version:
+    """What price and text of a bid were made from. The hourly run reads a project again and
+    again, so ``fetched_at`` changes without a reason to lose a bid. The exchange rate may
+    move as well: the bid keeps its own, and submit checks the price once more."""
+
+    status: str
+    type: str
+    currency: str
+    budget_min_minor: int | None
+    budget_max_minor: int | None
+    title: str | None
+    description: str | None
+
+    @classmethod
+    def of(cls, project: Row) -> Version:
+        return cls(**{field.name: project[field.name] for field in fields(cls)})
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,9 +83,8 @@ class LaptopBid:
     usd_per_unit: Decimal
     injection_flag: bool
     ttl: timedelta
-    # Which version of the project the checks saw.
-    status: str
-    fetched_at: datetime
+    # What the checks saw.
+    version: Version
     # Of a price the models found: the hours its lower limit was made from, which submit
     # uses again, and what the price rules changed.
     hours_low: Decimal | None = None
@@ -86,20 +116,45 @@ class LaptopWriter:
         return in_transaction(self._db, "read_project", read)
 
     def check_free(self, project_id: int) -> None:
-        """``DraftConflictError`` if the project has a bid already. The index of the
-        database decides; asked first, this saves the cost of a text nobody can use."""
+        """``DraftConflictError`` if the project has a bid already, ``LaptopLimitError`` if
+        this login may not add one. The database decides when the draft is stored; asked
+        first, this saves the cost of a text nobody can use. Two calls at the same time can
+        still both pay."""
 
-        def taken() -> bool:
+        def read() -> tuple[bool, int, int]:
             row = self._db.execute(
                 "SELECT EXISTS (SELECT 1 FROM drafts WHERE project_id = %s AND kind = 'bid'"
-                " AND status IN ('awaiting_approval', 'approved', 'submitting',"
-                " 'submit_unknown', 'submitted'))",
-                (project_id,),
+                " AND status = ANY(%s)),"
+                " count(*) FILTER (WHERE status = 'awaiting_approval'),"
+                " count(*) FILTER (WHERE created_at > now() - interval '24 hours')"
+                " FROM drafts WHERE source = 'mcp'",
+                (project_id, [status.value for status in LIVE_BID_STATUSES]),
             ).fetchone()
-            return row is not None and bool(row[0])
+            if row is None:
+                raise RuntimeError("the statement returned no row")
+            return row
 
-        if in_transaction(self._db, "read_drafts", taken):
+        taken, waiting, recent = in_transaction(self._db, "read_drafts", read)
+        if taken:
             raise DraftConflictError("the project already has a live bid draft")
+        # The numbers are those of the trigger drafts_laptop_limits.
+        if waiting >= 5:
+            raise LaptopLimitError("draft_laptop_waiting_limit")
+        if recent >= 20:
+            raise LaptopLimitError("draft_laptop_daily_limit")
+
+    def spent_since(self, since: datetime) -> int:
+        """What the model calls of this computer cost, in millionths of a dollar."""
+
+        def read() -> int:
+            row = self._db.execute(
+                "SELECT coalesce(sum(cost_usd_micros), 0) FROM llm_calls"
+                " WHERE created_at >= %s AND starts_with(trace_id, %s)",
+                (since, TRACE_PREFIX),
+            ).fetchone()
+            return 0 if row is None else int(row[0])
+
+        return in_transaction(self._db, "read_spend", read)
 
     @property
     def calls(self) -> CallRecorder:
@@ -109,7 +164,11 @@ class LaptopWriter:
     def store_analysis(self, project_id: int, record: AnalysisRecord, *, trace_id: str) -> None:
         """Without the reason for the price, a column this login may not write.
         ``ProjectChangedError`` if the project was purged since it was read: what the
-        models wrote about it must not outlive it."""
+        models wrote about it must not outlive it. ``UnstorableTextError`` like the hourly run."""
+        for name in ("complexity", "budget_realism", "competition_summary"):
+            require_storable(getattr(record, name), name)
+        for flag in record.red_flags:
+            require_storable(flag, "red_flags")
 
         def work() -> None:
             stored = self._db.execute(
@@ -142,20 +201,22 @@ class LaptopWriter:
     def store(self, bid: LaptopBid) -> tuple[str, datetime]:
         """The id of the new draft and when it expires. ``DraftConflictError`` if the
         project has a bid that waits or was sent, ``ProjectChangedError`` if it was
-        refreshed, closed or purged since the bid was checked."""
+        changed, closed or purged since the bid was checked."""
+        require_storable(bid.text, "text")
 
         def work() -> tuple[str, datetime]:
             row = self._db.execute(
                 "INSERT INTO drafts (kind, project_id, source, injection_flag, expires_at)"
                 " SELECT 'bid', id, 'mcp', %s, clock_timestamp() + %s FROM projects"
-                " WHERE id = %s AND status = %s AND fetched_at = %s AND purged_at IS NULL"
+                " WHERE id = %s AND purged_at IS NULL"
+                " AND (status, type, currency, budget_min_minor, budget_max_minor, title,"
+                " description) IS NOT DISTINCT FROM (%s, %s, %s, %s, %s, %s, %s)"
                 " RETURNING id::text, expires_at",
                 (
                     bid.injection_flag,
                     max(bid.ttl, MIN_TTL),
                     bid.project_id,
-                    bid.status,
-                    bid.fetched_at,
+                    *astuple(bid.version),
                 ),
             ).fetchone()
             if row is None:

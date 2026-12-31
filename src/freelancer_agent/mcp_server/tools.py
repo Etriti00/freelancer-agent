@@ -6,7 +6,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable, Collection, Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated, Any, Final
 
 from mcp.server.mcpserver import MCPServer
@@ -20,6 +20,7 @@ from freelancer_agent.domain.content_hash import MAX_PROPOSAL_UNITS
 from freelancer_agent.domain.money import exact_minor
 from freelancer_agent.domain.pricing_policy import MAX_PERIOD_DAYS
 from freelancer_agent.domain.proposal_checks import ProposalWarning
+from freelancer_agent.domain.schedule import budget_day_start
 from freelancer_agent.domain.transitions import DraftStatus
 from freelancer_agent.llm.service import LLMService
 from freelancer_agent.llm.types import CallRecorder, Role
@@ -27,9 +28,14 @@ from freelancer_agent.mcp_server.analysing import ANALYSIS, Rated, for_one_call,
 from freelancer_agent.mcp_server.drafting import write, written_bid
 from freelancer_agent.mcp_server.envelope import NOTICE, third_party
 from freelancer_agent.mcp_server.proposing import RefusedError, checked_bid
-from freelancer_agent.store.proposing import LaptopWriter, ProjectChangedError
+from freelancer_agent.store.proposing import (
+    TRACE_PREFIX,
+    LaptopLimitError,
+    LaptopWriter,
+    ProjectChangedError,
+)
 from freelancer_agent.store.reading import LaptopReader, Row
-from freelancer_agent.store.repository import DraftConflictError, StoreError
+from freelancer_agent.store.repository import DraftConflictError, StoreError, UnstorableTextError
 
 type Open = Callable[[], AbstractContextManager[LaptopReader]]
 type OpenToWrite = Callable[[], AbstractContextManager[LaptopWriter]]
@@ -192,10 +198,11 @@ def _add_writing_tools(
         """Have the models of the hourly run rate a stored project and estimate its hours, worth
         and price. It takes up to some minutes, costs money from the budget of the day, and
         stores the analysis. The price is a suggestion within the owner's limits."""
-        trace_id = uuid.uuid4().hex
+        trace_id = f"{TRACE_PREFIX}{uuid.uuid4().hex}"
         with _writing(writer, settings, "the analysis was not stored") as (db, config):
             _, project = open_project(db.project_to_price(project_id), config)
-            llm = for_one_call(models(config, db.calls, ANALYSIS), config)
+            spent = db.spent_since(budget_day_start(datetime.now(UTC)))
+            llm = for_one_call(models(config, db.calls, ANALYSIS), config, spent=spent)
             rated = rate(llm, project, config, trace_id=trace_id)
             db.store_analysis(project_id, rated.analysed.record, trace_id=trace_id)
         return _rated(rated)
@@ -206,11 +213,12 @@ def _add_writing_tools(
         and text. It takes up to some minutes and costs money from the budget of the day. No
         bid is sent: the owner gets a card in Telegram and decides there. The project is
         drafted even if it is rated low, so look at fit_score."""
-        trace_id = uuid.uuid4().hex
+        trace_id = f"{TRACE_PREFIX}{uuid.uuid4().hex}"
         with _writing(writer, settings, "the draft was not stored") as (db, config):
             row, project = open_project(db.project_to_price(project_id), config)
             db.check_free(project_id)
-            llm = for_one_call(models(config, db.calls, tuple(Role)), config)
+            spent = db.spent_since(budget_day_start(datetime.now(UTC)))
+            llm = for_one_call(models(config, db.calls, tuple(Role)), config, spent=spent)
             rated = rate(llm, project, config, trace_id=trace_id)
             db.store_analysis(project_id, rated.analysed.record, trace_id=trace_id)
             proposal = write(llm, project, rated, config, trace_id=trace_id)
@@ -268,6 +276,12 @@ def _writing(
         raise ToolError("refused: the project already has a bid, see list_drafts") from None
     except ProjectChangedError:
         raise ToolError("refused: the project just changed, look at it again") from None
+    except LaptopLimitError as error:
+        raise ToolError(f"refused: {_LIMITS[error.rule]}") from None
+    except UnstorableTextError:
+        raise ToolError(
+            f"{not_stored}: a model wrote characters that cannot be stored, ask again"
+        ) from None
     except StoreError as error:
         limit = _LIMITS.get(error.constraint or "")
         raise ToolError(

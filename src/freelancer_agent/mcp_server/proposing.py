@@ -24,7 +24,7 @@ from freelancer_agent.domain.pricing_policy import (
     price_bounds,
 )
 from freelancer_agent.domain.proposal_checks import AllowedLink, ProposalWarning, check_proposal
-from freelancer_agent.store.proposing import LaptopBid
+from freelancer_agent.store.proposing import LaptopBid, Version
 from freelancer_agent.store.reading import Row
 
 OPEN: Final = "active"
@@ -76,8 +76,7 @@ def checked_bid(  # noqa: PLR0913
         usd_per_unit=project["exchange_rate"],
         injection_flag=bool(scan_untrusted(theirs)),
         ttl=timedelta(hours=config.caps.draft_ttl_hours),
-        status=project["status"],
-        fetched_at=project["fetched_at"],
+        version=Version.of(project),
     )
     return bid, report.warnings
 

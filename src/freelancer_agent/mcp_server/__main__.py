@@ -34,9 +34,8 @@ def github() -> WorkflowDispatcher:
 
 def models(config: AppConfig, recorder: CallRecorder, roles: Collection[Role]) -> LLMService:
     """The models of the hourly run, within the budget of the day that both share."""
-    used = [role for role in roles if getattr(config.llm, role.value) is not None]
     return LLMService(
-        build_role_models(config.llm, used, base_urls=endpoints().models),
+        build_role_models(config.llm, roles, base_urls=endpoints().models),
         recorder,
         daily_budget_usd_micros=int(config.caps.daily_llm_budget_usd * MICROS),
     )

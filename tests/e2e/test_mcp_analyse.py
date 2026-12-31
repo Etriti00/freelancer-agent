@@ -120,6 +120,34 @@ def test_the_budget_of_the_day_is_shared_with_the_hourly_run(
     assert anthropic_stub.requests == []
 
 
+def test_this_computer_leaves_the_hourly_run_half_of_the_budget(
+    laptop: str, db: psycopg.Connection[Any], anthropic_stub: StubLLM
+) -> None:
+    number = project(db, next(NUMBERS))
+    db.execute(
+        "INSERT INTO llm_calls (trace_id, role, provider, model, prompt_version, input_tokens,"
+        " output_tokens, latency_ms, cost_usd_micros, outcome)"
+        " VALUES ('mcp-before', 'triage', 'anthropic', 'm', 'v', 1, 1, 1, 1000000, 'ok')"
+    )
+    try:
+        ((failed, why),) = ask(laptop, analyse(number), **models(anthropic_stub))
+    finally:
+        db.execute("UPDATE llm_calls SET cost_usd_micros = 0 WHERE trace_id = 'mcp-before'")
+    assert (failed, "this computer used its half" in why) == (True, True), why
+    assert anthropic_stub.requests == []
+
+
+def test_text_that_cannot_be_stored_is_told_in_words(
+    laptop: str, db: psycopg.Connection[Any], anthropic_stub: StubLLM
+) -> None:
+    number = project(db, next(NUMBERS))
+    anthropic_stub.text(TRIAGE, rating(90))
+    anthropic_stub.text(ANALYST, json.dumps(json.loads(value("150")) | {"scope_risks": ["a\0b"]}))
+    ((failed, why),) = ask(laptop, analyse(number), **models(anthropic_stub))
+    assert (failed, "characters that cannot be stored" in why) == (True, True), why
+    assert rows(db, "project_analyses", number) == 0
+
+
 def test_models_that_are_down_leave_nothing_behind(
     laptop: str, db: psycopg.Connection[Any], anthropic_stub: StubLLM, openai_stub: StubLLM
 ) -> None:

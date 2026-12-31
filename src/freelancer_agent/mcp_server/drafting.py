@@ -12,7 +12,7 @@ from freelancer_agent.llm.service import LLMService
 from freelancer_agent.mcp_server.analysing import Rated, refusing
 from freelancer_agent.mcp_server.proposing import RefusedError
 from freelancer_agent.pipeline.draft import Proposal, Rejected, write_proposal
-from freelancer_agent.store.proposing import LaptopBid
+from freelancer_agent.store.proposing import LaptopBid, Version
 from freelancer_agent.store.reading import Row
 
 
@@ -41,8 +41,7 @@ def written_bid(row: Row, rated: Rated, proposal: Proposal, config: AppConfig) -
         usd_per_unit=policy.usd_per_unit,
         injection_flag=analysed.injection_flag,
         ttl=timedelta(hours=config.caps.draft_ttl_hours),
-        status=row["status"],
-        fetched_at=row["fetched_at"],
+        version=Version.of(row),
         hours_low=policy.bounds.hours_used if fixed else None,
         adjustments=policy.adjustments,
     )

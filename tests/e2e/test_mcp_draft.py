@@ -123,12 +123,9 @@ def test_the_limits_of_the_laptop_hold_for_written_bids_too(
     http_stub.status = 204
     waiting = [bid(project(db, next(NUMBERS))) for _ in range(5)]
     number = project(db, next(NUMBERS))
-    anthropic_stub.text(TRIAGE, rating(90))
-    anthropic_stub.text(ANALYST, value("150"), WRITTEN)
-    gemini_stub.reply(CRITIC, review())
     *made, (failed, why) = ask(
         laptop, *waiting, draft(number), **services(anthropic_stub, gemini_stub, http_stub)
     )
     assert [bad for bad, _ in made] == [False] * 5
     assert (failed, "5 drafts of this computer already wait" in why) == (True, True), why
-    assert stored(db, number) == 0
+    assert (stored(db, number), anthropic_stub.requests) == (0, [])

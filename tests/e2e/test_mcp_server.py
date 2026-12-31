@@ -353,6 +353,7 @@ def test_nothing_that_bids_approves_or_sends_is_in_reach() -> None:
     assert "freelancer_agent.mcp_server.tools" in loaded
     forbidden = (
         "freelancer_agent.freelancer.bids",
+        "freelancer_agent.freelancer.client",
         "freelancer_agent.pipeline",
         "freelancer_agent.runner",
         "freelancer_agent.telegram",
