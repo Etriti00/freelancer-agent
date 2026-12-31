@@ -7,6 +7,7 @@ import uuid
 from collections.abc import Callable, Collection, Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime
+from threading import Lock
 from typing import Annotated, Any, Final
 
 from mcp.server.mcpserver import MCPServer
@@ -193,13 +194,16 @@ def _add_writing_tools(
     github: Callable[[], WorkflowDispatcher],
     models: Models,
 ) -> None:
+    # One call at a time: calls at once would each see the budget and the project as free.
+    paying = Lock()
+
     @server.tool(annotations=_ADDS)
     def analyse_project(project_id: ProjectId) -> Answer:
         """Have the models of the hourly run rate a stored project and estimate its hours, worth
         and price. It takes up to some minutes, costs money from the budget of the day, and
         stores the analysis. The price is a suggestion within the owner's limits."""
         trace_id = f"{TRACE_PREFIX}{uuid.uuid4().hex}"
-        with _writing(writer, settings, "the analysis was not stored") as (db, config):
+        with paying, _writing(writer, settings, "the analysis was not stored") as (db, config):
             _, project = open_project(db.project_to_price(project_id), config)
             spent = db.spent_since(budget_day_start(datetime.now(UTC)))
             llm = for_one_call(models(config, db.calls, ANALYSIS), config, spent=spent)
@@ -214,7 +218,7 @@ def _add_writing_tools(
         bid is sent: the owner gets a card in Telegram and decides there. The project is
         drafted even if it is rated low, so look at fit_score."""
         trace_id = f"{TRACE_PREFIX}{uuid.uuid4().hex}"
-        with _writing(writer, settings, "the draft was not stored") as (db, config):
+        with paying, _writing(writer, settings, "the draft was not stored") as (db, config):
             row, project = open_project(db.project_to_price(project_id), config)
             db.check_free(project_id)
             spent = db.spent_since(budget_day_start(datetime.now(UTC)))

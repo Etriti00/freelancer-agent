@@ -8,15 +8,16 @@ import json
 from decimal import Decimal
 from typing import Any
 
+import anyio
 import psycopg
 
 from freelancer_agent.pipeline.cards import card_view
 from tests.e2e.test_mcp_analyse import models
 from tests.e2e.test_mcp_propose import bid, db, project, source_of, stored
-from tests.e2e.test_mcp_server import BAIT, ask, laptop
+from tests.e2e.test_mcp_server import BAIT, ask, client_of, laptop
 from tests.e2e.test_pipeline_propose import ANALYST, CRITIC, PROPOSAL, TRIAGE, rating, review, value
 from tests.fixtures.http_stub import StubHttp, http_stub
-from tests.fixtures.llm_stub import StubLLM, anthropic_stub, gemini_stub
+from tests.fixtures.llm_stub import Reply, StubLLM, anthropic_stub, gemini_stub, message
 
 __all__ = ["anthropic_stub", "db", "gemini_stub", "http_stub", "laptop"]
 
@@ -93,6 +94,35 @@ def test_a_project_with_a_bid_costs_nothing(
     )
     assert (first, failed, "already has a bid" in why) == (False, True, True), why
     assert anthropic_stub.requests == []
+
+
+def test_two_calls_at_once_pay_only_once(
+    laptop: str,
+    db: psycopg.Connection[Any],
+    anthropic_stub: StubLLM,
+    gemini_stub: StubLLM,
+    http_stub: StubHttp,
+) -> None:
+    number = project(db, next(NUMBERS))
+    http_stub.status = 204
+    anthropic_stub.reply(TRIAGE, Reply(body=message(rating(90), model=TRIAGE), delay_s=2))
+    anthropic_stub.text(ANALYST, value("150"), WRITTEN)
+    gemini_stub.reply(CRITIC, review())
+    failed: list[bool] = []
+
+    async def both() -> None:
+        given = services(anthropic_stub, gemini_stub, http_stub)
+        async with client_of(laptop, **given) as client, anyio.create_task_group() as group:
+
+            async def call() -> None:
+                failed.append(bool((await client.call_tool(*draft(number))).is_error))
+
+            group.start_soon(call)
+            group.start_soon(call)
+
+    anyio.run(both)
+    assert sorted(failed) == [False, True]
+    assert (stored(db, number), len(anthropic_stub.requests_for(TRIAGE))) == (1, 1)
 
 
 def test_a_text_the_critic_refuses_twice_is_not_stored(

@@ -35,6 +35,9 @@ from freelancer_agent.store.repository import (
 
 # The database refuses less than 2 hours, counted a moment later than here.
 MIN_TTL: Final = timedelta(hours=2, minutes=1)
+# The numbers of the trigger drafts_laptop_limits, which decides.
+MAX_WAITING: Final = 5
+MAX_PER_DAY: Final = 20
 # Tells the model calls of the laptop from those of the hourly run.
 TRACE_PREFIX: Final = "mcp-"
 
@@ -118,8 +121,7 @@ class LaptopWriter:
     def check_free(self, project_id: int) -> None:
         """``DraftConflictError`` if the project has a bid already, ``LaptopLimitError`` if
         this login may not add one. The database decides when the draft is stored; asked
-        first, this saves the cost of a text nobody can use. Two calls at the same time can
-        still both pay."""
+        first, this saves the cost of a text nobody can use."""
 
         def read() -> tuple[bool, int, int]:
             row = self._db.execute(
@@ -137,10 +139,9 @@ class LaptopWriter:
         taken, waiting, recent = in_transaction(self._db, "read_drafts", read)
         if taken:
             raise DraftConflictError("the project already has a live bid draft")
-        # The numbers are those of the trigger drafts_laptop_limits.
-        if waiting >= 5:
+        if waiting >= MAX_WAITING:
             raise LaptopLimitError("draft_laptop_waiting_limit")
-        if recent >= 20:
+        if recent >= MAX_PER_DAY:
             raise LaptopLimitError("draft_laptop_daily_limit")
 
     def spent_since(self, since: datetime) -> int:
