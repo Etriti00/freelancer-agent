@@ -1,0 +1,4 @@
+# miniflare pins ws 8.23.1, which has two known high severity bugs (GHSA-rx28-c24h-x234,
+# GHSA-w7p6-25gg-jppr). Remove this once miniflare asks for 8.23.2 or later.
+overrides:
+  "miniflare>ws": 8.23.4
