@@ -23,8 +23,8 @@ from freelancer_agent.domain.pricing_policy import (
     check_owner_price,
     price_bounds,
 )
-from freelancer_agent.domain.proposal_checks import AllowedLink, check_proposal
-from freelancer_agent.store.proposing import LaptopBid
+from freelancer_agent.domain.proposal_checks import AllowedLink, ProposalWarning, check_proposal
+from freelancer_agent.store.proposing import LaptopBid, Version
 from freelancer_agent.store.reading import Row
 
 OPEN: Final = "active"
@@ -43,7 +43,7 @@ def checked_bid(  # noqa: PLR0913
     amount_minor: int,
     currency: str,
     period_days: int,
-) -> tuple[LaptopBid, tuple[str, ...]]:
+) -> tuple[LaptopBid, tuple[ProposalWarning, ...]]:
     """The bid to store and what the owner's card will warn about."""
     if project is None:
         raise RefusedError("no such project is stored")
@@ -51,7 +51,7 @@ def checked_bid(  # noqa: PLR0913
         raise RefusedError("the project is not open for bids")
     if currency != project["currency"]:
         raise RefusedError(f"the project is priced in {project['currency']}")
-    bounds = _bounds(project, config)
+    bounds = price_limits(project, config)
     if check_owner_price(from_minor(amount_minor), bounds.floor, bounds.ceiling) is not (
         OwnerPriceVerdict.ACCEPT
     ):
@@ -76,13 +76,12 @@ def checked_bid(  # noqa: PLR0913
         usd_per_unit=project["exchange_rate"],
         injection_flag=bool(scan_untrusted(theirs)),
         ttl=timedelta(hours=config.caps.draft_ttl_hours),
-        status=project["status"],
-        fetched_at=project["fetched_at"],
+        version=Version.of(project),
     )
-    return bid, tuple(warning.value for warning in report.warnings)
+    return bid, report.warnings
 
 
-def _bounds(project: Row, config: AppConfig) -> PriceBounds:
+def price_limits(project: Row, config: AppConfig) -> PriceBounds:
     """Without an estimate of the hours only the owner's minimum counts (design, section 5)."""
     if project["budget_max_minor"] is None:
         raise RefusedError("the project has no maximum budget, so its price limits are unknown")

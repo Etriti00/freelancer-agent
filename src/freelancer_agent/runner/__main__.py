@@ -26,22 +26,22 @@ import re
 import sys
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Final, cast
+from typing import Final
 
 from freelancer_agent.config import (
     ConfigError,
     load_config,
     require_secret,
 )
-from freelancer_agent.dispatch import API_BASE_URL as GITHUB_URL
 from freelancer_agent.dispatch import DRAFT_ID_PATTERN, DispatchError, WorkflowDispatcher
 from freelancer_agent.domain.proposal_checks import AllowedLink
+from freelancer_agent.endpoints import Endpoints
 from freelancer_agent.freelancer.bids import BidSender
 from freelancer_agent.freelancer.client import FreelancerClient
-from freelancer_agent.llm.service import BASE_URLS, LLMService, build_role_models
+from freelancer_agent.llm.service import LLMService, build_role_models
 from freelancer_agent.llm.types import Role
 from freelancer_agent.pipeline.cards import CardOutcome, CardsService
 from freelancer_agent.pipeline.decide import Decided, Decider
@@ -83,41 +83,7 @@ SUCCESS: Final = 0
 FAILURE: Final = 1
 BAD_CONFIG: Final = 2
 _DIED: Final = "run_died"
-_LOCAL_URL: Final = re.compile(r"http://127\.0\.0\.1:[0-9]{1,5}(/[a-z0-9/._-]*)?")
 _NUMBER: Final = re.compile(r"[0-9]{1,19}")
-
-
-@dataclass(frozen=True, slots=True)
-class Endpoints:
-    """Where the services are. ``FA_LOCAL_ENDPOINTS`` replaces them in tests."""
-
-    freelancer: str | None = None  # The one of the configured environment.
-    telegram: str = TELEGRAM_URL
-    github: str = GITHUB_URL
-    anthropic: str = BASE_URLS["anthropic"]
-    openai: str = BASE_URLS["openai"]
-    gemini: str = BASE_URLS["gemini"]
-
-    @classmethod
-    def read(cls, value: str | None) -> Endpoints:
-        """``value`` is a JSON object; only this very machine may be named, so the
-        setting can never send a credential anywhere."""
-        if not value:
-            return cls()
-        problem = "FA_LOCAL_ENDPOINTS must map known services to http://127.0.0.1:<port>"
-        try:
-            given = json.loads(value)
-        except ValueError:
-            given = None
-        if not isinstance(given, dict):
-            raise ConfigError(problem)
-        known = {one.name for one in fields(cls)}
-        urls: dict[str, str] = {}
-        for name, url in cast("dict[str, object]", given).items():
-            if name not in known or not isinstance(url, str) or not _LOCAL_URL.fullmatch(url):
-                raise ConfigError(problem)
-            urls[name] = url
-        return cls(**urls)
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,7 +129,7 @@ def hourly(env: Mapping[str, str]) -> int:
     models = build_role_models(
         config.llm,
         roles,
-        base_urls={"anthropic": urls.anthropic, "openai": urls.openai, "gemini": urls.gemini},
+        base_urls=urls.models,
     )
     database_url = require_secret("database_url")
     token = require_secret("freelancer_token")
@@ -454,7 +420,9 @@ def _check_output(env: Mapping[str, str]) -> None:
 
 def _telegram(contact: Contact) -> TelegramClient:
     token = require_secret("telegram_bot_token").get_secret_value()
-    return TelegramClient(token, contact.owner_chat_id, base_url=contact.endpoints.telegram)
+    return TelegramClient(
+        token, contact.owner_chat_id, base_url=contact.endpoints.telegram or TELEGRAM_URL
+    )
 
 
 def _heartbeat(*, needed: bool) -> Heartbeat | None:

@@ -431,7 +431,7 @@ def _storable(text: str | None) -> str | None:
     return without_nul.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
 
 
-def _require_storable(value: str | None, name: str) -> None:
+def require_storable(value: str | None, name: str) -> None:
     """Refuse model output PostgreSQL cannot store, instead of rewriting it.
 
     The proposal text is what the owner approves by hash, so it is never altered
@@ -889,7 +889,7 @@ class Repository:
             ("price_rationale", analysis.price_rationale),
             *(("red_flags", flag) for flag in analysis.red_flags),
         ):
-            _require_storable(value, name)
+            require_storable(value, name)
 
         def work() -> CreatedDraft:
             claimed = self._db.execute(

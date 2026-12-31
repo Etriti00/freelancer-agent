@@ -211,9 +211,19 @@ def wait_for_the_insert(db: psycopg.Connection[Any]) -> None:
     raise AssertionError("the draft was never inserted")
 
 
-@pytest.mark.parametrize("change", ["fetched_at = now()", "status = 'closed'", "purged_at = now()"])
+@pytest.mark.parametrize(
+    ("change", "drafts"),
+    [
+        ("status = 'closed'", 0),
+        ("purged_at = now()", 0),
+        ("description = 'Something else.'", 0),
+        ("budget_max_minor = budget_max_minor + 1", 0),
+        # The hourly run has only read it again.
+        ("fetched_at = now()", 1),
+    ],
+)
 def test_a_project_that_changes_after_the_checks_gets_no_draft(
-    laptop: str, db: psycopg.Connection[Any], change: LiteralString
+    laptop: str, db: psycopg.Connection[Any], change: LiteralString, drafts: int
 ) -> None:
     number = project(db, next(NUMBERS))
     with ThreadPoolExecutor(1) as pool:
@@ -223,7 +233,9 @@ def test_a_project_that_changes_after_the_checks_gets_no_draft(
             wait_for_the_insert(db)
             db.execute(f"UPDATE projects SET {change} WHERE id = %s", (number,))  # noqa: S608
         ((failed, why),) = asked.result(timeout=30)
-    assert (failed, "the project just changed" in why, stored(db, number)) == (True, True, 0), why
+    refused = drafts == 0
+    assert (failed, "the project just changed" in why) == (refused, refused), why
+    assert stored(db, number) == drafts
 
 
 def test_the_limits_of_the_database_are_told_in_words(
