@@ -664,7 +664,8 @@ class TestLinearTime:
         ],
     )
     def test_scans_finish_quickly_on_adversarial_input(self, adversarial: str) -> None:
-        start = time.perf_counter()
+        # The time of this process alone, so that a busy computer cannot fail it.
+        start = time.process_time()
         scan_untrusted(adversarial)
         check_proposal(adversarial[:3000], PORTFOLIO)
-        assert time.perf_counter() - start < 1.0
+        assert time.process_time() - start < 1.0
