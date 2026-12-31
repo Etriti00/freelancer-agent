@@ -1,8 +1,7 @@
 """Run database migrations with Alembic, configured in code (no alembic.ini).
 
-Migrations run as the database owner, whose URL is the ``database_owner_url``
-secret (environment ``FA_DATABASE_OWNER_URL`` or Windows Credential Manager). The
-running application never uses that role.
+Migrations run as the database owner, whose URL is in ``FA_DATABASE_OWNER_URL`` for
+this one command and is stored nowhere. The running application never uses that role.
 
     uv run python -m freelancer_agent.store.migrate upgrade [revision]
     uv run python -m freelancer_agent.store.migrate current

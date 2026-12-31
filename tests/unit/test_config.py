@@ -242,6 +242,14 @@ def test_missing_secret_names_the_fix() -> None:
         require_secret("telegram_bot_token", [FakeSource({})])
 
 
+def test_only_the_owner_address_is_not_to_be_stored() -> None:
+    with pytest.raises(ConfigError, match="FA_DATABASE_OWNER_URL for this one command") as owner:
+        require_secret("database_owner_url", [FakeSource({})])
+    assert "keyring" not in str(owner.value)
+    with pytest.raises(ConfigError, match="keyring"):
+        require_secret("database_url", [FakeSource({})])
+
+
 def test_secret_value_is_not_exposed_in_repr() -> None:
     secret = require_secret("freelancer_token", [FakeSource({"freelancer_token": "abc123"})])
     assert "abc123" not in repr(secret)
