@@ -186,6 +186,27 @@ def test_what_the_laptop_adds_to_a_purged_project_goes_too(
     assert sizes(db) == [0] * 5
 
 
+def test_an_analysis_the_laptop_adds_to_a_purged_project_goes_too(
+    db: Conn, repo: RetentionRepository
+) -> None:
+    seen(db, 1, 300)
+    as_role(db, "fa_maintenance")
+    assert purge(repo).projects == 1
+    reset_role(db)
+    db.execute(
+        "INSERT INTO project_analyses (project_id, fit_score, skill_overlap, prompt_versions,"
+        " trace_id) VALUES (1, 80, 1, 'v', 't')"
+    )
+    db.execute("UPDATE projects SET purged_at = '2026-12-01T00:00Z' WHERE id = 1")
+    as_role(db, "fa_maintenance")
+    assert (purge(repo).projects, purge(repo).projects) == (1, 0)
+    reset_role(db)
+    assert db.execute("SELECT count(*) FROM project_analyses").fetchone() == (0,)
+    # When the text of the client went is still known.
+    kept = db.execute("SELECT purged_at < '2026-12-02T00:00Z' FROM projects").fetchone()
+    assert kept == (True,)
+
+
 def test_one_step_that_fails_does_not_stop_the_others(
     db: Conn, repo: RetentionRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:

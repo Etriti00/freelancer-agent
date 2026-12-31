@@ -128,7 +128,7 @@ class RetentionRepository(Repository):
             self._db.execute("DELETE FROM project_analyses WHERE project_id = %s", (project_id,))
             self._db.execute(
                 "UPDATE projects SET title = NULL, description = NULL, client_id = NULL,"
-                " purged_at = now() WHERE id = %s",
+                " purged_at = coalesce(purged_at, now()) WHERE id = %s",
                 (project_id,),
             )
             self._insert_audit("project_purged", None, project_id, None, {"drafts": drafts})
@@ -205,8 +205,8 @@ def purge(repo: RetentionRepository) -> Purged:
             sys.stderr.write(f"error: {error}\n")
             return 0
 
-    projects = sum(
-        attempt(partial(repo.purge_project, project_id)) for project_id in repo.due_projects()
+    projects = attempt(
+        lambda: sum(attempt(partial(repo.purge_project, one)) for one in repo.due_projects())
     )
     replies = attempt(lambda: repo.purge_replies(repo.due_replies()))
     clients = attempt(repo.purge_clients)
